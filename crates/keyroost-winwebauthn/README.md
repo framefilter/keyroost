@@ -1,8 +1,9 @@
 # keyroost-winwebauthn
 
 Helper for keyroost's **non-admin FIDO2 tab** on Windows, plus the CLI's
-console and terminal guards for showing a password (Windows and Unix). Reviewed skeleton —
-the Windows code can't be compiled or run off-Windows; build and verify it there.
+console and terminal guards for showing a password (Windows and Unix). The
+Windows code can't be compiled or run off-Windows; CI builds and tests it on
+Windows.
 
 ## Scope (deliberately small)
 
@@ -52,4 +53,5 @@ Windows security-key page. Risky FFI spots are marked `VERIFY:` in `src/sys.rs`
 
 - Non-Windows: the Windows entry points are inert; the Unix Ctrl+C erase is
   built and tested on Linux.
-- Windows path: NOT compiled in CI (no Windows toolchain). Reviewed against docs.
+- Windows path: built, linted and tested in CI on a Windows runner; the FFI was
+  reviewed against Microsoft's documentation.

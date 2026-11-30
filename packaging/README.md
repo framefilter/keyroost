@@ -33,8 +33,14 @@ credential is touched.
 2. Create the package base once: clone
    `ssh://aur@aur.archlinux.org/keyroost-bin.git`, render
    `packaging/aur/{PKGBUILD,.SRCINFO}.template` by hand for the current
-   release (fill `@VERSION@`, `@SHA_LINUX@` from SHA256SUMS, `@SHA_UDEV@` =
-   sha256 of `udev/70-keyroost-fido.rules`), commit, push.
+   release (fill `@VERSION@`; `@SHA_LINUX@` from SHA256SUMS; and the sha256
+   of each packaged file: `@SHA_UDEV@` (`udev/70-keyroost-fido.rules`),
+   `@SHA_DESKTOP@` (`packaging/flatpak/io.github.framefilter.keyroost.desktop`),
+   `@SHA_ICON_SVG@`
+   (`packaging/icons/hicolor/scalable/apps/io.github.framefilter.keyroost.svg`)
+   and `@SHA_ICON_PNG@`
+   (`packaging/icons/hicolor/256x256/apps/io.github.framefilter.keyroost.png`)),
+   commit, push.
 3. Add the SSH **private** key as repo secret `AUR_SSH_PRIVATE_KEY`.
 
 ## Homebrew tap
@@ -78,7 +84,7 @@ credential is touched.
 ## What a release looks like afterwards
 
 ```text
-git tag -s vX.Y.Z -m "keyroost vX.Y.Z" && git push origin vX.Y.Z
+git tag -s vX.Y.Z -m "keyroost vX.Y.Z" <sha> && git push origin vX.Y.Z   (full steps: RELEASING.md §3)
   → release.yml: builds Linux/macOS/Windows archives, SHA256SUMS,
     provenance attestation, publishes the GitHub Release
   → linux-bundles.yml (same tag, in parallel): AppImage + flatpak bundle,

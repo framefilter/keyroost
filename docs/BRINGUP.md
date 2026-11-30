@@ -180,8 +180,9 @@ not your daily-driver authenticator.
 > **Reset to recover — FIDO only.** A FIDO2 factory reset returns the key to a
 > fully functional fresh state; nothing in *this* runbook can brick the device —
 > at worst you re-enter the commissioning PIN. That guarantee does not extend to
-> the card applets: `keyroostctl factory-reset` also sweeps OATH, OpenPGP, PIV
-> and Token2 OTP, and a *forced* PIV reset on a card with no vendor RESET
+> the card applets: `keyroostctl factory-reset` also sweeps OATH, OpenPGP,
+> Token2 OTP, Feitian OTP and PIV (on a CanoKey it runs CanoKey's own reset of
+> the whole key instead), and a *forced* PIV reset on a card with no vendor RESET
 > instruction can leave the PIN and PUK blocked. keyroost refuses that case up
 > front rather than blocking credentials it cannot then clear, but the card
 > applets are not covered by the sentence above.

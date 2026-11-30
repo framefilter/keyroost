@@ -24,14 +24,16 @@ publishing gate. Version placeholder below: `vX.Y.Z`.
       that before the version bump, not during the cut. Exit 2 means the
       page or its table couldn't be read; check the page by hand.
 - [ ] **Semver check against the published crates** — with every library
-      crate on crates.io (all 20 have a published baseline as of 0.15.0), Cargo
-      treats 0.16.x -> 0.16.y as compatible, so an
+      crate on crates.io (all 23 have a published baseline as of 0.17.0's
+      pre-flight: keyroost-vault, keyroost-feitianotp and keyroost-canokey
+      were hand-published at 0.16.0), Cargo treats 0.X.y -> 0.X.z as
+      compatible, so an
       accidental API break in a patch release ships silently and breaks
       downstream `cargo update`:
       `cargo semver-checks --workspace --exclude keyroost --exclude keyroostctl`
       (install once: `cargo install cargo-semver-checks`). A crate that is
       not on crates.io yet has no baseline: add `--exclude <crate>` for it
-      (none for 0.16.0). A reported break
+      (none for 0.17.0). A reported break
       means either fix the API or bump the minor — a decision, not an
       accident. The binaries are excluded (nothing depends on them as
       libraries).
@@ -117,7 +119,9 @@ publishing gate. Version placeholder below: `vX.Y.Z`.
       stay part of the semantic pass), every `learn_url(...)` slug against
       `docs/`, every internal link and anchor, the CHANGELOG's reference/link
       integrity, every `changelog.d/` fragment (filename, length, credit ref),
-      and contributor credit against `git log`.
+      that the generated command reference `docs/cli.html` matches the
+      binary (regenerate with `packaging/gen-cli-reference.py`), and
+      contributor credit against `git log`.
       Anything it can check, agents no longer audit by hand.
 - [ ] **Semantic documentation audit — every release, every file, no
       sampling.** What no script can check: whether the claims a page makes
@@ -127,8 +131,11 @@ publishing gate. Version placeholder below: `vX.Y.Z`.
       * **Audit from the inventory, not from memory**: the in-scope set is
         every `docs/*.html`, `README.md`, `SECURITY.md`, `CONTRIBUTING.md`,
         `TODO.md`, `CHANGELOG.md` (the new release section plus the emptied
-        `[Unreleased]` heading), `packaging/*.md`, `docs/*.md`, and the
-        AppStream metainfo (`packaging/flatpak/*.metainfo.xml`). Regenerate the
+        `[Unreleased]` heading), `packaging/*.md`, `packaging/**/*.md` (the
+        musl and icon runbooks, ICON-NOTE), `docs/*.md`, the crate READMEs
+        (`crates/*/README.md`, which ship to crates.io),
+        `.github/pull_request_template.md`, and the AppStream metainfo
+        (`packaging/flatpak/*.metainfo.xml`). Regenerate the
         file list with `ls`, hand it to the audit agents whole, and add a line
         here whenever a new documentation surface appears — scope gaps, not
         laziness alone, caused the #99 miss.

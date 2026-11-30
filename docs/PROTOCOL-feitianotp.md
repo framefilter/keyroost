@@ -174,9 +174,11 @@ list.)*
 keyroost shows the value under `92` as a Feitian key's firmware version, in
 the app's key header and in `fido info`, as the three bytes read, two digits
 each: `47.17.00` and `01.08.26`. Feitian groups those digits differently for
-the two products, so keyroost does not regroup them. It does not show a
-Feitian key's CTAPHID INIT version bytes (`1.0.1` on Key A), which are
-neither value. With no smart-card reader for the key, no firmware is shown.
+the two products, so keyroost does not regroup them. When the key answers
+this read, keyroost shows it in place of the key's CTAPHID INIT version
+bytes (`1.0.1` on Key A), which are neither value. When the read gives
+nothing, for instance with no smart-card reader for the key, the INIT
+version bytes are shown as they are.
 
 ## An application's version
 
