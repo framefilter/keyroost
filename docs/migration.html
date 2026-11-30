@@ -62,6 +62,145 @@
 
 <main class="kr-wrap">
 
+  <section class="kr-section" id="v0-17-0">
+    <h2>v0.17.0</h2>
+    <p>No command or flag is renamed or removed (<code>feitian</code>,
+      <code>fido vault</code>, <code>fido credential compare</code> and
+      <code>--unlock</code> on the FIDO2 commands are additions). Some keys now
+      show a different serial, firmware or vendor, so a name or a
+      <code>-d serial:</code> value set for them before may need setting again,
+      and a few JSON values change. Rust versions are unchanged (1.89 for the
+      library crates and the CLI, 1.95 for the app). Library consumers: several
+      public structs gain fields and several enums gain variants (see the table
+      at the end).</p>
+    <h3>CLI</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Before</th><th>Now</th></tr>
+      <tr><td>A Feitian key's serial: the serial field of its OpenPGP applet
+          (<code>00000001</code> on the keys measured), or none without one</td>
+        <td>The serial the key's OTP applet gives, the one Feitian's own
+          software shows. A name or <code>-d serial:</code> value set for the
+          old serial no longer matches: set the name again.</td></tr>
+      <tr><td>A CanoKey listed as a Nitrokey, with its serial in hex
+          (<code>1A2B3C4D</code>)</td>
+        <td>Listed as a CanoKey, with its serial in decimal as CanoKey's tools
+          show it (<code>439041101</code>), in <code>list</code>,
+          <code>fido info</code> and the app; <code>openpgp info</code> adds
+          the hex (<code>439041101 (0x1A2B3C4D)</code>). A name set before still
+          applies; <code>-d serial:</code> takes the decimal form. A serial
+          that was never written (all zeros or all <code>F</code>) counts as
+          none.</td></tr>
+      <tr><td><code>piv mgmt-key change</code> with an algorithm keyroost's
+          list marks unsupported for the key (AES-256 on a HID Crescendo, the
+          AES-192 default on a Nitrokey&nbsp;3): sent, and the card
+          refused</td>
+        <td>Refused before anything is sent, naming what the key takes
+          (<code>This key takes 3DES or AES-256: pass --algorithm 3des or
+          --algorithm aes256.</code>); <code>--force</code> sends it anyway.
+          On Nitrokey&nbsp;3 firmware 1.9.0 and 1.9.1, AES-128 and AES-192 are
+          now marked unsupported (were unverified).</td></tr>
+      <tr><td><code>factory-reset</code> left a Feitian key's OTP accounts on
+          the key</td>
+        <td>Resets that applet too (a touch), and counts the reset as failed
+          unless every slot then reads empty.</td></tr>
+      <tr><td><code>factory-reset</code> on a CanoKey ran the applet resets
+          one by one; <code>oath reset</code> took no Admin PIN</td>
+        <td><code>factory-reset</code> blocks the CanoKey Admin PIN, then
+          resets the whole key in one step, FIDO2 included, after a quick tap
+          each of the five times it blinks. <code>oath reset</code> on a
+          CanoKey asks for its Admin PIN (<code>--admin-pin</code>).</td></tr>
+      <tr><td><code>list</code> and other commands that list keys never
+          connected to a Molto2</td>
+        <td>They read the token's printed serial with its keyless
+          <code>get info</code>, once per command (the app once per plug-in),
+          so it can be named and picked by <code>--device</code>.</td></tr>
+      <tr><td><code>fido ssh list</code>: one line per credential</td>
+        <td>Also an <code>id=</code> line under each, with the credential ID
+          <code>fido ssh export ID</code> takes.</td></tr>
+    </table>
+    </div>
+    <h3>JSON output</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Before</th><th>Now</th></tr>
+      <tr><td><code>fido credential list --json</code>: <code>"user_id"</code>
+          the user handle as text, with replacement characters for bytes that
+          aren't text</td>
+        <td>Lowercase hex, like <code>"credential_id"</code>, so every byte
+          can be recovered. The text listing is unchanged.</td></tr>
+      <tr><td><code>fido --json info</code>: <code>"firmware"</code> on a
+          Feitian or Identiv/Hirsch uTrust FIDO2 key the three version bytes of
+          its FIDO interface (<code>"1.0.1"</code> on a BioPass FIDO Pro,
+          <code>"0.0.1"</code> on a uTrust FIDO2 NFC)</td>
+        <td>The version the key gives through its smart-card reader
+          (<code>"47.17.00"</code>, <code>"3.33"</code>); the old value when
+          that read gets no answer.</td></tr>
+      <tr><td><code>piv --json info</code>:
+          <code>"applet_fingerprint": "Feitian"</code>, and
+          <code>"IdPrime"</code> on a BioPass FIDO Pro</td>
+        <td><code>"Feitian::EPassFidoNfcPlus"</code>,
+          <code>"Feitian::BioPassFidoPro"</code> or
+          <code>"Feitian::Generic"</code>.</td></tr>
+      <tr><td><code>list --json</code> for a CanoKey: <code>"vendor":
+          "Nitrokey"</code>, <code>"serial"</code> in hex;
+          <code>openpgp --json info</code> <code>"serial"</code> in hex</td>
+        <td><code>"vendor": "CanoKey"</code>, the serial in decimal in
+          both.</td></tr>
+      <tr><td><code>fido credential list --json</code>:
+          <code>"algorithm_name": "unknown"</code> for ES256K and ML-DSA
+          keys</td>
+        <td><code>"ES256K"</code>, <code>"ML-DSA-44"</code>,
+          <code>"ML-DSA-65"</code>, <code>"ML-DSA-87"</code>.</td></tr>
+    </table>
+    </div>
+    <h3>Library (crates.io) API changes</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Crate</th><th>Change</th></tr>
+      <tr><td><code>keyroost-ctap</code></td>
+        <td><code>PinResponse</code> gains <code>uv_retries:
+          Option&lt;u32&gt;</code> and <code>AuthenticatorInfo</code> gains
+          <code>long_touch_for_reset: Option&lt;bool&gt;</code> (struct literals
+          need the new field; <code>..Default::default()</code> also works).
+          New: <code>client_pin::get_uv_retries</code>.</td></tr>
+      <tr><td><code>keyroost-import</code></td>
+        <td><code>OathFamily</code> (<code>#[non_exhaustive]</code>) gains
+          <code>CanoKey</code> before <code>Other</code>, shifting
+          <code>Other</code>'s discriminant. <code>Store</code> gains
+          <code>FeitianOtp</code> and <code>StoredName</code> gains
+          <code>Feitian { name, hotp }</code>; exhaustive matches on either
+          need the new arm.</td></tr>
+      <tr><td><code>keyroost-openpgp</code></td>
+        <td><code>AppRelatedData</code> is <code>#[non_exhaustive]</code> and
+          gains <code>kdf_supported: bool</code>: build it with
+          <code>parse_application_related_data</code>, not a struct
+          literal.</td></tr>
+      <tr><td><code>keyroost-piv</code></td>
+        <td><code>AppletFingerprint::Feitian</code> is now a tuple variant,
+          <code>Feitian(FeitianModel)</code> (was a unit variant): match it as
+          <code>Feitian(_)</code>, and its <code>Display</code> is
+          <code>Feitian::&lt;model&gt;</code>. <code>ImportLayout</code> gains
+          <code>Feitian</code>; exhaustive matches need the new arm.</td></tr>
+      <tr><td><code>keyroost-resolve</code></td>
+        <td><code>EnumerateOptions</code> gains <code>skip_molto2_reads:
+          bool</code> (struct literals need the new field;
+          <code>..Default::default()</code> also works). <code>Need</code> gains
+          <code>FeitianOtp</code>, and <code>ResetStep</code> gains
+          <code>FeitianOtp</code> and <code>CanoKey</code>; both enums are
+          exhaustive, so matches need the new arms, and the variants after
+          them shift discriminant.</td></tr>
+      <tr><td><code>keyroost-transport</code></td>
+        <td><code>ReaderProbe</code> gains <code>has_feitian_otp:
+          bool</code> (struct literals need the new field).</td></tr>
+      <tr><td>New crates</td>
+        <td><code>keyroost-vault</code> (the FIDO2 password vault),
+          <code>keyroost-feitianotp</code> (Feitian OTP applet) and
+          <code>keyroost-canokey</code> (CanoKey vendor commands); nothing to migrate.</td></tr>
+    </table>
+    </div>
+  </section>
+
   <section class="kr-section" id="v0-16-0">
     <h2>v0.16.0</h2>
     <p>One flag is removed: <code>fido blob export --as-cert</code> (use
