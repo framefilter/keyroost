@@ -82,7 +82,7 @@
     <p>First check that <code>keyroostctl</code> is installed and that your computer can
       see your key. If it isn't installed yet, see
       <a href="index.html#install">Install keyroost</a>.</p>
-<pre><code>keyroostctl --version   # prints the version, e.g. keyroostctl 0.16.0
+<pre><code>keyroostctl --version   # prints the version, e.g. keyroostctl 0.17.0
 keyroostctl doctor      # checks this computer; never touches a key
 keyroostctl             # shows the keys that are plugged in</code></pre>
     <p>With no command, <code>keyroostctl</code> lists your keys with a number each:</p>
@@ -164,6 +164,10 @@ keyroostctl otp pin status</code></pre>
       (<code>keyroostctl piv pin unblock</code>), and a blocked OpenPGP user PIN with the admin PIN
       (<code>keyroostctl openpgp pin unblock</code>). For a forgotten passkey PIN or code
       password, the way back is a <a href="#resetting">reset</a>.</p>
+    <p>On a key with a fingerprint enrolled, the FIDO2 commands that ask for the PIN
+      (all but <code>fido pin change</code>) also take <code>--unlock fingerprint</code>,
+      a touch of the sensor instead of the PIN (experimental; see
+      <a href="fido2.html">FIDO2</a>).</p>
   </section>
 
   <section class="kr-section" id="passkeys">
@@ -186,7 +190,9 @@ keyroostctl fido fingerprint add "Right thumb"   # on keys with a sensor
 keyroostctl fido fingerprint list</code></pre>
     <p>The minimum PIN length can only go up; lowering it again takes a reset. More in
       <a href="fido2.html">FIDO2</a>, <a href="settings.html">Settings</a> and
-      <a href="fingerprint.html">Fingerprints</a>.</p>
+      <a href="fingerprint.html">Fingerprints</a>. Passwords can also be kept in an
+      encrypted vault on the key (<code>keyroostctl fido vault</code>, experimental); see
+      <a href="vault.html">Password vault</a>.</p>
   </section>
 
   <section class="kr-section" id="codes">
@@ -208,6 +214,11 @@ Mail:demo@example.com  [TOTP/SHA1]  (touch)</code></pre>
 <pre><code>keyroostctl otp list
 keyroostctl otp add --app GitHub --account alice
 keyroostctl otp code --app GitHub --account alice</code></pre>
+    <p>Feitian FIDO keys with Feitian's own code storage use <code>feitian</code> (the
+      key computes a code once it is touched):</p>
+<pre><code>keyroostctl feitian list
+keyroostctl feitian code --app GitHub --account alice
+keyroostctl feitian add --app GitHub --account alice</code></pre>
     <p>A Token2 Molto2 is a small device with a screen and 100 numbered slots:</p>
 <pre><code>keyroostctl molto list                    # slots in use, with their titles
 keyroostctl molto seed set -s 5           # put a code in slot #5 (asks for the setup key)
@@ -340,6 +351,7 @@ keyroostctl oath reset      # all authenticator codes and the code password
 keyroostctl piv reset       # all certificates, PIV keys and PINs
 keyroostctl openpgp reset   # all OpenPGP keys; PINs back to 123456 / 12345678
 keyroostctl otp reset       # all codes in a Token2 key's code storage
+keyroostctl feitian reset   # all codes in a Feitian key's code storage (asks for a touch)
 keyroostctl molto reset     # all 100 slots of a Molto2
 keyroostctl factory-reset   # every part keyroost can reset, at once</code></pre>
     <p>Before anything is erased, keyroost names the key and asks:</p>
@@ -450,7 +462,7 @@ keyroostctl fido pin status --json</code></pre>
       <tr><td><code>keyroostctl name list</code></td><td>List the names this computer knows, where each lives, and which keys are connected</td></tr>
     </table></div>
     <h3 id="ref-fido">fido</h3>
-    <p class="kr-muted">Manage FIDO2: passkeys, PIN, fingerprints, settings, the large-blob store, SSH certificates, and reset</p>
+    <p class="kr-muted">Manage FIDO2: passkeys, PIN, fingerprints, settings, the large-blob store, SSH certificates, password vaults, and reset</p>
     <div class="kr-table-wrap"><table class="kr-table">
       <tr><th>Command</th><th>What it does</th></tr>
       <tr><td><code>keyroostctl fido info</code></td><td>Show the key&#x27;s FIDO2 capabilities and settings</td></tr>

@@ -66,7 +66,8 @@
     <p>CTAP 2.1 lets a platform change a key's <strong>security policy</strong> through the
       <code>authenticatorConfig</code> command. keyroost surfaces four of these operations in
       the <strong>Settings</strong> sub-view of the FIDO2 tab, and as <code>keyroostctl</code>
-      commands. Each is authenticated with the device PIN at the moment it runs.</p>
+      commands. Each is authenticated with the device PIN, or a fingerprint on keys that
+      allow it (<code>uvAcfg</code>), at the moment it runs.</p>
     <div class="kr-tool">
       <span class="kr-mark mono">k</span>
       <p>Some of these are <strong>one-way</strong>: a higher minimum PIN length can't be
@@ -128,7 +129,8 @@ keyroostctl fido config attestation enable                  # asks y/N first
 keyroostctl fido pin min-length set --length 6 --yes --pin env:KR_PIN   # in a script</code></pre>
     <p class="kr-muted">Each command asks for the PIN at a hidden prompt; a script passes
       <code>--pin env:NAME</code> (an environment variable name) or <code>--pin
-      stdin</code> instead. With several keys connected, pick one with
+      stdin</code> instead. On a key that allows it, <code>--unlock fingerprint</code>
+      takes a fingerprint touch in place of the PIN (experimental). With several keys connected, pick one with
       <code>--device</code> (or <code>--path</code>). The two one-way commands,
       <code>fido pin min-length set</code> and <code>fido config attestation enable</code>, ask first in a
       terminal; in a script they need <code>--yes</code>, and without it they refuse and

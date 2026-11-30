@@ -79,7 +79,7 @@ const PATH_HELP: &str = "USB HID device path of the key, instead of --device";
 #[command(
     name = "keyroostctl",
     version,
-    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV and Token2 OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
+    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV, Token2 OTP and Feitian OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
     after_help = "Guide with examples: https://framefilter.github.io/keyroost/cli.html"
 )]
 struct Cli {
@@ -133,7 +133,7 @@ enum Cmd {
         cmd: NameCmd,
     },
     /// Manage FIDO2: passkeys, PIN, fingerprints, settings, the large-blob
-    /// store, SSH certificates, and reset.
+    /// store, SSH certificates, password vaults, and reset.
     Fido {
         #[command(subcommand)]
         cmd: FidoCmd,

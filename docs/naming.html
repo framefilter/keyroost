@@ -83,7 +83,8 @@
         <code>keys.json</code> file on this computer. Other computers don't see it.</li>
       <li><strong>On the key.</strong> The name is written into the key's FIDO2
         large-blob storage, so every computer running keyroost shows it, with no setup.
-        Saving it asks for the key's FIDO PIN. The name is <strong>visible to anyone who has
+        Saving it asks for the key's FIDO PIN, or a fingerprint touch on a key with one
+        enrolled (experimental). The name is <strong>visible to anyone who has
         the key</strong>: reading it needs no PIN. Only keys with large-blob storage
         offer this choice.</li>
     </ul>
@@ -96,7 +97,8 @@
     <p>In the keyroost desktop app, select the key and use the <strong>Name this key</strong>
       action next to its title (it reads <strong>Rename</strong> once the key has a name).
       Type a name, choose <strong>On this computer</strong> or <strong>On this key</strong>,
-      and confirm. For a name on the key, the dialog asks for the key's PIN. Renaming a key
+      and confirm. For a name on the key, the dialog asks for the key's PIN, or offers
+      <strong>Touch fingerprint</strong> on a key with one enrolled. Renaming a key
       whose name is on the key changes it there.</p>
     <p>If a key no longer carries the name this computer saw on it, the app says so and
       offers <strong>Write it back</strong>, <strong>Forget</strong> (remove the name from

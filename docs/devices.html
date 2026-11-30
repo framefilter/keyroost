@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Supported devices — keyroost</title>
-<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="keyroost">
 <meta property="og:title" content="Supported devices — keyroost">
-<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:url" content="https://framefilter.github.io/keyroost/devices.html">
 <meta property="og:image" content="https://framefilter.github.io/keyroost/assets/og-cover.png">
 <meta property="og:image:width" content="1200">
@@ -126,6 +126,16 @@
           name from Swissbit's own management applications (and, on the Key 1, the
           firmware version), contributed by episource. Other applets not yet
           exercised by this project.</td></tr>
+      <tr><td><strong>Feitian FIDO keys with the OTP applet</strong> (e.g. ePass FIDO
+          NFC Plus, BioPass FIDO Pro)</td>
+        <td>FIDO2, Feitian OTP (incl. import), PIV</td>
+        <td>Verified by Snrat: listing accounts, reading codes, and adding, importing,
+          deleting and resetting accounts in the OTP applet on an ePass FIDO NFC Plus,
+          and reaching that applet over the key's FIDO HID interface on both products.
+          PIV key import, PIN and touch policies, RSA-3072/4096, the PIN and PUK retry
+          counts, a new management key and PIV reset, checked on one key of each with
+          the command line. The applet's slot access codes aren't supported. See
+          <a href="otp.html#feitian">On-device OTP</a>.</td></tr>
       <tr><td><strong>CanoKey</strong> (Canary)</td>
         <td>FIDO2, OATH (incl. import), OpenPGP, PIV</td>
         <td>Verified by Snrat on a CanoKey Canary, firmware 3.1.2, over USB on
@@ -162,7 +172,7 @@
     <h2>Any standards-compliant FIDO2 key</h2>
     <p>keyroost implements the published specs, not vendor SDKs, so the FIDO2 surface —
       getInfo, passkey management, PIN, reset — works on any CTAP2 authenticator,
-      including ones not listed above (Thales, Feitian, Titan, and others). Optional
+      including ones not listed above (Thales, Titan, and others). Optional
       features such as fingerprints, large-blob storage and authenticator configuration
       appear only when the key advertises them. The OATH / OpenPGP / PIV panes apply to
       any card exposing those applets over PC/SC. For PIV, keyroost identifies the card's

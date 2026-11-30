@@ -1658,8 +1658,8 @@ keyroostctl --device mykey fido info    # 0.7.5+</code></pre>
       <div class="kr-callout-title danger">Danger: <code>factory-reset</code> was reused</div>
       <p>Since v0.7.7 <code>keyroostctl factory-reset</code> exists again as a top-level
         command — but it is <strong>not</strong> the old Molto2 reset. It wipes
-        <em>every resettable applet</em> on the selected key: OATH, OpenPGP, Token2 OTP, PIV,
-        then FIDO2. Both the old flat command and the new one are confirmed with
+        <em>every resettable applet</em> on the selected key: OATH, OpenPGP, Token2 OTP,
+        Feitian OTP, PIV, then FIDO2 (on a CanoKey, CanoKey's own reset of the whole key). Both the old flat command and the new one are confirmed with
         <code>--yes</code>, so a stale <code>keyroostctl factory-reset --yes</code> will
         <strong>not</strong> fail with "unknown subcommand" — it will run and destroy far more
         than the script intended. Audit any script from ≤&nbsp;0.5.x for that exact string and

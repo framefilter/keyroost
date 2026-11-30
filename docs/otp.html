@@ -67,6 +67,8 @@
       over CCID/NFC or USB-HID. Unlike an authenticator app, the seeds are sealed on the
       secure element: keyroost provisions them with an encrypted write and reads live
       codes, but the secret material cannot be exported.</p>
+    <p>Feitian FIDO keys carry an OTP applet of their own; see
+      <a href="#feitian">Feitian keys</a> below.</p>
   </section>
 
   <section class="kr-section">
@@ -158,13 +160,14 @@ keyroostctl otp pin set         # protect this key (asks for the new PIN twice, 
 keyroostctl otp pin verify      # open the read window for this connection
 keyroostctl otp pin change      # asks for the current PIN, then the new one
 keyroostctl otp pin clear       # back to unprotected
-keyroostctl otp list            # asks for the PIN when the key needs it; same for add and delete
+keyroostctl otp list            # asks for the PIN when the key needs it; same for code, add, import and delete
 keyroostctl otp pin change --pin stdin --new-pin stdin   # in a script: current PIN on line 1, new on line 2</code></pre>
     <p class="kr-muted">The PIN comes from a hidden prompt in a terminal or, in a script, from
       <code>--pin env:NAME</code> (an environment variable) or <code>--pin stdin</code>
       &mdash; never from the command line, where it would land in your shell history
-      and in the process list. <code>list</code>,
-      <code>add</code> and <code>delete</code> all take <code>--pin</code>.</p>
+      and in the process list. <code>list</code>, <code>code</code>, <code>add</code>,
+      <code>import</code> and <code>delete</code> all take <code>--pin</code>;
+      <code>list</code> and <code>code</code> also take <code>--unlock</code>.</p>
     <h3>Unlocking with a fingerprint (Bio3)</h3>
     <p>On a Bio3 key with at least one fingerprint enrolled, a fingerprint touch can
       release the protected codes as an alternative to entering the PIN. Fingerprint
@@ -195,6 +198,27 @@ keyroostctl otp list --unlock auto --pin env:OTP_PIN   # try the fingerprint, fa
         property of the key's firmware rather than of keyroost, and Token2 is the authority
         on it.</p>
     </div>
+  </section>
+
+  <section class="kr-section" id="feitian">
+    <h2>Feitian keys</h2>
+    <p>Feitian FIDO keys such as the ePass FIDO NFC Plus and the BioPass FIDO Pro carry
+      Feitian's own OTP applet, separate from Token2's. keyroost lists its accounts, reads
+      a code, and adds, imports, deletes and resets accounts there, with
+      <code>keyroostctl feitian</code> or the app's <strong>Feitian OTP</strong> tab. The
+      key computes a code, saves or deletes an account, and resets the applet once it is
+      touched.</p>
+<pre><code>keyroostctl feitian list
+keyroostctl feitian code --app GitHub --account alice     # touch the key
+keyroostctl feitian add --app GitHub --account alice      # asks for the setup key (hidden)
+keyroostctl feitian import -i export.json
+keyroostctl feitian delete --app GitHub --account alice   # asks first
+keyroostctl feitian reset                                 # every account; asks first</code></pre>
+    <p class="kr-muted">keyroost reaches the applet through the key's smart-card reader.
+      When there is none, or it can't be opened, it goes through the key's FIDO HID
+      interface instead (on Windows this needs an administrator, like FIDO2), and such a
+      key is listed with <code>FEITIAN-OTP?</code>. The applet's slot access codes aren't
+      supported yet.</p>
   </section>
 
   <section class="kr-section">

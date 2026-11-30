@@ -103,6 +103,10 @@
         own applet. The key asks for a confirming button press before it wipes. On an R3.4+ key
         this is also the only way back from a blocked OTP PIN — there is no PIN reset.
         <a href="otp.html">On-device OTP →</a></li>
+      <li><strong>Feitian OTP</strong> — erases the accounts in a Feitian key's own OTP
+        applet, after a touch on the key; keyroost then checks that all three slots read
+        empty. On its own: <code>keyroostctl feitian reset</code>.
+        <a href="otp.html#feitian">Feitian keys →</a></li>
       <li><strong>Token2 Molto2</strong> — factory reset wipes loaded slots and restores the
         default customer key; the token asks you to confirm with its own button.
         <a href="molto2.html#customer-key">Molto2 →</a></li>
@@ -140,7 +144,7 @@
         the key and asks <strong>y/N</strong> (<code>factory-reset</code> asks you to type
         <code>reset</code>); a script must add <code>--yes</code> instead. Reset
         support spans the FIDO2, OATH, OpenPGP,
-        PIV, Token2 on-device OTP, and Molto2 applets; read-only inspection
+        PIV, Token2 on-device OTP, Feitian OTP, and Molto2 applets; read-only inspection
         (<code>list</code>, <code>fido info</code>, <code>piv info</code>) never changes
         anything and never needs a PIN.</p>
     </div>
@@ -152,12 +156,13 @@
       Token2 on-device OTP, Feitian OTP, PIV, then FIDO2 last, because it ends with a ceremony:</p>
 <pre><code>keyroostctl factory-reset                       # asks you to type "reset"
 keyroostctl factory-reset --device my-key --yes  # in a script</code></pre>
-    <p>The card applets need nothing from you, except that some keys (a Nitrokey 3) ask
-      for a touch to reset OATH and the Token2 OTP step waits for a confirming button
-      press; keyroost says to touch the key during those steps, in the CLI and on the
+    <p>The card applets need nothing from you, except that some keys ask for a touch: a
+      Nitrokey 3 to reset OATH, a BioPass FIDO Pro to reset PIV, and a Feitian key for its
+      OTP step; the Token2 OTP step waits for a confirming button press; keyroost says to touch the key during those steps, in the CLI and on the
       app's Factory reset card. What the FIDO2 step asks for depends on the device's shape. A <strong>USB
       key</strong> is asked to be unplugged and plugged back in within 60 seconds — keyroost
-      notices the replug on its own, no Enter needed — and then touched. keyroost records
+      notices the replug on its own, no Enter needed — and then touched (touched and held,
+      on a key that asks for a long touch). keyroost records
       the key's identity before the sweep starts and <strong>verifies the key that comes
       back after the replug is the one you confirmed</strong>. A key that exposes no serial
       can only be reset while it is the only device connected; otherwise the reset is
@@ -167,7 +172,9 @@ keyroostctl factory-reset --device my-key --yes  # in a script</code></pre>
       keyroost resets the card in the reader (which opens the same brief
       after-power-up window a replug does) and sends the wipe immediately. The same
       in-place path is available on its own as
-      <code>keyroostctl fido reset --reader &lt;name&gt;</code>. Each step prints its
+      <code>keyroostctl fido reset --reader &lt;name&gt;</code> (not on a CanoKey's own
+      USB reader, where keyroost refuses and points to the reset over FIDO HID or
+      <code>factory-reset</code>). Each step prints its
       own result, the command ends with a line like <code>factory reset: 5 wiped, 0
       skipped, 0 failed</code>, and it exits nonzero if any step failed or was skipped.</p>
     <p>The OTP applet on Feitian keys has a step of its own, which waits for a touch on the
