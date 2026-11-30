@@ -279,7 +279,9 @@ Beyond the maintainers, keyroost is grateful for community contributions:
   [#108](https://github.com/framefilter/keyroost/pull/108)); and fingerprint
   unlock of protected OTP codes on Token2 Bio3 R3.4 keys
   ([#130](https://github.com/framefilter/keyroost/pull/130)). Signs the
-  Windows and macOS release builds out-of-band.
+  Windows and macOS release builds out-of-band, and contributed the
+  PowerShell helper used to sign the Windows build
+  ([#301](https://github.com/framefilter/keyroost/pull/301)).
 - **[@Algoritter](https://github.com/Algoritter)** — the project's first
   external code contribution: found, fixed and hardware-verified two
   armed-reset replug bugs (a recycled `/dev/hidrawN` path reading as "never
