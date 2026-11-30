@@ -9,11 +9,12 @@ behavior of the Token2 device itself; none of it is copyrighted by anyone.
 > agreement between keyroost's protocol layer and an independent third-party SM4
 > implementation (`gmssl`), and the command set has been exercised against real
 > hardware (see `docs/BRINGUP.md`). The per-profile public block envelope is
-> hardware-captured. Still unconfirmed: the **`get info` response layout** — no
-> captured trace of it is committed to this repository, so the field boundaries
-> below are the parser's working assumption rather than an observed fact — and
-> the *meaning* of the opaque fields (`get info`'s 3-byte header and 2-byte
-> separator, and the two u32 time fields in the public block).
+> hardware-captured. The **`get info` serial field** is confirmed on hardware:
+> on a Molto2 the serial the parser reads matches the serial printed on the
+> token. No captured trace of the response is committed to this repository, so
+> the other field boundaries below remain the parser's working assumption.
+> Still unconfirmed: the *meaning* of the opaque fields (`get info`'s 3-byte
+> header and 2-byte separator, and the two u32 time fields in the public block).
 
 ## Transport
 
