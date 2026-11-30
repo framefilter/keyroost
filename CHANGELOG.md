@@ -409,6 +409,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   release binaries and the AppImage, which include QR capture; the
   Flatpak, Windows and macOS builds don't use it. Scanning a QR code from
   the screen works as before. ([#264])
+- **`curve25519-dalek` moves to 5.1.0 in the shipped lockfile,** which
+  clears RUSTSEC-2026-0620 (a scalar-multiplication bug in its AVX-512
+  backend). It reaches keyroost through the Ed25519 and X25519 crates used
+  for OpenPGP and PIV keys; keyroost behaves the same.
 
 ## [0.16.0] - 2026-11-11
 
