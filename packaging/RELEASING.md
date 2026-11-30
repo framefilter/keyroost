@@ -274,7 +274,9 @@ publishing gate. Version placeholder below: `vX.Y.Z`.
       `signed_keyroost-vX.Y.Z-*.zip` attachments; macOS may arrive
       separately from Windows, so check for both. Only ever attach a signed
       build of the **current** release (an older one would predate shipped
-      fixes).
+      fixes). Token2 signs the `.exe` files with
+      `packaging/windows/sign-windows.ps1` (their EV certificate on a
+      hardware token).
 - [ ] **The winget-pkgs fork sync now runs in CI** (`Sync the winget-pkgs
       fork`, non-fatal). wingetcreate submits its PR from that fork and
       cannot fast-forward it itself: `WINGET_TOKEN` is a classic PAT with
