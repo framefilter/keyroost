@@ -31,9 +31,10 @@ hardware and has no server component, so updating is the whole story.
 What keyroost defends against:
 
 - **Malicious or malformed input files.** Import parsers (otpauth URIs,
-  Aegis/2FAS exports, encrypted vaults, PKCS#12 .p12/.pfx files) are
-  bounds-checked, reject
-  attacker-controlled resource demands (e.g. hostile scrypt parameters),
+  Aegis/2FAS exports, encrypted Aegis vaults, password vault backups,
+  PKCS#12 .p12/.pfx files) are bounds-checked, reject
+  attacker-controlled resource demands (e.g. hostile scrypt or Argon2
+  parameters),
   and authenticate ciphertexts before use.
 - **Malicious or buggy devices.** Everything read from USB/NFC — APDU
   responses, TLV/BER structures, CBOR, CTAP-HID frames — is length-checked
@@ -57,12 +58,13 @@ What keyroost defends against:
   account or carries a code (`LIST`, `CALCULATE`, `CALCULATE ALL`, `DELETE`,
   `RENAME`), OpenPGP key import and decipher,
   PIV `GENERAL AUTHENTICATE`, PIN/PUK/management-key commands and private-key
-  import, the Token2 OTP seed writes and code reads, and
+  import, the Token2 OTP seed writes and code reads, the Feitian OTP seed
+  writes, account names and codes, the CanoKey Admin PIN, and
   CTAP CBOR exchanges, in both directions where a response is as revealing
   as the request. Secret-typed memory is zeroized on drop where Rust
   allows — PINs, CTAP session secrets and per-credential largeBlob keys,
   RSA key components, private keys read from a .p12/.pfx file, imported TOTP
-  seeds, and the decrypted-vault /
+  seeds, password vault entries and the vault key, and the decrypted-vault /
   QR-payload buffers they pass through (buffer reallocations and
   library-internal copies remain out of reach). PINs, passwords, keys,
   seeds and `otpauth://` URIs are accepted via an environment variable,
@@ -106,16 +108,19 @@ What keyroost does **not** defend against:
   implemented in-tree with no external crate; `keyroost-proto` carries no
   external dependencies at all, `keyroost-resolve` only `serde`/`serde_json`
   for the bundled FIDO metadata, and the OATH,
-  OpenPGP, PIV and Token2 single-profile byte layers carry nothing but
-  `zeroize`. That does not mean no external hash code is in the tree: where
-  the CTAP, Token2-OTP, OpenPGP key-set and PKCS#12 paths need those
-  primitives inside a larger construction (client-PIN, ECDH, largeBlob,
-  OpenPGP signatures and backups, .p12/.pfx decryption and MAC checks), they use RustCrypto's `sha2`, `hmac` and `aes`
+  OpenPGP, PIV, Feitian OTP, CanoKey and Token2 single-profile byte layers
+  carry nothing but `zeroize` (and in-tree `keyroost-proto`). That does not mean no external hash code is in the tree: where
+  the CTAP, Token2-OTP, OpenPGP key-set, PKCS#12 and password-vault paths
+  need those primitives inside a larger construction (client-PIN, ECDH,
+  largeBlob, OpenPGP signatures and backups, .p12/.pfx decryption and MAC
+  checks, the vault's key derivation), they use RustCrypto's `sha2`, `hmac`
+  and `aes`
   rather than a hand-rolled equivalent. What is pulled in is
   deliberate, confined to the crate that needs it, and
   annotated in the `Cargo.toml` that declares it: the device and OS
   boundary (`pcsc`; `hidapi` off Linux, where sysfs and `hidraw` are used
-  directly; `windows-sys` on Windows), the interface boundary (`clap` and
+  directly; `windows-sys` on Windows; `libc` on Unix for the CLI's Ctrl+C
+  erase of a shown password), the interface boundary (`clap` and
   `clap_complete`/`clap_mangen`; `rpassword` for the hidden terminal
   prompt; `eframe`/`egui` with `arboard`, `rfd`,
   `pollster`, `png`, Linux's `x11rb`/`ashpd` and Windows' `wgpu`
@@ -123,7 +128,8 @@ What keyroost does **not** defend against:
   `base64`), and cryptography that would be irresponsible to hand-roll
   under `forbid(unsafe_code)` — RustCrypto (`sha2`, `hmac`, `aes`, `des`,
   `cbc`, `cipher`, `p256`, `aes-gcm`), `getrandom`, `zeroize`, `scrypt`
-  (Aegis vaults), `rc2` and `pbkdf2` (legacy and PBES2 PKCS#12
+  (Aegis vaults), `argon2` and its `blake2` (the passphrase key of a password
+  vault backup, confined to `keyroost-vault`), `rc2` and `pbkdf2` (legacy and PBES2 PKCS#12
   decryption, confined to `keyroost-p12`), `rsa` (RSA key-file loading in
   `keyroost-rsakey`; the PIV self-test's verification in
   `keyroost-pivtest`; OpenPGP key generation and signing in
@@ -148,7 +154,7 @@ What keyroost does **not** defend against:
   neither fetches nor runs it. No build script in this workspace generates
   code, downloads anything, or reads outside its own package.
 - **Continuously fuzzed and dependency-audited.** The parsers named in the
-  threat model are covered by twenty `cargo-fuzz` targets
+  threat model are covered by twenty-three `cargo-fuzz` targets
   (`fuzz/fuzz_targets/`), all run on a weekly schedule; a RUSTSEC scan
   (`cargo audit`) runs weekly and on every change to a manifest or the
   lockfile, and Dependabot proposes monthly updates for the cargo,

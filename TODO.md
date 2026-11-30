@@ -124,7 +124,8 @@ items marked *(no hardware)* need a device the maintainer does not have.
     enrolled: refused, suggesting the PIN;
   - UV_BLOCKED and the retries count (`getUVRetries`): the refusal before
     any finger at 0 tries;
-  - NFC, in the app only (the CLI's FIDO commands are USB-HID only).
+  - NFC, in the app only (the CLI's commands that take `--unlock` work
+    over USB-HID only).
 
   Fingers asked for under `--unlock fingerprint` (each token is its own
   finger; compare against the key): every non-vault command 1 (`credential

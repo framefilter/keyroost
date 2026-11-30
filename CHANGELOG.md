@@ -12,7 +12,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`openpgp info` shows the cardholder name and public-key URL.** The
   CLI prints the `005B` name and `5F50` URL (`cardholder_name` and `url`
   in `--json`), and the app's Card details entries pre-fill from the
-  card, keeping staged edits and dropping them on a card swap. ([#260])
+  card, keeping staged edits and dropping them on a card swap.
+  Contributed by @dlacko. ([#260])
 - **`fido ssh export ID` picks one of several SSH credentials that share
   an RP ID,** such as ssh-keygen keys made for the same application with
   different `-O user=` names. `--rp` alone couldn't tell them apart, so
@@ -44,7 +45,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Feitian OTP tab that lists accounts, reads a code, and adds, imports
   and deletes accounts. The key computes a code, and saves or deletes an
   account, once it is touched. Checked on an ePass FIDO NFC Plus; the
-  applet's access codes aren't supported yet. ([#268])
+  applet's access codes aren't supported yet. Contributed by @Snrat.
+  ([#268])
 - **An Identiv/Hirsch uTrust FIDO2 key shows its serial number.** A key
   with no USB serial string showed no serial. keyroost now reads it from
   the key's card manager through its smart-card reader, with the read
@@ -54,14 +56,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   serial number printed on the key. The issue's reporter checked it on
   firmware 3.30. Whether the number differs on every key is not
   verified yet; two connected keys showing the same one are kept apart.
-  ([#271])
+  Contributed by @Snrat. ([#271])
 - **Feitian OTP without the smart-card reader.** When a Feitian key has
   no reader on the computer, or its reader can't be opened, the
   `feitian` commands and the app's Feitian OTP tab reach the applet
   through the key's FIDO HID interface instead, as Feitian's own client
   does. A key seen only that way is listed with `FEITIAN-OTP?`. On
   Windows this needs an administrator, like FIDO2. Checked on an ePass
-  FIDO NFC Plus and a BioPass FIDO Pro. ([#273])
+  FIDO NFC Plus and a BioPass FIDO Pro. Contributed by @Snrat. ([#273])
 - **Feitian OTP can be reset.** `feitian reset` resets a Feitian key's
   OTP applet, the app's Feitian OTP tab has a Reset button, and
   `factory-reset` now resets that applet too instead of leaving its
@@ -71,7 +73,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that still holds accounts, or that couldn't be read, and the reset
   counts as failed. The reset was checked on an ePass FIDO NFC Plus with
   accounts in its default slot, on its own and as a `factory-reset`
-  step. ([#273])
+  step. Contributed by @Snrat. ([#273])
 - **More of PIV works on Feitian keys.** keyroost now sends these keys
   their own form of five things that did not work there: importing a
   private key (`piv key import` and the app's import), a PIN and a touch
@@ -120,8 +122,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   support. Security-key sign-ins kept on the website's side can't be
   listed by any tool, so they aren't compared. With exactly two keys
   connected no naming is needed; otherwise `--a` and `--b` (or
-  `--a-path`/`--b-path`) name the sides, and `--pin`, `--a-pin` and
-  `--b-pin` supply the PINs. ([#287])
+  `--a-path`/`--b-path`) name the sides, or a terminal asks which, and
+  `--pin`, `--a-pin` and `--b-pin` supply the PINs. Contributed by
+  @dlacko. ([#287])
 - **The password vault in the app (experimental).** A Vault tab on FIDO2 keys
   that can hold one, beside Authenticator, with a Password vault card on the
   Overview: unlock with the PIN and a touch, copy usernames and passwords (out
@@ -141,7 +144,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Unlock on the FIDO2 and Vault tabs and in the naming field, and in the
   Settings dialog on keys that allow settings changes by fingerprint; each tab
   takes its own touch. It follows CTAP 2.1, and CTAP 2.3 on a key that lists
-  `FIDO_2_3`, and was tested against scripted keys, not yet on a fingerprint
+  `FIDO_2_3` (telling such a key apart for vault listings was contributed by
+  @Snrat), and was tested against scripted keys, not yet on a fingerprint
   key: please report problems as issues. ([#295], [#299])
 - **`factory-reset` on a CanoKey uses CanoKey's own device reset.** On its
   USB reader, the command and the app's Factory reset block the key's
@@ -150,7 +154,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   applet, PIN and setting goes back to its default once the key gets a
   quick tap each of the five times it blinks (holding it down doesn't
   count). This is also the way back for a forgotten CanoKey Admin PIN.
-  ([#296])
+  Contributed by @Snrat. ([#296])
 - **CanoKey PIV is supported as CanoKey 3.1 does it.** keyroost reads a
   CanoKey's firmware version and hardware variant from its Admin applet
   and offers what that firmware supports: a PIV reset blocks the PIN and
@@ -166,20 +170,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before 3.1 has only a 3DES management key and no P-521, so neither
   AES-192 nor P-521 is offered there, and firmware 2.x's own IDs for
   Ed25519, X25519 and RSA-3072/4096 are used (from CanoKey's source;
-  not checked on such a key). ([#296])
+  not checked on such a key). Contributed by @Snrat. ([#296])
 - **CanoKey keys are recognized.** A CanoKey (USB `20A0:42D4`) is listed
   as a CanoKey with its model, such as `Canary`, instead of as a
   Nitrokey, and its smart-card reader and FIDO interface show as one key.
   The CanoKey support in this release follows CanoKey's
   firmware source (3.1.2) and its own tools, and was checked over USB on
   a CanoKey Canary with firmware 3.1.2 on Windows; NFC, macOS and Linux
-  are not checked on a key yet. ([#296])
+  are not checked on a key yet. Contributed by @Snrat. ([#296])
 - **keyroost says when a key wants a long touch to reset** (getInfo
   `longTouchForReset`): `fido info` shows it (`long_touch_for_reset` with
   `--json`), the app's FIDO2 "Security policy" card shows it, and on such
   a key every FIDO2 reset prompt, in `fido reset`, `factory-reset` and the
-  app, says to touch and hold the key. Credential listings also name
-  ES256K and ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys. ([#297])
+  app, says to touch and hold the key. `fido credential list` also names
+  ES256K, ML-DSA-44, ML-DSA-65 and ML-DSA-87 keys. Contributed by @Snrat.
+  ([#297])
 
 ### Changed
 - **An Identiv/Hirsch uTrust FIDO2 key's firmware is the version printed
@@ -191,7 +196,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   not in the vendor's documentation). The issue's reporter checked it
   on firmware 3.30. When the key doesn't answer that read, for instance
   with no reader for it here, the version bytes of its FIDO interface
-  are shown as before. ([#271])
+  are shown as before. Contributed by @Snrat. ([#271])
 - **A Feitian key's firmware is its COS version.** The firmware shown
   for a Feitian FIDO key, in the app's key header and in `fido info`,
   was the three version bytes of its FIDO interface (1.0.1 on a BioPass
@@ -201,14 +206,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   01.08.26 on an ePass FIDO NFC Plus, which Feitian writes 1.826. When
   the key doesn't answer that read, for instance with no reader for it
   here, the version bytes of its FIDO interface are shown as before.
-  ([#273])
+  Contributed by @Snrat. ([#273])
 - **A Feitian key shows its own serial.** keyroost now reads the serial
   of a Feitian key with the OTP applet from the key itself, the one
   Feitian's own software shows. Before, such a key showed the serial
   field of its OpenPGP applet, 00000001 on both keys measured, or none
   when it has no OpenPGP applet. Checked on three keys of two products,
   the ePass FIDO NFC Plus and the BioPass FIDO Pro. A Feitian key named
-  before this release may need its name set again. ([#273])
+  before this release may need its name set again. Contributed by
+  @Snrat. ([#273])
 - **`fido credential list --json` gives `user_id` as hex.** A credential's
   user handle is bytes, often not text, so it now comes as lowercase hex
   like `credential_id`, and every byte can be recovered. Before, bytes that
@@ -237,13 +243,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   gives the decimal one. A name set for a CanoKey earlier still applies.
   A CanoKey whose serial was never written (all zeros or all `F`) is
   treated as having no serial. The overview now shortens a serial only
-  past ten characters. ([#296])
+  past ten characters. Contributed by @Snrat. ([#296])
 - **The bundled FIDO metadata is refreshed** from MDS BLOB no. 303
   (`tools/gen_mds_data.py`, hardware authenticators as before): 350 keys
   instead of 341, among them the GoTrust Idem Card and Idem Key mini, the
   IDEMIA Cosmo FIDO R2 USB-C FIPS E, the PalmFaith Scout and three SafeNet
   IDPrime CL / eToken Fusion models, and the certification status, name or
-  logo of six others brought up to date. ([#297])
+  logo of six others brought up to date. Contributed by @Snrat. ([#297])
 
 ### Fixed
 - **A failed reader exchange no longer stops the OTP command after it.** With
@@ -273,7 +279,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A Feitian key that Windows reports as not responding is read.** On
   some Windows PCs an ePass FIDO NFC Plus's card stays unresponsive after
   plug-in, so none of its applets (OpenPGP, PIV, OTP) showed up. keyroost
-  now warm-resets such a card once and connects again. ([#268])
+  now warm-resets such a card once and connects again. Contributed by
+  @Snrat. ([#268])
 - **A Feitian key that showed as an IDPrime card is known as Feitian.**
   keyroost took the PIV application of a BioPass FIDO Pro for a
   Gemalto/Thales IDPrime, with its reset switched off. A Feitian key is
@@ -299,7 +306,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `fido reset` and `factory-reset` on the command line everywhere. On
   every platform, a key missing from a single scan is never taken for a
   replug. Once the key is back, the reset is sent as quickly as before.
-  ([#275])
+  Contributed by @Snrat. ([#275])
 - **OpenPGP PINs work on cards with the KDF setting on.** A card set up
   with `gpg --card-edit` → `kdf-setup` keeps its PINs hashed, and keyroost
   sent them as typed: each PIN check failed and spent a retry, enough of
@@ -318,7 +325,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   before it reported anything. Until a hidapi release carries the fix
   proposed upstream (ruabmbua/hidapi-rs#189), builds from this repository
   use hidapi at that fix's commit. A `cargo install` from crates.io still
-  resolves hidapi as published. ([#281])
+  resolves hidapi as published. Contributed by @Snrat. ([#281])
 - **A failed random source is reported, not a crash.** If the operating
   system's random number source fails, FIDO2 PIN operations, the on-key
   name and Token2 OTP session setup now stop with "the system's random
@@ -356,7 +363,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lists FIDO2 as confirmed rather than `FIDO2?`. A FIDO2 reset is not sent
   through that reader, since power-cycling it doesn't restart the key:
   keyroost refuses it before asking anything and says to reset over FIDO
-  HID or with `factory-reset`. ([#296])
+  HID or with `factory-reset`. Contributed by @Snrat. ([#296])
 - **Authenticator codes on a CanoKey are saved the way the key keeps
   them.** A CanoKey adds one to an HOTP counter before it computes a
   code, so keyroost now writes one less and the first code is the one the
@@ -367,8 +374,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a name it already holds with `6985`, which keyroost took as a password
   request). `oath reset` and the app's Reset ask for the CanoKey Admin PIN
   (`oath reset --admin-pin`), since a CanoKey resets OATH through its Admin
-  applet.
-  ([#296])
+  applet. Contributed by @Snrat. ([#296])
 - **`piv mgmt-key change` refuses an algorithm the key doesn't take**,
   as the app's algorithm list already did: a cipher keyroost's list marks
   unsupported on the selected key (AES-256 on a HID Crescendo, say) is
@@ -379,13 +385,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Nitrokey 3: the default is never swapped silently. Before, the command
   was sent anyway. keyroost's list now also marks AES-128 and AES-192
   unsupported on Nitrokey 3 firmware 1.9.0 and 1.9.1, where it had
-  marked them unverified. ([#297])
+  marked them unverified. Contributed by @Snrat. ([#297])
 - **The app's "?" on a tab says why it is there.** Hovering it always
   blamed a missing smart-card reader. For FIDO2 and the Vault it now says
   what happened: the key was reached only through its reader, where it
   answered as a U2F key (on Windows without administrator rights, it
   suggests Restart as administrator so keyroost can check over USB), or
-  its USB FIDO interface gave no clear answer. ([#297])
+  its USB FIDO interface gave no clear answer. Contributed by @Snrat.
+  ([#297])
 - The idle lock no longer says "unlock again" when it clears a first PIN being
   typed for a key that has none. ([#300])
 
