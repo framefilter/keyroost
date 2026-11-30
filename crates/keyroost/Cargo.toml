@@ -18,31 +18,31 @@ name = "keyroost"
 path = "src/main.rs"
 
 [dependencies]
-keyroost-proto = { path = "../keyroost-proto", version = "0.16.0" }
-keyroost-transport = { path = "../keyroost-transport", version = "0.16.0" }
-keyroost-token2prog = { path = "../keyroost-token2prog", version = "0.16.0" }
-keyroost-token2otp = { path = "../keyroost-token2otp", version = "0.16.0" }
-keyroost-feitianotp = { path = "../keyroost-feitianotp", version = "0.16.0" }
-keyroost-canokey = { path = "../keyroost-canokey", version = "0.16.0" }
-keyroost-piv = { path = "../keyroost-piv", version = "0.16.0" }
-keyroost-pivtest = { path = "../keyroost-pivtest", version = "0.16.0" }
+keyroost-proto = { path = "../keyroost-proto", version = "0.17.0" }
+keyroost-transport = { path = "../keyroost-transport", version = "0.17.0" }
+keyroost-token2prog = { path = "../keyroost-token2prog", version = "0.17.0" }
+keyroost-token2otp = { path = "../keyroost-token2otp", version = "0.17.0" }
+keyroost-feitianotp = { path = "../keyroost-feitianotp", version = "0.17.0" }
+keyroost-canokey = { path = "../keyroost-canokey", version = "0.17.0" }
+keyroost-piv = { path = "../keyroost-piv", version = "0.17.0" }
+keyroost-pivtest = { path = "../keyroost-pivtest", version = "0.17.0" }
 # PKCS#12 (.p12/.pfx) reading for "Import key from file" (#174); shared with
 # keyroostctl through keyroost-transport's piv_import flow.
-keyroost-p12 = { path = "../keyroost-p12", version = "0.16.0" }
-keyroost-hid = { path = "../keyroost-hid", version = "0.16.0" }
-keyroost-ctap = { path = "../keyroost-ctap", version = "0.16.0" }
-keyroost-keyring = { path = "../keyroost-keyring", version = "0.16.0" }
-keyroost-resolve = { path = "../keyroost-resolve", version = "0.16.0" }
-keyroost-oath = { path = "../keyroost-oath", version = "0.16.0" }
-keyroost-qr = { path = "../keyroost-qr", version = "0.16.0" }
-keyroost-import = { path = "../keyroost-import", version = "0.16.0", features = ["bulk", "encrypted"] }
+keyroost-p12 = { path = "../keyroost-p12", version = "0.17.0" }
+keyroost-hid = { path = "../keyroost-hid", version = "0.17.0" }
+keyroost-ctap = { path = "../keyroost-ctap", version = "0.17.0" }
+keyroost-keyring = { path = "../keyroost-keyring", version = "0.17.0" }
+keyroost-resolve = { path = "../keyroost-resolve", version = "0.17.0" }
+keyroost-oath = { path = "../keyroost-oath", version = "0.17.0" }
+keyroost-qr = { path = "../keyroost-qr", version = "0.17.0" }
+keyroost-import = { path = "../keyroost-import", version = "0.17.0", features = ["bulk", "encrypted"] }
 # Host-side RSA keygen / key-file loading for OpenPGP on-card import (shared with
 # keyroostctl). Owns the scoped `rsa` dependency exception.
-keyroost-rsakey = { path = "../keyroost-rsakey", version = "0.16.0" }
-keyroost-pgpkey = { path = "../keyroost-pgpkey", version = "0.16.0", features = ["card"] }
+keyroost-rsakey = { path = "../keyroost-rsakey", version = "0.17.0" }
+keyroost-pgpkey = { path = "../keyroost-pgpkey", version = "0.17.0", features = ["card"] }
 # The FIDO2 password vault's data model (entries, backups) for the Vault tab;
 # the key-side flows come through keyroost-transport's `vault` module.
-keyroost-vault = { path = "../keyroost-vault", version = "0.16.0" }
+keyroost-vault = { path = "../keyroost-vault", version = "0.17.0" }
 eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 # egui 0.37 moved its two emoji fonts out of `default_fonts` into a feature of
 # their own. The app draws three glyphs only they have (the narrow top bar's
@@ -101,10 +101,10 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu_no_defa
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl"] }
 # The non-admin FIDO2 path: detect a FIDO key, open Windows' security-key
 # settings, and relaunch elevated. The app calls it only on Windows.
-keyroost-winwebauthn = { path = "../keyroost-winwebauthn", version = "0.16.0" }
+keyroost-winwebauthn = { path = "../keyroost-winwebauthn", version = "0.17.0" }
 # GDI screen capture for QR-from-screen (the `qr` feature); its unsafe FFI is
 # isolated in that crate so this one keeps forbid(unsafe_code).
-keyroost-screengrab = { path = "../keyroost-screengrab", version = "0.16.0", optional = true }
+keyroost-screengrab = { path = "../keyroost-screengrab", version = "0.17.0", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 # Embeds the app icon + VS_VERSION_INFO into keyroost.exe (see build.rs).
@@ -114,7 +114,7 @@ winresource = "0.1"
 
 [dev-dependencies]
 # Test builds resolve the config dir to a temp dir, never the real one.
-keyroost-keyring = { path = "../keyroost-keyring", version = "0.16.0", features = ["test-isolation"] }
+keyroost-keyring = { path = "../keyroost-keyring", version = "0.17.0", features = ["test-isolation"] }
 # Approved dev-only exception (tests only, never in release builds):
 # randomized property coverage for the pure device-binding guards
 # (completion_still_valid, reset_reinsert_matches, otp_target_for,
@@ -123,7 +123,7 @@ keyroost-keyring = { path = "../keyroost-keyring", version = "0.16.0", features 
 proptest = "1"
 # Test builds only: the in-memory vault key (`vault::fake`) the Vault tab's
 # tests run against, never in release builds (the `test-isolation` precedent).
-keyroost-transport = { path = "../keyroost-transport", version = "0.16.0", features = ["vault-fake"] }
+keyroost-transport = { path = "../keyroost-transport", version = "0.17.0", features = ["vault-fake"] }
 
 [features]
 # Scan a TOTP QR shown on screen to fill a seed/profile form. Adds only the

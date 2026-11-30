@@ -545,8 +545,9 @@ brew install keyroost
 
 ### AUR (Arch Linux)
 
-The `keyroost-bin` package installs the prebuilt binaries plus the FIDO udev
-rules. Use any AUR helper (or `makepkg`):
+The `keyroost-bin` package installs the prebuilt binaries, the FIDO udev
+rules, and the app's desktop launcher and icon. Use any AUR helper (or
+`makepkg`):
 
 ```bash
 yay -S keyroost-bin

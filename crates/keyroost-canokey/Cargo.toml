@@ -11,6 +11,6 @@ description = "Pure-Rust byte layer for CanoKey's vendor commands: the Admin app
 workspace = true
 
 [dependencies]
-keyroost-proto = { path = "../keyroost-proto", version = "0.16.0" }
+keyroost-proto = { path = "../keyroost-proto", version = "0.17.0" }
 # Scrub the Admin PIN out of the VERIFY APDU on drop.
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
