@@ -1362,11 +1362,14 @@ impl Session {
 /// Case-insensitive reader-name fragment identifying a YubiKey CCID interface.
 const YUBIKEY_READER_HINT: &str = "yubikey";
 /// YubiKey OTP applet AID (`A0 00 00 05 27 20 01 01`).
-const YUBIKEY_OTP_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01, 0x01];
+pub(crate) const YUBIKEY_OTP_AID: [u8; 8] = [0xA0, 0x00, 0x00, 0x05, 0x27, 0x20, 0x01, 0x01];
 /// OTP applet "API request" instruction byte.
 const YK_INS_API_REQ: u8 = 0x01;
 /// OTP applet slot/command selecting the 4-byte device serial.
 const YK_SLOT_DEVICE_SERIAL: u8 = 0x10;
+/// APDU sent to [`YUBIKEY_OTP_AID`] to read the 4-byte big-endian device serial.
+pub(crate) const YUBIKEY_OTP_GET_SERIAL: [u8; 5] =
+    [0x00, YK_INS_API_REQ, YK_SLOT_DEVICE_SERIAL, 0x00, 0x00];
 
 /// A connected YubiKey CCID interface: its reader, which physical USB device it
 /// belongs to, and its management serial if it could be read.
@@ -2613,8 +2616,7 @@ fn read_yubikey_serial(card: &Card) -> Result<String, TransportError> {
         });
     }
     // API request reading the device serial (CLA INS P1 P2 Le).
-    let read = [0x00, YK_INS_API_REQ, YK_SLOT_DEVICE_SERIAL, 0x00, 0x00];
-    let (data, sw1, sw2) = transmit_apdu(card, &read)?;
+    let (data, sw1, sw2) = transmit_apdu(card, &YUBIKEY_OTP_GET_SERIAL)?;
     if !sw_ok(sw1, sw2) {
         return Err(TransportError::Apdu {
             label: "read yubikey serial",

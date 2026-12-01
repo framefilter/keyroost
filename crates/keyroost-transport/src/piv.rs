@@ -1869,6 +1869,33 @@ impl<'tx> PivSession<'tx> {
         self.traced = on;
     }
 
+    /// Read a YubiKey's 4-byte big-endian hardware serial via the Yubico OTP
+    /// applet ([`crate::YUBIKEY_OTP_AID`]/[`crate::YUBIKEY_OTP_GET_SERIAL`]) —
+    /// the fallback for YubiKey 4 (firmware 4.x) and NEO devices, whose PIV
+    /// applet predates Yubico's `GET SERIAL` extension (`INS 0xF8`, firmware
+    /// 5+).
+    ///
+    /// Called only from `Self::applet_fingerprint`'s `YubiKey` arm when PIV
+    /// `GET SERIAL` returns `None`, so firmware 5+ YubiKeys never touch the
+    /// OTP applet. Unconditionally re-SELECTs PIV before returning so the
+    /// session is restored to the PIV applet regardless of outcome.
+    fn probe_yubikey_otp_serial(&mut self) -> Option<u128> {
+        let selected = matches!(
+            self.transmit_full_raw(&piv::select_by_aid(&crate::YUBIKEY_OTP_AID)),
+            Ok((_, sw)) if sw == piv::SW_OK
+        );
+        let serial = if selected {
+            self.transmit_full_raw(&crate::YUBIKEY_OTP_GET_SERIAL)
+                .ok()
+                .filter(|(_, sw)| *sw == piv::SW_OK)
+                .and_then(|(data, _)| parse_yubikey_otp_serial(&data))
+        } else {
+            None
+        };
+        let _ = self.select();
+        serial
+    }
+
     /// Read a HID Crescendo unit's on-card printed serial number via
     /// GlobalPlatform CPLC
     /// ([`keyroost_piv::fingerprint::GLOBAL_PLATFORM_ISD_AID`]/
@@ -2349,16 +2376,17 @@ impl<'tx> PivSession<'tx> {
                 }
             }
             fingerprint::AppletFingerprint::YubiKey => {
-                // Yubico's own GET SERIAL, resolved right here rather than
-                // lazily in `Self::status`/`Self::status_detailed`: a real
-                // YubiKey's answer is directly trustworthy (unlike a
-                // Nitrokey's, which fakes this same extension — see
-                // `Self::status`'s doc for that trap), so there's no reason
-                // to defer it, and resolving it now means it rides along in
-                // `identity`'s own unconditional cache instead of needing
-                // one of its own that every status read would otherwise
-                // have to check.
-                let serial = decode_serial_if_bcd(id, version.as_deref(), None, self.serial());
+                // Yubico's own GET SERIAL (INS 0xF8, firmware 5+), resolved
+                // right here rather than lazily in `Self::status`/
+                // `Self::status_detailed`: a real YubiKey's answer is directly
+                // trustworthy (unlike a Nitrokey's, which fakes this same
+                // extension — see `Self::status`'s doc for that trap), and
+                // resolving it now means it rides along in `identity`'s own
+                // unconditional cache. On YubiKey 4 (firmware 4.x) and NEO,
+                // PIV GET SERIAL is unsupported, so fall back to the Yubico
+                // OTP applet's device-serial request (re-SELECTing PIV).
+                let serial = decode_serial_if_bcd(id, version.as_deref(), None, self.serial())
+                    .or_else(|| self.probe_yubikey_otp_serial());
                 AppletFingerprintResult {
                     fingerprint: id,
                     name: version
@@ -6870,6 +6898,7 @@ fn known_aid_name(aid: &[u8]) -> Option<&'static str> {
         _ if aid == fingerprint::SWISSBIT_CARD_MANAGER_AID => Some("Swissbit iShield Card Manager"),
         _ if aid == fingerprint::SWISSBIT_MANAGEMENT_AID => Some("Swissbit Management Application"),
         _ if aid == keyroost_token2otp::OTP_APPLET_AID => Some("Token2 OTP applet"),
+        _ if aid == crate::YUBIKEY_OTP_AID => Some("YubiKey OTP application"),
         _ => None,
     }
 }
@@ -7117,8 +7146,23 @@ fn describe_apdu(apdu: &[u8]) -> String {
         None if apdu == piv::fingerprint::SWISSBIT_GET_DEVICE_INFO => {
             "GET DEVICE INFO (Swissbit Management Application)".to_string()
         }
+        // YubiKey OTP application's device-serial API request — the fallback
+        // `PivSession::probe_yubikey_otp_serial` sends for YubiKey 4 / NEO
+        // when PIV GET SERIAL (INS 0xF8) is unsupported.
+        None if apdu == crate::YUBIKEY_OTP_GET_SERIAL => {
+            "GET SERIAL (YubiKey OTP application)".to_string()
+        }
         None => format!("INS {ins:#04X}"),
     }
+}
+
+/// Parse the 4-byte big-endian device serial returned by
+/// [`crate::YUBIKEY_OTP_GET_SERIAL`]. Returns `None` for short replies or an
+/// all-zero (unprogrammed) serial.
+fn parse_yubikey_otp_serial(data: &[u8]) -> Option<u128> {
+    let bytes: [u8; 4] = data.get(..4)?.try_into().ok()?;
+    let serial = u32::from_be_bytes(bytes);
+    (serial != 0).then(|| u128::from(serial))
 }
 
 /// The data field of an APDU, handling both the short (`Lc` in one byte) and
@@ -8205,6 +8249,36 @@ mod tests {
         );
         // A lookalike with a different P1 stays unnamed.
         assert_eq!(describe_apdu(&[0x00, 0x28, 0x01, 0x00]), "INS 0x28");
+    }
+
+    #[test]
+    fn describe_apdu_names_the_yubikey_otp_serial_fallback() {
+        assert_eq!(
+            describe_apdu(&piv::select_by_aid(&crate::YUBIKEY_OTP_AID)),
+            "SELECT (YubiKey OTP application)"
+        );
+        assert_eq!(
+            describe_apdu(&crate::YUBIKEY_OTP_GET_SERIAL),
+            "GET SERIAL (YubiKey OTP application)"
+        );
+        // A lookalike with a different P1 stays unnamed.
+        assert_eq!(describe_apdu(&[0x00, 0x01, 0x11, 0x00, 0x00]), "INS 0x01");
+    }
+
+    #[test]
+    fn parse_yubikey_otp_serial_decodes_be_u32_and_rejects_short_or_zero() {
+        assert_eq!(
+            parse_yubikey_otp_serial(&[0x01, 0x02, 0x03, 0x04]),
+            Some(0x0102_0304)
+        );
+        // Extra trailing bytes are tolerated (matches `read_yubikey_serial`).
+        assert_eq!(
+            parse_yubikey_otp_serial(&[0x01, 0x02, 0x03, 0x04, 0xFF]),
+            Some(0x0102_0304)
+        );
+        assert_eq!(parse_yubikey_otp_serial(&[0x00, 0x00, 0x00, 0x00]), None);
+        assert_eq!(parse_yubikey_otp_serial(&[0x01, 0x02, 0x03]), None);
+        assert_eq!(parse_yubikey_otp_serial(&[]), None);
     }
 
     #[test]
