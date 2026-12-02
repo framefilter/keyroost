@@ -9,3 +9,6 @@ contact_links:
   - name: Guides and how-tos
     url: https://framefilter.github.io/keyroost/
     about: Step-by-step guides for FIDO2, authenticator codes, PIV, OpenPGP and more.
+  - name: Chat on Zulip
+    url: https://keyroost.zulipchat.com
+    about: Chat with users and contributors. Report bugs and request features here on GitHub.

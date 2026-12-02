@@ -214,6 +214,27 @@ plan's two-key manual steps were never executed):
 
 ## Deferred to a later release
 
+- **An app launcher on every platform.** Flatpak, the AUR package and
+  AppImage managers put keyroost in the desktop's app menu; the other
+  channels install commands only. Per platform:
+  - *Linux release tarball and Nix flake:* ship the existing desktop file
+    and icon (`packaging/flatpak/io.github.framefilter.keyroost.desktop`,
+    `packaging/icons/`); the flake can install both into
+    `share/applications` and `share/icons`, the tarball with a README line
+    or a small install script.
+  - *`cargo install`:* cargo installs binaries only; a launcher would need
+    a command that writes the two files into the user's home folder (a
+    product decision).
+  - *macOS (Homebrew):* build a `keyroost.app` bundle (binary, `.icns`
+    icon, `Info.plist`) in the macOS release job and move Homebrew from a
+    formula to a cask; the `.app` needs Token2's Developer ID signing (and
+    ideally notarization), so it changes what Token2 signs.
+  - *Windows (winget):* only an installer can add a Start-menu shortcut;
+    the zip installs as "portable". Build an MSI in CI (e.g. `cargo-wix`
+    with WiX, new build tooling), have Token2 sign it too, and switch the
+    winget manifest to it, keeping the zip as a download.
+  Not a priority; owner will consider it. (M–L)
+
 - **Interactive CLI import for vault backups.** Start from the
   `fido vault import` preview, where each row says `add`, `replace`,
   `exists` or `skip` with its reason, and explore letting the user pick, in

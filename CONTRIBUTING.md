@@ -118,6 +118,10 @@ reuse what is there.
 `TODO.md` is the live task list. Items under "Ready to pick up" are
 self-contained; items under "Blocked" say what they're waiting on.
 
+To coordinate with other contributors, join #contributors on the project
+[Zulip](https://keyroost.zulipchat.com). Decisions and designs still land in
+GitHub issues, Discussions and PRs, so anyone can follow them.
+
 ## Licensing
 
 keyroost is dual-licensed MIT OR Apache-2.0. By submitting a contribution you

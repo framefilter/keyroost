@@ -16,6 +16,8 @@ name: Publish (release fanout)
 #               the homebrew-keyroost tap repo only)
 #   winget    — secret WINGET_TOKEN (PAT with public_repo, used by Microsoft's
 #               wingetcreate to PR microsoft/winget-pkgs)
+#   Zulip     — secret ZULIP_RELEASES_BOT_KEY (API key of the "keyroost
+#               releases" incoming-webhook bot on keyroost.zulipchat.com)
 # Jobs whose secret isn't configured yet skip with a notice instead of failing.
 
 on:
@@ -425,3 +427,67 @@ jobs:
             --urls $url `
             --submit `
             --token $Env:WINGET_TOKEN
+
+  zulip:
+    name: Zulip announcement (#announcements)
+    runs-on: ubuntu-latest
+    environment: release-publish
+    steps:
+      # One message per release, posted by the "keyroost releases" bot.
+      # Zulip's GitHub webhook would post three (GitHub sends `created`,
+      # `published` and `released` for one release), so the fanout posts
+      # instead. Re-dispatches (the winget step) must not post again: the
+      # job first reads the public topic without a key (#announcements is
+      # web-public) and skips when this release's link is already there.
+      - name: Post the release to Zulip
+        env:
+          ZULIP_KEY: ${{ secrets.ZULIP_RELEASES_BOT_KEY }}
+          ZULIP_SITE: https://keyroost.zulipchat.com
+          ZULIP_BOT: releases-bot@keyroost.zulipchat.com
+        run: |
+          set -euo pipefail
+          # A key pasted into the secret can carry a trailing line break.
+          ZULIP_KEY="$(printf '%s' "$ZULIP_KEY" | tr -d '[:space:]')"
+          if [ -z "$ZULIP_KEY" ]; then
+            echo "ZULIP_RELEASES_BOT_KEY not configured — skipping the Zulip announcement"
+            exit 0
+          fi
+          version="${TAG#v}"
+          case "$version" in
+            *[!0-9.]*|'') echo "refusing: tag '$TAG' is not a plain x.y.z version" >&2; exit 1;;
+          esac
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}"
+
+          narrow='[{"operator":"channels","operand":"web-public"},{"operator":"channel","operand":"announcements"},{"operator":"topic","operand":"releases"}]'
+          curl -fsS --retry 4 -G "${ZULIP_SITE}/json/messages" \
+            --data-urlencode anchor=newest --data-urlencode num_before=100 \
+            --data-urlencode num_after=0 --data-urlencode apply_markdown=false \
+            --data-urlencode "narrow=${narrow}" > recent.json
+          if URL="$url" python3 -c 'import json, os, sys; d = json.load(open("recent.json")); sys.exit(0 if d.get("result") == "success" and any(os.environ["URL"] in m["content"] for m in d["messages"]) else 1)'; then
+            echo "Zulip already announces ${TAG} — nothing to post"
+            exit 0
+          fi
+
+          content="**keyroost ${version}** is out: [release notes and downloads](${url})."
+          # The key goes to curl on stdin, never on its command line.
+          status="$(printf 'user = "%s:%s"\n' "$ZULIP_BOT" "$ZULIP_KEY" \
+            | curl -sS --retry 4 -K - -o posted.json -w '%{http_code}' \
+                "${ZULIP_SITE}/api/v1/messages" \
+                --data-urlencode type=stream \
+                --data-urlencode to=announcements \
+                --data-urlencode topic=releases \
+                --data-urlencode "content=${content}")"
+          if [ "$status" != 200 ]; then
+            echo "Zulip refused the post (HTTP ${status}): $(cat posted.json)" >&2
+            if [ "$status" = 401 ]; then
+              # Describe the secret's shape without printing it: a Zulip API
+              # key is one run of letters and digits.
+              case "$ZULIP_KEY" in
+                *[!A-Za-z0-9]*) shape="contains characters other than letters and digits" ;;
+                *) shape="is letters and digits only" ;;
+              esac
+              echo "ZULIP_RELEASES_BOT_KEY must hold only the API key of ${ZULIP_BOT} (Manage bot > API key), and the current one; the secret is ${#ZULIP_KEY} characters and ${shape}." >&2
+            fi
+            exit 1
+          fi
+          echo "posted ${TAG} to #announcements > releases"
