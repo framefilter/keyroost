@@ -17,6 +17,12 @@ use keyroost_proto::trace::{format_line, Dir};
 use pcsc::Card;
 use zeroize::Zeroizing;
 
+mod kdf_switch;
+pub use kdf_switch::{
+    KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfSwitchCheck, KdfTarget, PinBehavior,
+    KDF_MIN_ADMIN_TRIES,
+};
+
 /// `SW 6A82`: selected file/application not found — i.e. no OpenPGP applet.
 const SW_FILE_NOT_FOUND: u16 = 0x6A82;
 

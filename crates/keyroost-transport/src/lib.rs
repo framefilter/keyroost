@@ -178,7 +178,10 @@ mod token2prog;
 pub use token2prog::Token2ProgSession;
 
 mod openpgp;
-pub use openpgp::{ImportKey, KeyImport, OpenPgpKdf, OpenPgpSession, OpenPgpStatus};
+pub use openpgp::{
+    ImportKey, KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfSwitchCheck, KdfTarget,
+    KeyImport, OpenPgpKdf, OpenPgpSession, OpenPgpStatus, PinBehavior, KDF_MIN_ADMIN_TRIES,
+};
 
 mod gzip;
 
