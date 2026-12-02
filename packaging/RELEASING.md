@@ -367,7 +367,8 @@ publishing gate. Version placeholder below: `vX.Y.Z`.
       new version, description and metainfo screenshot. If the test fails,
       the re-test PR says why.
 - [ ] Close/comment the issues the release fixes (drafts usually prepared
-      during the work); announcement if any.
+      during the work). The fanout's Zulip job already posted the release
+      to #announcements; anything beyond that one line is posted by hand.
 - [ ] Out-of-band corrections later (metadata fixes, asset re-attach): use the
       dispatch republish — `packaging/LINUX-BUNDLES.md` "Out-of-band runs".
       A republish builds from the dispatched ref into the tag's release and

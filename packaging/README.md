@@ -51,6 +51,16 @@ credential is touched.
    add it as secret `TAP_PUSH_TOKEN`.
 3. Users: `brew tap framefilter/keyroost && brew install keyroost`.
 
+## Zulip release announcement
+
+1. On keyroost.zulipchat.com, create an **Incoming webhook** bot ("keyroost
+   releases", `releases-bot@keyroost.zulipchat.com`) and add it to
+   #announcements' "Who can post" and "Who can start new topics".
+2. Add the bot's API key as secret `ZULIP_RELEASES_BOT_KEY`.
+3. The fanout posts one message per release to #announcements > releases. A
+   re-dispatch reads the public topic first and posts nothing when the
+   release is already announced.
+
 ## winget (`Framefilter.Keyroost`)
 
 1. First submission is manual (Microsoft reviews new packages): fill the
