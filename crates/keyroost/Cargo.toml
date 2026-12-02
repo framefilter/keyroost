@@ -68,7 +68,7 @@ png = "0.18"
 # over the wire eframe already speaks — no GTK, no zbus, no ashpd pulled in.
 # The portal API is async, so dialogs run on a helper thread (see the
 # `pending_file` plumbing in main.rs) and never block the egui frame loop.
-rfd = { version = "0.17", default-features = false, features = ["xdg-portal", "wayland"] }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "wayland"] }
 # Tiny pure-Rust executor used only to drive rfd's async portal dialogs to
 # completion on a throwaway helper thread. Already in the tree via rfd; declared
 # directly so `pollster::block_on` is callable.
