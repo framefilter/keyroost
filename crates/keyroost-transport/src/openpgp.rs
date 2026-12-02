@@ -29,6 +29,17 @@ const SW_FILE_NOT_FOUND: u16 = 0x6A82;
 /// `SW 6A88`: referenced data (the data object) not found.
 const SW_DATA_NOT_FOUND: u16 = 0x6A88;
 
+/// `SW 6982`: security status not satisfied: a PIN isn't verified (on
+/// RESET RETRY COUNTER, the admin PIN), or on a YubiKey, a wrong PIN.
+const SW_SECURITY_NOT_SATISFIED: u16 = 0x6982;
+
+/// `SW 6983`: authentication method blocked: a PIN with no tries left.
+const SW_AUTH_BLOCKED: u16 = 0x6983;
+
+/// `SW 6985`: conditions of use not satisfied (a YubiKey refusing a KDF
+/// write while it holds keys).
+const SW_CONDITIONS_NOT_SATISFIED: u16 = 0x6985;
+
 /// A card exchange: send one APDU, get the reassembled reply and status
 /// word. The session's is `transmit_full`; tests script one.
 type Tx<'a> = dyn FnMut(&[u8]) -> Result<(Vec<u8>, u16), TransportError> + 'a;
@@ -1509,7 +1520,7 @@ fn block_pin(
         let apdu = Zeroizing::new(pgp::verify(pw_ref, &guess));
         match tx(&apdu) {
             Ok((_, pgp::SW_OK)) => return Err(TransportError::OpenPgpPinGuessAccepted),
-            Ok((_, 0x6983)) => break, // blocked
+            Ok((_, SW_AUTH_BLOCKED)) => break,
             Ok(_) => {}
             Err(_) => break,
         }
@@ -1556,11 +1567,7 @@ fn decode_kdf_reply(
     match sw {
         pgp::SW_OK => Ok(pgp::parse_kdf(bytes)),
         SW_DATA_NOT_FOUND => Ok(Ok(pgp::Kdf::Off)),
-        _ => Err(TransportError::Apdu {
-            label: "openpgp get kdf setting",
-            sw1: (sw >> 8) as u8,
-            sw2: sw as u8,
-        }),
+        _ => Err(apdu_error("openpgp get kdf setting", sw)),
     }
 }
 
@@ -1648,21 +1655,31 @@ fn pin_tries_for(tx: &mut Tx, pw_ref: u8) -> Option<u8> {
 /// wrong PIN (spec form `63Cx`; YubiKey form `6982`/`6983` without a count,
 /// followed by a PW-status read), else a generic APDU error labeled `label`.
 fn pin_rejected(tx: &mut Tx, sw: u16, pw_ref: u8, label: &'static str) -> TransportError {
+    match pin_answer_error(sw, label) {
+        TransportError::OpenPgpPinRejected {
+            tries_remaining: None,
+        } => TransportError::OpenPgpPinRejected {
+            tries_remaining: pin_tries_for(tx, pw_ref),
+        },
+        e => e,
+    }
+}
+
+/// [`pin_rejected`] from the status word alone, without the PW-status
+/// read: a YubiKey-form wrong PIN (`6982`/`6983`) leaves the count
+/// unknown. For a caller that may send nothing after an unexpected answer.
+fn pin_answer_error(sw: u16, label: &'static str) -> TransportError {
     if let Some(n) = crate::sw_tries_remaining(sw) {
         return TransportError::OpenPgpPinRejected {
             tries_remaining: Some(n),
         };
     }
-    if sw == 0x6982 || sw == 0x6983 {
+    if sw == SW_SECURITY_NOT_SATISFIED || sw == SW_AUTH_BLOCKED {
         return TransportError::OpenPgpPinRejected {
-            tries_remaining: pin_tries_for(tx, pw_ref),
+            tries_remaining: None,
         };
     }
-    TransportError::Apdu {
-        label,
-        sw1: (sw >> 8) as u8,
-        sw2: sw as u8,
-    }
+    apdu_error(label, sw)
 }
 
 /// Map an OpenPGP status word to success or a labeled APDU error.
@@ -1670,11 +1687,16 @@ fn ok_or_apdu(label: &'static str, sw: u16) -> Result<(), TransportError> {
     if sw == pgp::SW_OK {
         Ok(())
     } else {
-        Err(TransportError::Apdu {
-            label,
-            sw1: (sw >> 8) as u8,
-            sw2: sw as u8,
-        })
+        Err(apdu_error(label, sw))
+    }
+}
+
+/// A status word as a labeled APDU error.
+fn apdu_error(label: &'static str, sw: u16) -> TransportError {
+    TransportError::Apdu {
+        label,
+        sw1: (sw >> 8) as u8,
+        sw2: sw as u8,
     }
 }
 

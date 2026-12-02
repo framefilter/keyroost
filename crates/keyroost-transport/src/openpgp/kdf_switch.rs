@@ -6,10 +6,12 @@
 //! the defaults on that write or keeps them as stored, so keyroost keeps a
 //! recovery record ([`KdfJournal`]) from just before the write until the
 //! PINs are set: a run that was cut off after the write is finished by the
-//! next run of the same change, never reported as "already on".
+//! next run of the same change, never reported as "already on". A run that
+//! stops says where it left the card ([`KdfCardState`]).
 
 use super::{
-    check_pin_len, decode_kdf_reply, ok_or_apdu, verify_with, OpenPgpKdf, OpenPgpSession, Tx,
+    apdu_error, check_pin_len, decode_kdf_reply, ok_or_apdu, pin_answer_error, verify_with,
+    OpenPgpKdf, OpenPgpSession, Tx, SW_CONDITIONS_NOT_SATISFIED, SW_SECURITY_NOT_SATISFIED,
 };
 use crate::TransportError;
 use keyroost_openpgp as pgp;
@@ -329,6 +331,7 @@ impl std::fmt::Display for KdfSwitchDone {
 }
 
 /// The step of a switch that stopped.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KdfStep {
     /// The user PIN, checked on the host and then by the card in the old
@@ -338,12 +341,16 @@ pub enum KdfStep {
     CheckAdminPin,
     /// Saving the recovery record, just before the write.
     SaveRecord,
-    /// Writing the setting (`PUT DATA F9`).
+    /// Writing the setting (`PUT DATA F9`). A write without a `9000` is
+    /// followed by one read of the setting, to tell whether anything
+    /// changed.
     WriteSetting,
     /// The default user PIN in the new form: tells a card that reset its
     /// PINs from one that kept them.
     Probe,
-    /// Setting the user PIN (RESET RETRY COUNTER).
+    /// Setting the user PIN (RESET RETRY COUNTER), including the admin
+    /// PIN sent again in the form the probe implies, on a card that
+    /// dropped the admin PIN's verified state on the write.
     SetUserPin,
     /// Setting the admin PIN (CHANGE REFERENCE DATA).
     SetAdminPin,
@@ -369,10 +376,13 @@ impl std::fmt::Display for KdfStep {
     }
 }
 
-/// Where a stopped switch left the card, by the last step the card took.
+/// Where a stopped switch left the card: by the last step the card took
+/// (`9000`), unless it answered in a way neither known kind of card does.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KdfCardState {
-    /// Nothing was changed.
+    /// Nothing was changed: the run stopped before the write, or the card
+    /// refused the write and still holds its old setting.
     Unchanged,
     /// The setting is written; the PINs aren't set back yet.
     NotSetBack,
@@ -392,20 +402,95 @@ pub enum KdfCardState {
     /// The card answered in a way neither known kind does, so which PINs
     /// it holds is unknown.
     Unexpected,
-    /// The setting read back isn't confirmed as the one written.
+    /// The setting read back is another one than the one written.
     NotConfirmed,
+    /// Both PINs are set (and on a card that kept its PINs, the reset
+    /// code cleared), but the setting couldn't be read back.
+    NotReadBack,
+}
+
+impl KdfCardState {
+    /// The state in a sentence, for a switch to `target`.
+    #[must_use]
+    pub fn sentence(self, target: KdfTarget) -> String {
+        let t = target.word();
+        match self {
+            KdfCardState::Unchanged => "Nothing was changed.".to_string(),
+            KdfCardState::NotSetBack => {
+                format!("KDF is now {t}, but keyroost hasn't set your PINs back yet.")
+            }
+            KdfCardState::PinsDefault => format!(
+                "KDF is now {t}, and the card set its PINs to the defaults \
+                 (user 123456, admin 12345678)."
+            ),
+            KdfCardState::PinsOldForm => {
+                format!("KDF is now {t}, but the card still holds your PINs in the old form.")
+            }
+            KdfCardState::UserPinSet { admin_default } => format!(
+                "KDF is now {t} and your user PIN is set; the admin PIN is still {}.",
+                if admin_default {
+                    "the default 12345678"
+                } else {
+                    "in the old form"
+                }
+            ),
+            KdfCardState::ResetCodeLeft => format!(
+                "KDF is now {t} and both PINs are yours; the old reset code is still on the \
+                 card and no longer works."
+            ),
+            KdfCardState::Unexpected => format!(
+                "KDF is now {t}, but the card answered unexpectedly, so keyroost doesn't know \
+                 which PINs it holds."
+            ),
+            KdfCardState::NotConfirmed => {
+                "The card reports a different KDF setting than the one keyroost wrote.".to_string()
+            }
+            KdfCardState::NotReadBack => format!(
+                "Your PINs are set, but keyroost couldn't read the KDF setting back to confirm \
+                 it is now {t}."
+            ),
+        }
+    }
+
+    /// Whether running the same change again finishes it: the card holds
+    /// the new setting and its PINs are in a known state, and the recovery
+    /// record is kept for that run. False where nothing is left to finish
+    /// ([`Unchanged`](Self::Unchanged); [`ResetCodeLeft`](Self::ResetCodeLeft),
+    /// whose PINs work, though its record is kept and a run of the same
+    /// change still clears the code) or where the card's state is unknown.
+    #[must_use]
+    pub fn can_finish(self) -> bool {
+        matches!(
+            self,
+            KdfCardState::NotSetBack
+                | KdfCardState::PinsDefault
+                | KdfCardState::PinsOldForm
+                | KdfCardState::UserPinSet { .. }
+                | KdfCardState::NotReadBack
+        )
+    }
+
+    /// Whether the card may have changed: anything but
+    /// [`Unchanged`](Self::Unchanged).
+    #[must_use]
+    pub fn changed(self) -> bool {
+        self != KdfCardState::Unchanged
+    }
 }
 
 /// Why a switch didn't go through.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum KdfSwitchError {
-    /// Refused before any PIN was sent.
+    /// Refused before any PIN was sent; or, for
+    /// [`KdfRefusal::KeysOnYubiKey`], by the card at the write, after which
+    /// it still held its old setting.
     Refused(KdfRefusal),
     /// The card's state, or the host's random salts, couldn't be read;
     /// no PIN was sent.
     Read(TransportError),
-    /// A step failed; nothing was sent after it.
+    /// A step failed; nothing was sent after it, but for one read of the
+    /// setting after a failed write ([`KdfStep::WriteSetting`]).
     Stopped {
         /// The setting the switch asked for.
         target: KdfTarget,
@@ -423,7 +508,12 @@ impl std::fmt::Display for KdfSwitchError {
         match self {
             KdfSwitchError::Refused(r) => write!(f, "{r}"),
             KdfSwitchError::Read(e) => write!(f, "{e}"),
-            KdfSwitchError::Stopped { step, cause, .. } => write!(f, "{step} failed: {cause}"),
+            KdfSwitchError::Stopped {
+                target,
+                step,
+                state,
+                cause,
+            } => write!(f, "{step} failed: {cause}. {}", state.sentence(*target)),
         }
     }
 }
@@ -469,10 +559,13 @@ impl OpenPgpSession {
     ///
     /// # Errors
     ///
-    /// [`KdfSwitchError::Refused`] before any PIN is sent;
+    /// [`KdfSwitchError::Refused`] before any PIN is sent, or when a
+    /// YubiKey refuses the write for its keys and keeps its setting;
     /// [`KdfSwitchError::Read`] when the card or the host's random source
     /// can't be read (no PIN sent); [`KdfSwitchError::Stopped`] at the first
-    /// step that fails, with nothing sent after it.
+    /// step that fails, with nothing sent after it but a read of the
+    /// setting after a failed write, and [`KdfCardState`] saying where that
+    /// left the card.
     pub fn switch_kdf(
         &mut self,
         target: KdfTarget,
@@ -607,10 +700,6 @@ fn fresh_value(
     }
 }
 
-/// `SW 6982`: security status not satisfied. On RESET RETRY COUNTER it
-/// means the admin PIN is no longer verified.
-const SW_SECURITY_NOT_SATISFIED: u16 = 0x6982;
-
 /// The PINs the spec sets on a reset, which a card resetting its PINs on
 /// the write holds afterwards.
 const DEFAULT_USER_PIN: &[u8] = b"123456";
@@ -627,22 +716,32 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// 3. The recovery record saved (`pins: None`); nothing is written when
 ///    it can't be.
 /// 4. `PUT DATA F9`; the session's cached setting is dropped once it is
-///    sent.
+///    sent. Without a `9000`, the setting is read once (see
+///    [`write_failed`]): still the old one, nothing changed and the record
+///    is dropped; else the state is [`KdfCardState::Unexpected`].
 /// 5. The probe: `VERIFY 81` with the default user PIN in the new form.
 ///    `9000`: the card reset its PINs. `63Cx`: it kept them. Anything else
 ///    stops.
 /// 6. RESET RETRY COUNTER to the user PIN in the new form. A card that
 ///    answers `6982` dropped the admin PIN's verified state on the write: it
-///    gets `VERIFY 83` in the form the probe implies, and one retry.
+///    gets `VERIFY 83` in the form the probe implies, and one retry. A
+///    wrong-PIN answer to that VERIFY is [`KdfCardState::Unexpected`].
 /// 7. CHANGE REFERENCE DATA 83 from the admin PIN as the card holds it
 ///    (the default in the new form, or the user's in the old form) to the
 ///    user's in the new form.
 /// 8. On a card that kept its PINs, the reset code cleared (`D3`): a card
 ///    that resets its PINs drops it itself.
 /// 9. The setting read back and compared parsed, then the record dropped.
+///    Another setting is [`KdfCardState::NotConfirmed`]; a read that
+///    fails, [`KdfCardState::NotReadBack`] (the record stays, so the next
+///    run can confirm it).
 ///
 /// The record's progress is saved after each step the card takes (best
-/// effort); a run stops at the first failure and sends nothing after it.
+/// effort). A run stops at the first failure and sends nothing after it
+/// but step 4's read; the state it reports is where the last `9000` left
+/// the card, or [`KdfCardState::Unexpected`] when a known kind of card
+/// wouldn't have answered so (a probe answer other than `9000`/`63Cx`, or
+/// a refused admin PIN in steps 6 and 7).
 #[expect(
     clippy::too_many_arguments,
     reason = "the card, the session cache, the journal, the check, the change and both PINs"
@@ -702,9 +801,16 @@ fn run_switch(
     // be gone.
     let written = tx(&pgp::put_kdf(new_value));
     *cache = None;
-    let write_failed = |e| stop(KdfStep::WriteSetting, KdfCardState::Unexpected, e);
-    let (_, sw) = written.map_err(write_failed)?;
-    ok_or_apdu("openpgp put kdf setting", sw).map_err(write_failed)?;
+    let failure = match written {
+        Ok((_, pgp::SW_OK)) => None,
+        Ok((_, sw)) => Some((Some(sw), apdu_error("openpgp put kdf setting", sw))),
+        Err(e) => Some((None, e)),
+    };
+    if let Some((refused, cause)) = failure {
+        return Err(write_failed(
+            tx, journal, check, target, &old, refused, cause,
+        ));
+    }
 
     // 5.
     let probe = Zeroizing::new(pgp::verify(
@@ -741,11 +847,9 @@ fn run_switch(
         let again = Zeroizing::new(pgp::verify(pgp::PW3_ADMIN, &admin_held));
         let (_, verify_sw) = tx(&again).map_err(user_failed)?;
         if verify_sw != pgp::SW_OK {
-            return Err(stop(
-                KdfStep::SetUserPin,
-                KdfCardState::Unexpected,
-                pin_answer_error("openpgp verify", verify_sw),
-            ));
+            let cause = pin_answer_error(verify_sw, "openpgp verify");
+            let state = unless_pin_refused(&cause, pins_state);
+            return Err(stop(KdfStep::SetUserPin, state, cause));
         }
         sw = tx(&rrc).map_err(user_failed)?.1;
     }
@@ -764,13 +868,8 @@ fn run_switch(
     ));
     let (_, sw) = tx(&crd).map_err(|e| stop(KdfStep::SetAdminPin, user_set, e))?;
     if sw != pgp::SW_OK {
-        let cause = pin_answer_error("openpgp change pin", sw);
-        // The card refused the admin PIN it should hold now.
-        let state = if matches!(cause, TransportError::OpenPgpPinRejected { .. }) {
-            KdfCardState::Unexpected
-        } else {
-            user_set
-        };
+        let cause = pin_answer_error(sw, "openpgp change pin");
+        let state = unless_pin_refused(&cause, user_set);
         return Err(stop(KdfStep::SetAdminPin, state, cause));
     }
     rec.admin_pin_set = true;
@@ -783,11 +882,13 @@ fn run_switch(
         ok_or_apdu("openpgp clear reset code", sw).map_err(left)?;
     }
 
-    // 9.
+    // 9. A read that fails says nothing about the setting; one that
+    // answers with a setting keyroost can't parse reports another one.
+    let not_read = |e| stop(KdfStep::ReadBack, KdfCardState::NotReadBack, e);
     let unconfirmed = |e| stop(KdfStep::ReadBack, KdfCardState::NotConfirmed, e);
-    let (bytes, sw) = tx(&pgp::get_kdf()).map_err(unconfirmed)?;
+    let (bytes, sw) = tx(&pgp::get_kdf()).map_err(not_read)?;
     let read = decode_kdf_reply(&bytes, sw)
-        .map_err(unconfirmed)?
+        .map_err(not_read)?
         .map_err(|e| unconfirmed(TransportError::OpenPgpKdfUnrecognized(e)))?;
     if read != new {
         return Err(unconfirmed(TransportError::OpenPgpKdfReadBackDiffers));
@@ -830,29 +931,58 @@ fn save_progress(journal: &mut dyn KdfJournal, rec: &KdfJournalRecord) {
     let _ = journal.save(rec);
 }
 
-/// A status word as a labeled APDU error.
-fn apdu_error(label: &'static str, sw: u16) -> TransportError {
-    TransportError::Apdu {
-        label,
-        sw1: (sw >> 8) as u8,
-        sw2: sw as u8,
+/// Where a PIN command the card should have taken left it, when it
+/// failed with `cause`: a refused PIN means the card holds PINs neither
+/// known kind of card would, so [`KdfCardState::Unexpected`]; anything else
+/// changed nothing, so `state`, where the last step left it.
+fn unless_pin_refused(cause: &TransportError, state: KdfCardState) -> KdfCardState {
+    if matches!(cause, TransportError::OpenPgpPinRejected { .. }) {
+        KdfCardState::Unexpected
+    } else {
+        state
     }
 }
 
-/// A PIN command's non-`9000` answer as an error, read from the status
-/// word alone: after the write the switch sends nothing past an unexpected
-/// answer, not even the tries read [`super::pin_rejected`] makes.
-fn pin_answer_error(label: &'static str, sw: u16) -> TransportError {
-    match crate::sw_tries_remaining(sw) {
-        Some(n) => TransportError::OpenPgpPinRejected {
-            tries_remaining: Some(n),
-        },
-        None if sw == SW_SECURITY_NOT_SATISFIED || sw == 0x6983 => {
-            TransportError::OpenPgpPinRejected {
-                tries_remaining: None,
-            }
+/// A write of the setting that got no `9000` (`refused` is the card's
+/// status word; `None` when no answer came back), failing with `cause`.
+/// The one command sent past it is `GET DATA F9`, a read that spends no
+/// PIN try. If the card still holds its old setting, nothing changed: the
+/// record is dropped, and a YubiKey's `6985` is its refusal to write with
+/// keys on it (unless Key Information listed none). Otherwise, the card
+/// may hold the new setting with its PINs in either form (or the read
+/// failed and it's unknown), so the record stays for the next run.
+fn write_failed(
+    tx: &mut Tx,
+    journal: &mut dyn KdfJournal,
+    check: &KdfSwitchCheck,
+    target: KdfTarget,
+    old: &pgp::Kdf,
+    refused: Option<u16>,
+    cause: TransportError,
+) -> KdfSwitchError {
+    let unchanged = match tx(&pgp::get_kdf()) {
+        Ok((bytes, sw)) => matches!(decode_kdf_reply(&bytes, sw), Ok(Ok(kdf)) if kdf == *old),
+        Err(_) => false,
+    };
+    let state = if unchanged {
+        // Best effort: a record left behind reads as stale next time.
+        let _ = journal.clear(&check.aid);
+        let yubikey = pgp::aid_manufacturer_id(&check.aid) == Some(pgp::MANUFACTURER_ID_YUBICO);
+        if refused == Some(SW_CONDITIONS_NOT_SATISFIED)
+            && yubikey
+            && check.yubikey_keys_present != Some(false)
+        {
+            return KdfSwitchError::Refused(KdfRefusal::KeysOnYubiKey);
         }
-        None => apdu_error(label, sw),
+        KdfCardState::Unchanged
+    } else {
+        KdfCardState::Unexpected
+    };
+    KdfSwitchError::Stopped {
+        target,
+        step: KdfStep::WriteSetting,
+        state,
+        cause: Box::new(cause),
     }
 }
 
