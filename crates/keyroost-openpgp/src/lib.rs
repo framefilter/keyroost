@@ -250,6 +250,10 @@ pub const TAG_ALGO_ATTR_DEC: u16 = 0x00C2;
 pub const TAG_ALGO_ATTR_AUT: u16 = 0x00C3;
 /// PW status bytes (inside [`TAG_DISCRETIONARY`], also a standalone GET DATA).
 pub const TAG_PW_STATUS: u16 = 0x00C4;
+/// Resetting code (PUT DATA with an empty body clears it).
+pub const TAG_RESETTING_CODE: u16 = 0x00D3;
+/// Key Information (`DE`): one `(key reference, status)` byte pair per key.
+pub const TAG_KEY_INFORMATION: u16 = 0x00DE;
 /// Fingerprints — 60 bytes = 3×20 (Sig, Dec, Aut).
 pub const TAG_FINGERPRINTS: u16 = 0x00C5;
 /// CA fingerprints — 60 bytes = 3×20.
@@ -338,6 +342,19 @@ pub fn get_algorithm_information() -> Vec<u8> {
 #[must_use]
 pub fn get_pw_status() -> Vec<u8> {
     get_data(TAG_PW_STATUS)
+}
+
+/// `GET DATA 00DE` — Key Information: `00 CA 00 DE 00`.
+#[must_use]
+pub fn get_key_information() -> Vec<u8> {
+    get_data(TAG_KEY_INFORMATION)
+}
+
+/// `PUT DATA 00D3` with an empty body — clear the resetting code:
+/// `00 DA 00 D3 00`.
+#[must_use]
+pub fn clear_resetting_code() -> Vec<u8> {
+    put_data(TAG_RESETTING_CODE, &[])
 }
 
 /// `GET DATA 0065` — the Cardholder Related Data aggregate (`65` wrapping
@@ -2189,6 +2206,58 @@ pub fn parse_pw_status(buf: &[u8]) -> Result<PwStatus, ParseError> {
     })
 }
 
+/// Parsed Key Information (`DE`): `(key reference, status)` pairs.
+///
+/// Key presence comes from here, not from the fingerprints: a key generated
+/// on the card has no fingerprint until the host writes one (seen on YubiKey
+/// and Token2).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyInformation {
+    entries: Vec<(u8, u8)>,
+}
+
+impl KeyInformation {
+    /// Status byte for `key_ref`, if the card listed it.
+    #[must_use]
+    pub fn status(&self, key_ref: u8) -> Option<u8> {
+        self.entries.iter().find(|e| e.0 == key_ref).map(|e| e.1)
+    }
+
+    /// True when any of the signature, decryption or authentication keys
+    /// (references `01`, `02`, `03`) has a status other than `00`. Other
+    /// references, such as `81` (attestation), are ignored.
+    #[must_use]
+    pub fn any_key_present(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|&(r, st)| (1..=3).contains(&r) && st != 0)
+    }
+}
+
+/// Parse the Key Information (`DE`) value, with or without its `DE <len>`
+/// envelope.
+///
+/// Errors: [`ParseError::UnexpectedLength`] for an odd-length body.
+pub fn parse_key_information(buf: &[u8]) -> Result<KeyInformation, ParseError> {
+    let body = if buf.len() >= 2 && buf[0] == 0xDE && buf[1] as usize == buf.len() - 2 {
+        &buf[2..]
+    } else {
+        buf
+    };
+    if body.len() % 2 != 0 {
+        return Err(ParseError::UnexpectedLength);
+    }
+    Ok(KeyInformation {
+        entries: body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| (c[0], c[1]))
+            .collect(),
+    })
+}
+
 /// A 20-byte (SHA-1-sized) OpenPGP key fingerprint.
 pub type Fingerprint = [u8; 20];
 
@@ -2527,6 +2596,33 @@ pub fn parse_generated_public_key(buf: &[u8]) -> Result<PublicKey, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_information_from_the_lab_cards() {
+        let p = |h: &str| {
+            let b: Vec<u8> = (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect();
+            parse_key_information(&b)
+        };
+        let k = p("0100020003008102").unwrap();
+        assert!(!k.any_key_present());
+        assert_eq!(k.status(0x81), Some(0x02));
+        assert!(p("0101020003008102").unwrap().any_key_present());
+        assert!(!p("010002000300").unwrap().any_key_present());
+        assert!(p("010102000300").unwrap().any_key_present());
+        assert!(p("DE06010102000300").unwrap().any_key_present());
+        assert!(!p("").unwrap().any_key_present());
+        assert!(!p("8101").unwrap().any_key_present());
+        assert_eq!(p("01"), Err(ParseError::UnexpectedLength));
+    }
+
+    #[test]
+    fn resetting_code_and_key_information_apdus() {
+        assert_eq!(get_key_information(), [0x00, 0xCA, 0x00, 0xDE, 0x00]);
+        assert_eq!(clear_resetting_code(), [0x00, 0xDA, 0x00, 0xD3, 0x00]);
+    }
 
     #[test]
     fn private_key_parts_debug_shows_no_key_bytes() {
