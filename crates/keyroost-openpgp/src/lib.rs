@@ -27,8 +27,8 @@ use zeroize::Zeroizing;
 
 mod kdf;
 pub use kdf::{
-    get_kdf, parse_kdf, Kdf, KdfError, KdfHash, KdfParams, PinRole, EXT_CAP_KDF, KDF_MAX_COUNT,
-    TAG_KDF,
+    get_kdf, kdf_on_value, parse_kdf, put_kdf, Kdf, KdfError, KdfHash, KdfParams, PinRole,
+    EXT_CAP_KDF, KDF_MAX_COUNT, KDF_OFF_VALUE, KDF_SALT_LEN, KDF_WRITE_COUNT, TAG_KDF,
 };
 
 // ---------------------------------------------------------------------------
