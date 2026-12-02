@@ -234,8 +234,9 @@ for test rounds on real keys, #contributors for coordinating work. Channels are
 public and readable without an account, so never post PINs, secrets, or key
 serials. Help there comes from the community and is not official support.
 Bugs and feature requests go in [GitHub issues](https://github.com/framefilter/keyroost/issues),
-design discussion in [Discussions](https://github.com/framefilter/keyroost/discussions),
-and security reports through [SECURITY.md](SECURITY.md), never in chat.
+and design discussion in [Discussions](https://github.com/framefilter/keyroost/discussions).
+Report security problems privately with "Report a vulnerability" on the
+repository's Security tab (see [SECURITY.md](SECURITY.md)), never in chat.
 
 ## Independence, trademarks & acknowledgements
 
