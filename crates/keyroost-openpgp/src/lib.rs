@@ -85,6 +85,67 @@ pub fn aid_manufacturer_id(aid: &[u8]) -> Option<u16> {
     Some(u16::from_be_bytes([aid[8], aid[9]]))
 }
 
+/// The OpenPGP card spec version (major, minor) from an AID, i.e. bytes 6..8
+/// of `D2 76 00 01 24 01 <version:2> ...` (`03 04` is spec 3.4). `None` when
+/// `aid` doesn't begin with [`AID_PREFIX`] or is shorter than 8 bytes.
+#[must_use]
+pub fn aid_version(aid: &[u8]) -> Option<(u8, u8)> {
+    if aid.len() < 8 || aid[0..6] != AID_PREFIX {
+        return None;
+    }
+    Some((aid[6], aid[7]))
+}
+
+/// Instruction of Yubico's vendor "get version" command, a YubiKey firmware
+/// version query (`00 F1 00 00`). Source: the `yubikit` library's
+/// `OpenPgpSession._read_version`, which reads three BCD bytes. Checked on
+/// hardware: a YubiKey 5.7.4 answered `9000` with `05 07 04`; a Nitrokey 3
+/// and a Token2 key answered `6D00`.
+pub const INS_YUBICO_GET_VERSION: u8 = 0xF1;
+
+/// The Yubico firmware-version command APDU (`00 F1 00 00 00`).
+#[must_use]
+pub fn get_yubico_version() -> Vec<u8> {
+    vec![0x00, INS_YUBICO_GET_VERSION, 0x00, 0x00, 0x00]
+}
+
+/// Decode a [`get_yubico_version`] reply body (the data without the status
+/// word): three BCD bytes, major, minor, patch (`05 07 04` is 5.7.4,
+/// `05 10 02` is 5.10.2). `None` when it is not exactly three bytes or any
+/// nibble is not a decimal digit.
+#[must_use]
+pub fn parse_yubico_version(reply: &[u8]) -> Option<(u8, u8, u8)> {
+    fn bcd(b: u8) -> Option<u8> {
+        let (hi, lo) = (b >> 4, b & 0x0F);
+        (hi <= 9 && lo <= 9).then_some(hi * 10 + lo)
+    }
+    match reply {
+        [a, b, c] => Some((bcd(*a)?, bcd(*b)?, bcd(*c)?)),
+        _ => None,
+    }
+}
+
+/// The oldest YubiKey firmware the KDF switch was checked on.
+pub const YUBICO_KDF_TESTED_FROM: (u8, u8, u8) = (5, 2, 3);
+
+/// Whether the KDF switch was checked on this card's family: a Yubico card
+/// (manufacturer `0x0006`) running firmware [`YUBICO_KDF_TESTED_FROM`] or
+/// newer (`yubico_firmware`, from [`parse_yubico_version`]; only read for
+/// Yubico, and `None` is not tested), or a Nitrokey (`0x000F`) or Token2
+/// (`0x0011`) card on OpenPGP card spec 3.4 or newer. Any other vendor, or an
+/// AID that does not parse, is not tested.
+#[must_use]
+pub fn kdf_switch_tested(aid: &[u8], yubico_firmware: Option<(u8, u8, u8)>) -> bool {
+    let (Some(mfr), Some(ver)) = (aid_manufacturer_id(aid), aid_version(aid)) else {
+        return false;
+    };
+    match mfr {
+        MANUFACTURER_ID_YUBICO => yubico_firmware.is_some_and(|f| f >= YUBICO_KDF_TESTED_FROM),
+        MANUFACTURER_ID_NITROKEY | MANUFACTURER_ID_TOKEN2 => ver >= (3, 4),
+        _ => false,
+    }
+}
+
 /// Whether a User Interaction Flag reply ([`TAG_UIF_SIG`] and the other two)
 /// says using the key asks for a touch: `Some(false)` for `00` (off),
 /// `Some(true)` for any other setting (on, permanently on, cached), `None`
@@ -4269,6 +4330,43 @@ mod manufacturer_tests {
         assert!(!may_ask_touch_to_write(Some(0x000F)));
         assert!(may_ask_touch_to_write(Some(MANUFACTURER_ID_TOKEN2)));
         assert!(may_ask_touch_to_write(None));
+    }
+
+    fn aid(ver: [u8; 2], mfr: u16) -> [u8; 16] {
+        let mut a = [0u8; 16];
+        a[..6].copy_from_slice(&AID_PREFIX);
+        a[6..8].copy_from_slice(&ver);
+        a[8..10].copy_from_slice(&mfr.to_be_bytes());
+        a
+    }
+
+    #[test]
+    fn kdf_tested_families() {
+        let y = aid([3, 4], 0x0006);
+        assert!(kdf_switch_tested(&y, Some((5, 7, 4))));
+        assert!(kdf_switch_tested(&y, Some((5, 2, 3))));
+        assert!(!kdf_switch_tested(&y, Some((5, 2, 2))));
+        assert!(!kdf_switch_tested(&y, None));
+        assert!(kdf_switch_tested(&aid([3, 4], 0x000F), None));
+        assert!(!kdf_switch_tested(&aid([3, 3], 0x000F), None));
+        assert!(kdf_switch_tested(&aid([3, 4], 0x0011), None));
+        assert!(!kdf_switch_tested(&aid([3, 3], 0x0011), None));
+        assert!(!kdf_switch_tested(&aid([3, 4], 0xF1D0), None));
+        assert!(!kdf_switch_tested(&aid([3, 4], 0xF517), None));
+        assert!(!kdf_switch_tested(
+            &aid([3, 4], 0x0006)[..9],
+            Some((5, 7, 4))
+        ));
+    }
+
+    #[test]
+    fn yubico_version_reply() {
+        assert_eq!(parse_yubico_version(&[5, 7, 4]), Some((5, 7, 4)));
+        assert_eq!(parse_yubico_version(&[0x05, 0x10, 0x02]), Some((5, 10, 2)));
+        assert_eq!(parse_yubico_version(&[5, 7]), None);
+        assert_eq!(parse_yubico_version(&[5, 0x0A, 0]), None);
+        assert_eq!(get_yubico_version(), [0x00, 0xF1, 0x00, 0x00, 0x00]);
+        assert_eq!(aid_version(&aid([3, 4], 6)), Some((3, 4)));
     }
 
     #[test]
