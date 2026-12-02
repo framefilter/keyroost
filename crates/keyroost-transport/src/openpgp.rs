@@ -1655,7 +1655,7 @@ fn pin_tries_for(tx: &mut Tx, pw_ref: u8) -> Option<u8> {
 /// wrong PIN (spec form `63Cx`; YubiKey form `6982`/`6983` without a count,
 /// followed by a PW-status read), else a generic APDU error labeled `label`.
 fn pin_rejected(tx: &mut Tx, sw: u16, pw_ref: u8, label: &'static str) -> TransportError {
-    match pin_answer_error(sw, label) {
+    match pin_answer_error(label, sw) {
         TransportError::OpenPgpPinRejected {
             tries_remaining: None,
         } => TransportError::OpenPgpPinRejected {
@@ -1668,7 +1668,7 @@ fn pin_rejected(tx: &mut Tx, sw: u16, pw_ref: u8, label: &'static str) -> Transp
 /// [`pin_rejected`] from the status word alone, without the PW-status
 /// read: a YubiKey-form wrong PIN (`6982`/`6983`) leaves the count
 /// unknown. For a caller that may send nothing after an unexpected answer.
-fn pin_answer_error(sw: u16, label: &'static str) -> TransportError {
+fn pin_answer_error(label: &'static str, sw: u16) -> TransportError {
     if let Some(n) = crate::sw_tries_remaining(sw) {
         return TransportError::OpenPgpPinRejected {
             tries_remaining: Some(n),

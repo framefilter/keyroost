@@ -1554,6 +1554,7 @@ fn a_second_refusal_of_the_user_pin_reset_stops() {
             &err,
             KdfSwitchError::Stopped {
                 step: KdfStep::SetUserPin,
+                state: KdfCardState::PinsDefault,
                 ..
             }
         ),
@@ -1750,6 +1751,13 @@ fn a_card_fitting_neither_kind_costs_at_most_one_admin_try() {
     ));
     assert_eq!(card.admin_failures, 1);
     assert_eq!(run.sent.last().unwrap()[..4], hexbytes("00240083")[..]);
+    // The record stays: the card holds the new setting.
+    let rec = journal.load(&card.aid()).unwrap();
+    assert_eq!(
+        (rec.pins, rec.user_pin_set, rec.admin_pin_set),
+        (Some(PinBehavior::Reset), true, false)
+    );
+    assert_eq!(journal.cleared, 0);
 }
 
 #[test]
@@ -1995,7 +2003,7 @@ fn stop_messages_say_where_the_card_is() {
 
     // Every state's sentence, can_finish and changed.
     use KdfCardState as S;
-    let rows: [(KdfCardState, &str, bool); 10] = [
+    let rows: [(KdfCardState, &str, bool); 12] = [
         (S::Unchanged, "Nothing was changed.", false),
         (
             S::NotSetBack,
@@ -2029,9 +2037,20 @@ fn stop_messages_say_where_the_card_is() {
         ),
         (
             S::ResetCodeLeft,
-            "KDF is now off and both PINs are yours; the old reset code is still on the card \
-             and no longer works.",
-            false,
+            "KDF is now off and both PINs are yours; the old reset code may still be on the \
+             card, and it no longer works.",
+            true,
+        ),
+        (
+            S::NoAnswer,
+            "KDF is now off, but the card stopped answering partway, so keyroost can't tell \
+             which PINs it holds now.",
+            true,
+        ),
+        (
+            S::SettingUnknown,
+            "keyroost couldn't tell whether the card took the new KDF setting.",
+            true,
         ),
         (
             S::Unexpected,
@@ -2222,76 +2241,264 @@ fn a_refused_write_reports_nothing_changed() {
     assert_eq!(run.cache, None);
 }
 
+/// How one APDU of a run fails.
+#[derive(Debug, Clone, Copy)]
+enum Fault {
+    /// The card doesn't run it and answers this status word.
+    Status(u16),
+    /// The card never gets it; no answer.
+    NotSent,
+    /// The card runs it, and its answer is lost.
+    AnswerLost,
+}
+
+/// An exchange answering as `card` does, but `fault` on the first APDU
+/// after the write that `hit` matches.
+fn faulting(
+    hit: impl Fn(&[u8]) -> bool,
+    fault: Fault,
+) -> impl FnMut(&mut ModelCard, &[u8]) -> Result<(Vec<u8>, u16), TransportError> {
+    let mut armed = true;
+    move |card, apdu| {
+        if !(armed && hit(apdu)) {
+            return Ok(card.answer(apdu));
+        }
+        armed = false;
+        match fault {
+            Fault::Status(sw) => Ok((vec![], sw)),
+            Fault::NotSent => Err(card_gone()),
+            Fault::AnswerLost => {
+                card.answer(apdu);
+                Err(card_gone())
+            }
+        }
+    }
+}
+
+/// A record's progress: `pins`, `user_pin_set`, `admin_pin_set`.
+type Progress = (Option<PinBehavior>, bool, bool);
+
+/// The progress of `card`'s record, if any.
+fn flags(journal: &mut MemJournal, card: &ModelCard) -> Option<Progress> {
+    journal
+        .load(&card.aid())
+        .map(|r| (r.pins, r.user_pin_set, r.admin_pin_set))
+}
+
 #[test]
 fn a_write_without_an_answer_is_read_back_before_saying_anything() {
-    // The write never reached the card: the re-read finds the old value.
-    let mut journal = MemJournal::default();
-    let run = run_on_through(&mut ModelCard::token2(), &mut journal, &mut |card, apdu| {
-        if is_put_f9(apdu) {
-            Err(card_gone())
-        } else {
+    use KdfCardState as S;
+    let none = Some((None, false, false));
+    // The write's fault, the re-read's (`None`: as the card answers, or
+    // this value with 9000), and where that leaves the card and record.
+    let rows = [
+        // Never reached the card: the re-read finds the old value.
+        (Fault::NotSent, None, None, S::Unchanged, None),
+        // Taken, answer lost: the re-read finds the new value, so the
+        // card is written and the PINs aren't set back.
+        (Fault::AnswerLost, None, None, S::NotSetBack, none),
+        // Refused (or no answer) and the re-read fails or finds a third
+        // setting: whether the card took the write is unknown.
+        (
+            Fault::Status(0x6A80),
+            Some(Fault::Status(0x6F00)),
+            None,
+            S::SettingUnknown,
+            none,
+        ),
+        (
+            Fault::Status(0x6A80),
+            Some(Fault::NotSent),
+            None,
+            S::SettingUnknown,
+            none,
+        ),
+        (
+            Fault::Status(0x6A80),
+            None,
+            Some(other_on_value()),
+            S::SettingUnknown,
+            none,
+        ),
+        (
+            Fault::NotSent,
+            Some(Fault::NotSent),
+            None,
+            S::SettingUnknown,
+            none,
+        ),
+        (
+            Fault::NotSent,
+            None,
+            Some(other_on_value()),
+            S::SettingUnknown,
+            none,
+        ),
+    ];
+    for (write, reread, third, state, record) in rows {
+        let mut card = ModelCard::token2();
+        let mut journal = MemJournal::default();
+        let mut put = faulting(is_put_f9, write);
+        let mut get = reread.map(|f| faulting(is_read_f9, f));
+        let run = run_on_through(&mut card, &mut journal, &mut |card, apdu| {
+            if is_put_f9(apdu) {
+                return put(card, apdu);
+            }
+            if is_read_f9(apdu) {
+                if let Some(value) = &third {
+                    return Ok((value.clone(), OK));
+                }
+                if let Some(get) = &mut get {
+                    return get(card, apdu);
+                }
+            }
             Ok(card.answer(apdu))
+        });
+        let row = format!("{write:?} / {reread:?} / {third:?}");
+        assert_eq!(stopped_at(&run), (KdfStep::WriteSetting, state), "{row}");
+        assert!(is_read_f9(run.sent.last().unwrap()), "{row}");
+        assert_eq!(run.sent.len(), 4, "{row}");
+        // The cause is the write's answer, not the re-read's.
+        match write {
+            Fault::Status(_) => assert!(
+                matches!(
+                    cause_of(&run),
+                    TransportError::Apdu {
+                        sw1: 0x6A,
+                        sw2: 0x80,
+                        ..
+                    }
+                ),
+                "{row}"
+            ),
+            _ => assert!(matches!(cause_of(&run), TransportError::Pcsc(_)), "{row}"),
         }
-    });
-    assert_eq!(
-        stopped_at(&run),
-        (KdfStep::WriteSetting, KdfCardState::Unchanged)
-    );
-    assert!(matches!(cause_of(&run), TransportError::Pcsc(_)));
-    assert!(is_read_f9(run.sent.last().unwrap()));
-    assert!(journal.records.is_empty());
-    assert_eq!(run.cache, None);
+        assert_eq!(flags(&mut journal, &card), record, "{row}");
+        assert_eq!(journal.cleared, usize::from(record.is_none()), "{row}");
+        assert_eq!(card.admin_failures, 0, "{row}");
+        assert_eq!(run.cache, None, "{row}");
+    }
+}
 
-    // The card took the write and its answer was lost: the setting
-    // changed, so the record stays for the next run.
-    let mut card = ModelCard::token2();
-    let mut journal = MemJournal::default();
-    let run = run_on_through(&mut card, &mut journal, &mut |card, apdu| {
-        let reply = card.answer(apdu);
-        if is_put_f9(apdu) {
-            Err(card_gone())
+#[test]
+fn each_stop_after_the_write_says_where_the_card_is() {
+    use KdfCardState as S;
+    type Hit = fn(&[u8]) -> bool;
+    let probe: Hit = |a| a == verify_apdu(0x81, &hexbytes(SPEC_87));
+    let rrc: Hit = |a| a.starts_with(&hexbytes("002C0281"));
+    let crd: Hit = |a| a.starts_with(&hexbytes("00240083"));
+    let d3: Hit = |a| a == hexbytes(CLEAR_RESET_CODE);
+    let reset = Some(PinBehavior::Reset);
+    let kept = Some(PinBehavior::Kept);
+    // The card, the APDU that fails and how, and the state and record
+    // progress that leaves.
+    let rows = [
+        // A reset-kind card (Token2).
+        (
+            true,
+            probe,
+            Fault::AnswerLost,
+            S::NotSetBack,
+            (None, false, false),
+        ),
+        (
+            true,
+            rrc,
+            Fault::Status(0x6A80),
+            S::PinsDefault,
+            (reset, false, false),
+        ),
+        (
+            true,
+            rrc,
+            Fault::AnswerLost,
+            S::NoAnswer,
+            (reset, false, false),
+        ),
+        (
+            true,
+            crd,
+            Fault::Status(0x6A80),
+            S::UserPinSet {
+                admin_default: true,
+            },
+            (reset, true, false),
+        ),
+        (
+            true,
+            crd,
+            Fault::AnswerLost,
+            S::NoAnswer,
+            (reset, true, false),
+        ),
+        // A kept-kind card (Nitrokey).
+        (
+            false,
+            probe,
+            Fault::AnswerLost,
+            S::NotSetBack,
+            (None, false, false),
+        ),
+        (
+            false,
+            rrc,
+            Fault::Status(0x6A80),
+            S::PinsOldForm,
+            (kept, false, false),
+        ),
+        (
+            false,
+            rrc,
+            Fault::NotSent,
+            S::NoAnswer,
+            (kept, false, false),
+        ),
+        (
+            false,
+            crd,
+            Fault::Status(0x6A80),
+            S::UserPinSet {
+                admin_default: false,
+            },
+            (kept, true, false),
+        ),
+        (false, crd, Fault::NotSent, S::NoAnswer, (kept, true, false)),
+        (
+            false,
+            d3,
+            Fault::Status(0x6A80),
+            S::ResetCodeLeft,
+            (kept, true, true),
+        ),
+        (
+            false,
+            d3,
+            Fault::AnswerLost,
+            S::ResetCodeLeft,
+            (kept, true, true),
+        ),
+    ];
+    for (i, (reset_kind, hit, fault, state, record)) in rows.into_iter().enumerate() {
+        let mut card = if reset_kind {
+            ModelCard::token2()
         } else {
-            Ok(reply)
-        }
-    });
-    assert_eq!(
-        stopped_at(&run),
-        (KdfStep::WriteSetting, KdfCardState::Unexpected)
-    );
-    assert!(is_read_f9(run.sent.last().unwrap()));
-    assert_eq!(journal.load(&card.aid()), Some(on_record(&card)));
-
-    // A refused write whose re-read fails: unknown, so the record stays.
-    for reread in [Ok((vec![], 0x6F00)), Err(card_gone())] {
-        let mut card = ModelCard {
-            f9_write_sw: Some(0x6A80),
-            ..ModelCard::nitrokey()
+            ModelCard {
+                rc: Some(b"resetcode".to_vec()),
+                tries_rc: MODEL_MAX_TRIES,
+                ..ModelCard::nitrokey()
+            }
         };
         let mut journal = MemJournal::default();
-        let mut reread = Some(reread);
-        let run = run_on_through(&mut card, &mut journal, &mut |card, apdu| {
-            let reply = card.answer(apdu);
-            if is_read_f9(apdu) {
-                reread.take().unwrap()
-            } else {
-                Ok(reply)
-            }
-        });
-        assert_eq!(
-            stopped_at(&run),
-            (KdfStep::WriteSetting, KdfCardState::Unexpected)
+        let run = run_on_through(&mut card, &mut journal, &mut faulting(hit, fault));
+        assert_eq!(stopped_at(&run).1, state, "row {i}");
+        assert!(
+            hit(run.sent.last().unwrap()),
+            "row {i}: nothing after the failure"
         );
-        // The cause is the write's answer, not the re-read's.
-        assert!(matches!(
-            cause_of(&run),
-            TransportError::Apdu {
-                sw1: 0x6A,
-                sw2: 0x80,
-                ..
-            }
-        ));
-        assert_eq!(run.sent.len(), 4);
-        assert_eq!(journal.load(&card.aid()), Some(on_record(&card)));
+        assert_eq!(flags(&mut journal, &card), Some(record), "row {i}");
+        assert_eq!(journal.cleared, 0, "row {i}");
+        assert_eq!(card.admin_failures, 0, "row {i}");
+        assert!(state.can_finish(), "row {i}");
     }
 }
 
@@ -2321,9 +2528,12 @@ fn a_failed_read_back_is_not_reported_as_a_different_setting() {
             is_apdu
         );
         assert!(is_read_f9(run.sent.last().unwrap()));
-        let rec = journal.load(&card.aid()).unwrap();
-        assert!(rec.user_pin_set && rec.admin_pin_set);
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((Some(PinBehavior::Kept), true, true))
+        );
         assert_eq!(journal.cleared, 0);
+        assert_eq!(card.admin_failures, 0);
     }
 }
 
@@ -2366,12 +2576,12 @@ fn a_refused_implied_admin_pin_is_unexpected() {
         drops_admin_on_write: true,
         ..ModelCard::token2()
     };
-    let run = run_on_through(&mut card, &mut MemJournal::default(), &mut |card, apdu| {
-        let reply = card.answer(apdu);
+    let mut journal = MemJournal::default();
+    let run = run_on_through(&mut card, &mut journal, &mut |card, apdu| {
         if apdu.starts_with(&hexbytes("00200083")) && card.f9_written {
             Ok((vec![], 0x6A80))
         } else {
-            Ok(reply)
+            Ok(card.answer(apdu))
         }
     });
     assert_eq!(
@@ -2379,6 +2589,16 @@ fn a_refused_implied_admin_pin_is_unexpected() {
         (KdfStep::SetUserPin, KdfCardState::PinsDefault)
     );
     assert_eq!(run.sent.len(), 6);
+    assert_eq!(
+        run.sent.last(),
+        Some(&verify_apdu(0x83, &hexbytes(SPEC_88)))
+    );
+    let rec = journal.load(&card.aid()).unwrap();
+    assert_eq!(
+        (rec.pins, rec.user_pin_set, rec.admin_pin_set),
+        (Some(PinBehavior::Reset), false, false)
+    );
+    assert_eq!(card.admin_failures, 0);
 }
 
 #[test]
