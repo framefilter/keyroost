@@ -768,9 +768,10 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// PIN still unknown a check could spend the try a typo needs, so the
 /// caller must make sure the user meant them (R10). That `VERIFY 83` is
 /// the first check of the typed admin PIN (unless it sends the default),
-/// so a refusal leaving tries is a typo: the run stops where the record
-/// left the card, with the PIN-rejected cause. A blocked admin PIN, or
-/// none left, is [`KdfCardState::Unexpected`]: the check needed two.
+/// so a refusal leaving tries (or a `6982` with no count) is a typo: the
+/// run stops where the record left the card, with the PIN-rejected
+/// cause. A blocked admin PIN, or none left, is
+/// [`KdfCardState::Unexpected`]: the check needed two.
 ///
 /// The record's progress is saved after each step the card takes (best
 /// effort). A run stops at the first failure and sends nothing after it
@@ -804,16 +805,9 @@ fn run_switch(
         stopped(target, step, state, cause)
     };
     // A finish run's first VERIFY 83 with a PIN the user typed is that
-    // PIN's first check: a refusal that leaves tries is a typo, leaving
-    // the card in `state`. The check refused fewer than two tries, so a
-    // blocked PIN, or none left, is not a typo.
-    let first_check = |typed: bool, step, state, cause: TransportError| {
-        let typo = matches!(
-            cause,
-            TransportError::OpenPgpPinRejected {
-                tries_remaining: Some(n)
-            } if n > 0
-        );
+    // PIN's first check: a typo (see `check_admin`) leaves the card in
+    // `state`.
+    let first_check = |typed: bool, step, state, (cause, typo): (TransportError, bool)| {
         if typed && typo {
             stopped(target, step, state, cause)
         } else {
@@ -896,7 +890,7 @@ fn run_switch(
         let user_failed = |e| stop(KdfStep::SetUserPin, pins_state, e);
         let user_lost = |e| stop(KdfStep::SetUserPin, KdfCardState::NoAnswer, e);
         if !admin_verified {
-            verify_admin(tx, &admin_held).map_err(|e| {
+            check_admin(tx, &admin_held).map_err(|e| {
                 first_check(
                     pins == PinBehavior::Kept,
                     KdfStep::SetUserPin,
@@ -926,7 +920,7 @@ fn run_switch(
     if !rec.admin_pin_set {
         let user_set = recorded_state(&rec);
         if !admin_verified {
-            verify_admin(tx, &admin_held).map_err(|e| {
+            check_admin(tx, &admin_held).map_err(|e| {
                 first_check(pins == PinBehavior::Kept, KdfStep::SetAdminPin, user_set, e)
             })?;
         }
@@ -944,7 +938,7 @@ fn run_switch(
         rec.admin_pin_set = true;
         save_progress(journal, &rec);
     } else if !admin_verified {
-        verify_admin(tx, &new.derive(admin, admin_pin))
+        check_admin(tx, &new.derive(admin, admin_pin))
             .map_err(|e| first_check(true, KdfStep::CheckAdminPin, recorded_state(&rec), e))?;
     }
 
@@ -1048,13 +1042,22 @@ fn stopped(
 /// `VERIFY 83` with `pin` (as the card compares it); a status other than
 /// `9000` maps from the status word alone, with no `C4` read after it.
 fn verify_admin(tx: &mut Tx, pin: &[u8]) -> Result<(), TransportError> {
+    check_admin(tx, pin).map_err(|(cause, _)| cause)
+}
+
+/// [`verify_admin`], with whether a refusal could be a typo: one that
+/// leaves tries (`63Cx` with x > 0), or `6982` with no count. A blocked
+/// PIN (`6983`) or none left (`63C0`) isn't: the check refuses a switch
+/// with fewer than [`KDF_MIN_ADMIN_TRIES`].
+fn check_admin(tx: &mut Tx, pin: &[u8]) -> Result<(), (TransportError, bool)> {
     let apdu = Zeroizing::new(pgp::verify(pgp::PW3_ADMIN, pin));
-    let (_, sw) = tx(&apdu)?;
+    let (_, sw) = tx(&apdu).map_err(|e| (e, false))?;
     if sw == pgp::SW_OK {
-        Ok(())
-    } else {
-        Err(pin_answer_error("openpgp verify", sw))
+        return Ok(());
     }
+    let typo =
+        sw == SW_SECURITY_NOT_SATISFIED || crate::sw_tries_remaining(sw).is_some_and(|n| n > 0);
+    Err((pin_answer_error("openpgp verify", sw), typo))
 }
 
 /// Where the card is, by the last step a recovery record marks as done:

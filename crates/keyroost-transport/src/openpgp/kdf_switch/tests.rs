@@ -3312,22 +3312,34 @@ fn finishing_a_change_to_off_checks_the_admin_pin_in_the_records_old_form() {
 }
 
 #[test]
-fn a_blocked_admin_pin_on_a_finish_run_is_unexpected() {
-    // A typo leaves tries (the check refuses with fewer than two). A
-    // first check of the typed admin PIN that finds it blocked, or with
-    // no tries left, isn't a typo: nothing to finish by running again.
+fn the_first_admin_check_on_a_finish_run_tells_a_typo_from_a_blocked_pin() {
+    use KdfCardState as S;
+    // A typo leaves tries (the check refuses with fewer than two); a card
+    // may refuse one with 6982 and no count. A first check of the typed
+    // admin PIN that finds it blocked, or with no tries left, isn't a
+    // typo: nothing to finish by running again.
     let kept = Some(PinBehavior::Kept);
+    let reset = Some(PinBehavior::Reset);
     let v83: fn(&[u8]) -> bool = |a| a.starts_with(&hexbytes("00200083"));
-    for (i, (point, sw)) in [
-        ((kept, false, false), 0x6983),
-        ((kept, true, false), 0x6983),
-        ((kept, true, true), 0x6983),
-        ((kept, false, false), 0x63C0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (mut card, rec) = interrupted(false, point);
+    let rows: [(bool, Progress, u16, S); 8] = [
+        (false, (kept, false, false), 0x6983, S::Unexpected),
+        (false, (kept, true, false), 0x6983, S::Unexpected),
+        (false, (kept, true, true), 0x6983, S::Unexpected),
+        (false, (kept, false, false), 0x63C0, S::Unexpected),
+        (false, (kept, false, false), 0x6982, S::PinsOldForm),
+        (
+            false,
+            (kept, true, false),
+            0x6982,
+            S::UserPinSet {
+                admin_default: false,
+            },
+        ),
+        (false, (kept, true, true), 0x6982, S::ResetCodeLeft),
+        (true, (reset, true, true), 0x6982, S::NotReadBack),
+    ];
+    for (i, (reset_kind, point, sw, expected)) in rows.into_iter().enumerate() {
+        let (mut card, rec) = interrupted(reset_kind, point);
         let (run, mut journal) = finish_through(
             &mut card,
             rec.clone(),
@@ -3335,18 +3347,19 @@ fn a_blocked_admin_pin_on_a_finish_run_is_unexpected() {
             &mut faulting(v83, Fault::Status(sw)),
         );
         let state = stopped_at(&run).1;
-        assert_eq!(state, KdfCardState::Unexpected, "case {i}");
-        assert!(!state.can_finish(), "case {i}");
+        assert_eq!(state, expected, "row {i}");
+        assert_eq!(state.can_finish(), expected != S::Unexpected, "row {i}");
         assert!(
             matches!(cause_of(&run), TransportError::OpenPgpPinRejected { .. }),
-            "case {i}"
+            "row {i}"
         );
-        assert!(v83(run.sent.last().unwrap()), "case {i}");
-        assert_eq!(run.sent.len(), 1, "case {i}");
+        assert!(v83(run.sent.last().unwrap()), "row {i}");
+        assert_eq!(run.sent.len(), 1, "row {i}");
         assert_eq!(
             flags(&mut journal, &card),
             Some((rec.pins, rec.user_pin_set, rec.admin_pin_set)),
-            "case {i}"
+            "row {i}"
         );
+        assert_eq!(journal.cleared, 0, "row {i}");
     }
 }
