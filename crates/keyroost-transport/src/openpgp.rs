@@ -19,8 +19,8 @@ use zeroize::Zeroizing;
 
 mod kdf_switch;
 pub use kdf_switch::{
-    KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfSwitchCheck, KdfTarget, PinBehavior,
-    KDF_MIN_ADMIN_TRIES,
+    KdfCardState, KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfStep, KdfSwitchCheck,
+    KdfSwitchDone, KdfSwitchError, KdfTarget, PinBehavior, KDF_MIN_ADMIN_TRIES,
 };
 
 /// `SW 6A82`: selected file/application not found — i.e. no OpenPGP applet.

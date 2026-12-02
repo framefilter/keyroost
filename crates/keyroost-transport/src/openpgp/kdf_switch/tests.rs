@@ -1137,3 +1137,854 @@ fn check_does_not_trust_a_record_that_disagrees_with_itself() {
     assert_eq!(check.pending, KdfPending::Finish(off));
     assert_eq!(check.offered(), Some(KdfTarget::Off));
 }
+
+// --- the switch ---------------------------------------------------------
+
+/// [`USER`] and [`ADMIN`] under `spec_do`'s user and admin salts,
+/// computed independently of keyroost's S2K.
+const U: &str = "1D77F68C5B95929812AAE9C6530BB3B50F5F6717916F50CCBBE5F4991FFE10C2";
+const A: &str = "134912A3AAFB0AFB702EA28509A7674C123BB1BA733656A43303B92B6D55FFC8";
+
+fn verify_apdu(pw_ref: u8, pin: &[u8]) -> Vec<u8> {
+    apdu([0x00, 0x20, 0x00, pw_ref], pin)
+}
+
+fn put_f9_apdu(value: &[u8]) -> Vec<u8> {
+    apdu([0x00, 0xDA, 0x00, 0xF9], value)
+}
+
+fn rrc_apdu(pw1: &[u8]) -> Vec<u8> {
+    apdu([0x00, 0x2C, 0x02, 0x81], pw1)
+}
+
+fn change_admin_apdu(old: &[u8], new: &[u8]) -> Vec<u8> {
+    apdu([0x00, 0x24, 0x00, 0x83], &[old, new].concat())
+}
+
+const CLEAR_RESET_CODE: &str = "00DA00D300";
+const READ_F9: &str = "00CA00F900";
+
+/// What one run of the switch did after its check.
+struct Run {
+    result: Result<KdfSwitchDone, KdfSwitchError>,
+    /// The APDUs sent after the check, and the status word each got.
+    sent: Vec<Vec<u8>>,
+    sws: Vec<u16>,
+    /// The session's cached setting afterwards.
+    cache: Option<pgp::Kdf>,
+}
+
+/// Check `card`, then run the switch to `target` writing `new_value`
+/// with [`USER`] and [`ADMIN`], the cache starting as `cache`.
+fn run_on(
+    card: &mut ModelCard,
+    journal: &mut MemJournal,
+    target: KdfTarget,
+    new_value: &[u8],
+    cache: Option<pgp::Kdf>,
+) -> Run {
+    run_typed(card, journal, target, new_value, cache, USER, ADMIN)
+}
+
+/// [`run_on`] with the PINs `user` and `admin` typed.
+fn run_typed(
+    card: &mut ModelCard,
+    journal: &mut MemJournal,
+    target: KdfTarget,
+    new_value: &[u8],
+    cache: Option<pgp::Kdf>,
+    user: &[u8],
+    admin: &[u8],
+) -> Run {
+    let check = check_on(card, journal);
+    let before = card.sent.len();
+    let mut cache = cache;
+    let mut sws = Vec::new();
+    let result = {
+        let mut tx = |apdu: &[u8]| {
+            let reply = card.answer(apdu);
+            sws.push(reply.1);
+            Ok(reply)
+        };
+        run_switch(
+            &mut tx, &mut cache, journal, &check, target, new_value, admin, user,
+        )
+    };
+    Run {
+        result,
+        sent: card.sent[before..].to_vec(),
+        sws,
+        cache,
+    }
+}
+
+/// The records a run saves, in order, from its first one.
+fn progress(first: &KdfJournalRecord, pins: PinBehavior) -> Vec<KdfJournalRecord> {
+    let probed = KdfJournalRecord {
+        pins: Some(pins),
+        ..first.clone()
+    };
+    let user = KdfJournalRecord {
+        user_pin_set: true,
+        ..probed.clone()
+    };
+    let admin = KdfJournalRecord {
+        admin_pin_set: true,
+        ..user.clone()
+    };
+    vec![first.clone(), probed, user, admin]
+}
+
+#[test]
+fn reset_kind_turns_on_and_sets_the_pins_back() {
+    let mut card = ModelCard::token2();
+    let mut journal = MemJournal::default();
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::On,
+        &spec_do(),
+        Some(pgp::Kdf::Off),
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, USER),
+            verify_apdu(0x83, ADMIN),
+            put_f9_apdu(&spec_do()),
+            verify_apdu(0x81, &hexbytes(SPEC_87)),
+            rrc_apdu(&hexbytes(U)),
+            change_admin_apdu(&hexbytes(SPEC_88), &hexbytes(A)),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK; 7]);
+    assert_eq!(
+        run.result.unwrap(),
+        KdfSwitchDone {
+            target: KdfTarget::On,
+            pins: PinBehavior::Reset,
+            finished_earlier_change: false,
+            tested: true,
+        }
+    );
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+    assert_eq!((card.tries_pw1, card.tries_pw3), (3, 3));
+    assert_eq!(card.admin_failures, 0);
+    assert_eq!(
+        journal.history,
+        progress(&on_record(&card), PinBehavior::Reset)
+    );
+    assert_eq!(journal.cleared, 1);
+    assert!(journal.records.is_empty());
+    assert_eq!(run.cache, None);
+}
+
+#[test]
+fn kept_kind_turns_on_and_clears_the_reset_code() {
+    let mut card = ModelCard {
+        rc: Some(b"resetcode".to_vec()),
+        tries_rc: MODEL_MAX_TRIES,
+        ..ModelCard::nitrokey()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::On,
+        &spec_do(),
+        Some(pgp::Kdf::Off),
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, USER),
+            verify_apdu(0x83, ADMIN),
+            put_f9_apdu(&spec_do()),
+            verify_apdu(0x81, &hexbytes(SPEC_87)),
+            rrc_apdu(&hexbytes(U)),
+            // The old admin PIN as the card still holds it: as typed.
+            change_admin_apdu(ADMIN, &hexbytes(A)),
+            hexbytes(CLEAR_RESET_CODE),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK, OK, OK, 0x63C2, OK, OK, OK, OK]);
+    let done = run.result.unwrap();
+    assert_eq!(done.pins, PinBehavior::Kept);
+    assert_eq!(done.target, KdfTarget::On);
+    assert!(!done.finished_earlier_change);
+    assert_eq!(card.rc, None);
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+    assert_eq!((card.tries_pw1, card.tries_pw3), (3, 3));
+    assert_eq!((card.user_failures, card.admin_failures), (1, 0));
+    assert_eq!(
+        journal.history,
+        progress(&on_record(&card), PinBehavior::Kept)
+    );
+    assert_eq!(journal.cleared, 1);
+    assert_eq!(run.cache, None);
+}
+
+#[test]
+fn kept_kind_turns_off() {
+    let mut card = ModelCard::nitrokey().with_kdf(&spec_do(), USER, ADMIN);
+    let mut journal = MemJournal::default();
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::Off,
+        &pgp::KDF_OFF_VALUE,
+        pgp::parse_kdf(&spec_do()).ok(),
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, &hexbytes(U)),
+            verify_apdu(0x83, &hexbytes(A)),
+            hexbytes("00DA00F903810100"),
+            verify_apdu(0x81, DEFAULT_USER),
+            rrc_apdu(USER),
+            change_admin_apdu(&hexbytes(A), ADMIN),
+            hexbytes(CLEAR_RESET_CODE),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK, OK, OK, 0x63C2, OK, OK, OK, OK]);
+    let done = run.result.unwrap();
+    assert_eq!(
+        (done.target, done.pins),
+        (KdfTarget::Off, PinBehavior::Kept)
+    );
+    assert_eq!((card.pw1.as_slice(), card.pw3.as_slice()), (USER, ADMIN));
+    assert_eq!(card.f9, pgp::KDF_OFF_VALUE);
+    let first = KdfJournalRecord {
+        aid: card.aid(),
+        target: KdfTarget::Off,
+        old: spec_do(),
+        new: pgp::KDF_OFF_VALUE.to_vec(),
+        pins: None,
+        user_pin_set: false,
+        admin_pin_set: false,
+    };
+    assert_eq!(journal.history, progress(&first, PinBehavior::Kept));
+    assert_eq!(journal.cleared, 1);
+    assert_eq!(run.cache, None);
+}
+
+#[test]
+fn reset_kind_turns_off() {
+    let mut card = ModelCard::yubikey().with_kdf(&spec_do(), USER, ADMIN);
+    let mut journal = MemJournal::default();
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::Off,
+        &pgp::KDF_OFF_VALUE,
+        None,
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, &hexbytes(U)),
+            verify_apdu(0x83, &hexbytes(A)),
+            hexbytes("00DA00F903810100"),
+            verify_apdu(0x81, DEFAULT_USER),
+            rrc_apdu(USER),
+            change_admin_apdu(DEFAULT_ADMIN, ADMIN),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK; 7]);
+    assert!(!run.sent.contains(&hexbytes(CLEAR_RESET_CODE)));
+    let done = run.result.unwrap();
+    assert_eq!(
+        (done.target, done.pins, done.tested),
+        (KdfTarget::Off, PinBehavior::Reset, true)
+    );
+    assert_eq!((card.pw1.as_slice(), card.pw3.as_slice()), (USER, ADMIN));
+    assert_eq!(card.admin_failures, 0);
+    assert_eq!(journal.cleared, 1);
+}
+
+#[test]
+fn a_card_that_drops_admin_rights_on_the_write_is_asked_for_the_admin_pin_again() {
+    let mut card = ModelCard {
+        drops_admin_on_write: true,
+        ..ModelCard::token2()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, USER),
+            verify_apdu(0x83, ADMIN),
+            put_f9_apdu(&spec_do()),
+            verify_apdu(0x81, &hexbytes(SPEC_87)),
+            rrc_apdu(&hexbytes(U)),
+            // The admin PIN in the form the probe implies: the default,
+            // derived under the new setting.
+            verify_apdu(0x83, &hexbytes(SPEC_88)),
+            rrc_apdu(&hexbytes(U)),
+            change_admin_apdu(&hexbytes(SPEC_88), &hexbytes(A)),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK, OK, OK, OK, 0x6982, OK, OK, OK, OK]);
+    assert_eq!(run.result.unwrap().pins, PinBehavior::Reset);
+    assert_eq!(card.admin_failures, 0);
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+
+    // On a kept card the implied form is the user's admin PIN as the card
+    // still holds it (here: as typed).
+    let mut card = ModelCard {
+        drops_admin_on_write: true,
+        ..ModelCard::nitrokey()
+    };
+    let run = run_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &spec_do(),
+        None,
+    );
+    assert_eq!(run.sent[5], verify_apdu(0x83, ADMIN));
+    assert_eq!(run.sent[6], rrc_apdu(&hexbytes(U)));
+    assert!(run.result.is_ok());
+    assert_eq!(card.admin_failures, 0);
+}
+
+#[test]
+fn a_second_refusal_of_the_user_pin_reset_stops() {
+    // The admin PIN went through again and RESET RETRY COUNTER still
+    // answers 6982: one retry only, then stop.
+    let mut card = ModelCard {
+        drops_admin_on_write: true,
+        ..ModelCard::token2()
+    };
+    let mut journal = MemJournal::default();
+    let check = check_on(&mut card, &mut journal);
+    let before = card.sent.len();
+    let mut cache = None;
+    let mut tx = |apdu: &[u8]| {
+        let reply = card.answer(apdu);
+        Ok(if apdu[1] == 0x2C {
+            (vec![], 0x6982)
+        } else {
+            reply
+        })
+    };
+    let err = run_switch(
+        &mut tx,
+        &mut cache,
+        &mut journal,
+        &check,
+        KdfTarget::On,
+        &spec_do(),
+        ADMIN,
+        USER,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            KdfSwitchError::Stopped {
+                step: KdfStep::SetUserPin,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let sent = &card.sent[before..];
+    assert_eq!(sent.len(), 7);
+    assert_eq!(sent[6], rrc_apdu(&hexbytes(U)));
+    // The record stays for the next run to finish.
+    assert_eq!(
+        journal.load(&card.aid()).unwrap().pins,
+        Some(PinBehavior::Reset)
+    );
+}
+
+#[test]
+fn pins_are_checked_on_the_host_before_anything_is_sent() {
+    let stopped_with = |run: &Run| match &run.result {
+        Err(KdfSwitchError::Stopped {
+            step,
+            state: KdfCardState::Unchanged,
+            cause,
+            ..
+        }) => (*step, cause.to_string()),
+        other => panic!("{other:?}"),
+    };
+    let short_user = |card: &mut ModelCard, user: &[u8], admin: &[u8]| {
+        let mut journal = MemJournal::default();
+        let check = check_on(card, &mut journal);
+        let before = card.sent.len();
+        let mut cache = None;
+        let result = run_switch(
+            &mut card.tx(),
+            &mut cache,
+            &mut journal,
+            &check,
+            KdfTarget::On,
+            &spec_do(),
+            admin,
+            user,
+        );
+        assert!(journal.history.is_empty());
+        Run {
+            result,
+            sent: card.sent[before..].to_vec(),
+            sws: Vec::new(),
+            cache,
+        }
+    };
+
+    // Turning on: the new setting's minimum lengths.
+    let run = short_user(&mut ModelCard::nitrokey(), b"12345", ADMIN);
+    assert!(run.sent.is_empty());
+    assert_eq!(
+        stopped_with(&run),
+        (
+            KdfStep::CheckUserPin,
+            "OpenPGP user PIN must be at least 6 characters".to_string()
+        )
+    );
+    let run = short_user(&mut ModelCard::nitrokey(), USER, b"1234567");
+    assert!(run.sent.is_empty());
+    assert_eq!(
+        stopped_with(&run),
+        (
+            KdfStep::CheckAdminPin,
+            "OpenPGP admin PIN must be at least 8 characters".to_string()
+        )
+    );
+
+    // Turning off: the card's longest PINs (C4 bytes 1 and 3, format
+    // bit cleared).
+    let long = [b'1'; 128];
+    let off = |card: &mut ModelCard, user: &[u8], admin: &[u8]| {
+        let mut journal = MemJournal::default();
+        let check = check_on(card, &mut journal);
+        let before = card.sent.len();
+        let mut cache = None;
+        let result = run_switch(
+            &mut card.tx(),
+            &mut cache,
+            &mut journal,
+            &check,
+            KdfTarget::Off,
+            &pgp::KDF_OFF_VALUE,
+            admin,
+            user,
+        );
+        assert!(journal.history.is_empty());
+        Run {
+            result,
+            sent: card.sent[before..].to_vec(),
+            sws: Vec::new(),
+            cache,
+        }
+    };
+    let mut card = ModelCard::nitrokey().with_kdf(&spec_do(), USER, ADMIN);
+    let run = off(&mut card, &long, ADMIN);
+    assert!(run.sent.is_empty());
+    let (step, message) = stopped_with(&run);
+    assert_eq!(step, KdfStep::CheckUserPin);
+    assert_eq!(message, "OpenPGP user PIN must be at most 127 characters");
+    assert!(matches!(
+        run.result,
+        Err(KdfSwitchError::Stopped { ref cause, .. })
+            if matches!(**cause, TransportError::OpenPgpPinTooLong { pin: "user PIN", max: 127 })
+    ));
+    let mut card = ModelCard {
+        max_pw3: 0x80 | 20,
+        ..ModelCard::nitrokey().with_kdf(&spec_do(), USER, ADMIN)
+    };
+    let run = off(&mut card, USER, &[b'8'; 21]);
+    assert!(run.sent.is_empty());
+    assert_eq!(
+        stopped_with(&run),
+        (
+            KdfStep::CheckAdminPin,
+            "OpenPGP admin PIN must be at most 20 characters".to_string()
+        )
+    );
+    // At the limit is fine (the card then says whether the PIN is right).
+    let run = off(&mut card, USER, &[b'8'; 20]);
+    assert_eq!(run.sent.len(), 2);
+}
+
+/// The step and state a run stopped at.
+fn stopped_at(run: &Run) -> (KdfStep, KdfCardState) {
+    match &run.result {
+        Err(KdfSwitchError::Stopped { step, state, .. }) => (*step, *state),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_wrong_pin_stops_before_the_write() {
+    // RESET RETRY COUNTER doesn't check the old user PIN: without the
+    // first VERIFY, a typo would become the card's user PIN.
+    for (user, admin, step, last) in [
+        (
+            &b"111111"[..],
+            ADMIN,
+            KdfStep::CheckUserPin,
+            verify_apdu(0x81, b"111111"),
+        ),
+        (
+            USER,
+            &b"11111111"[..],
+            KdfStep::CheckAdminPin,
+            verify_apdu(0x83, b"11111111"),
+        ),
+    ] {
+        let mut card = ModelCard::token2();
+        let mut journal = MemJournal::default();
+        let run = run_typed(
+            &mut card,
+            &mut journal,
+            KdfTarget::On,
+            &spec_do(),
+            Some(pgp::Kdf::Off),
+            user,
+            admin,
+        );
+        assert_eq!(stopped_at(&run), (step, KdfCardState::Unchanged));
+        assert_eq!(run.sent.last(), Some(&last));
+        assert!(!run
+            .sent
+            .iter()
+            .any(|a| a.starts_with(&hexbytes("00DA00F9"))));
+        assert!(journal.history.is_empty());
+        assert_eq!(card.f9, pgp::KDF_OFF_VALUE);
+        // Nothing was written, so the cached setting still holds.
+        assert_eq!(run.cache, Some(pgp::Kdf::Off));
+    }
+}
+
+#[test]
+fn a_failed_record_save_sends_nothing() {
+    let mut card = ModelCard::token2();
+    let mut journal = MemJournal {
+        fail_save: true,
+        ..MemJournal::default()
+    };
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(
+        stopped_at(&run),
+        (KdfStep::SaveRecord, KdfCardState::Unchanged)
+    );
+    assert_eq!(run.sent.last(), Some(&verify_apdu(0x83, ADMIN)));
+    assert!(!card.f9_written);
+}
+
+#[test]
+fn an_unknown_probe_answer_stops_before_any_admin_try() {
+    let mut card = ModelCard {
+        behavior: Behavior::ProbeAnswers(0x6A80),
+        ..ModelCard::nitrokey()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(stopped_at(&run), (KdfStep::Probe, KdfCardState::Unexpected));
+    assert_eq!(
+        run.sent.last(),
+        Some(&verify_apdu(0x81, &hexbytes(SPEC_87)))
+    );
+    assert_eq!(card.admin_failures, 0);
+    assert_eq!(journal.load(&card.aid()), Some(on_record(&card)));
+}
+
+#[test]
+fn a_card_fitting_neither_kind_costs_at_most_one_admin_try() {
+    // The probe says "reset", but the card kept the admin PIN.
+    let mut card = ModelCard {
+        behavior: Behavior::ResetsUserOnly,
+        ..ModelCard::nitrokey()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(&run.sws[3..], [OK, OK, 0x63C2]);
+    assert_eq!(
+        stopped_at(&run),
+        (KdfStep::SetAdminPin, KdfCardState::Unexpected)
+    );
+    assert!(matches!(
+        run.result,
+        Err(KdfSwitchError::Stopped { ref cause, .. })
+            if matches!(**cause, TransportError::OpenPgpPinRejected { tries_remaining: Some(2) })
+    ));
+    assert_eq!(card.admin_failures, 1);
+    assert_eq!(run.sent.last().unwrap()[..4], hexbytes("00240083")[..]);
+}
+
+#[test]
+fn a_read_back_that_differs_is_reported() {
+    let mut card = ModelCard {
+        f9_read_back: Some(pgp::KDF_OFF_VALUE.to_vec()),
+        ..ModelCard::nitrokey()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(
+        stopped_at(&run),
+        (KdfStep::ReadBack, KdfCardState::NotConfirmed)
+    );
+    assert_eq!(run.sent.last(), Some(&hexbytes(READ_F9)));
+    // The record stays.
+    assert!(journal.load(&card.aid()).is_some());
+    assert_eq!(journal.cleared, 0);
+
+    // An "on" value other than the one written doesn't count either.
+    let mut card = ModelCard {
+        f9_read_back: Some(other_on_value()),
+        ..ModelCard::nitrokey()
+    };
+    let run = run_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &spec_do(),
+        None,
+    );
+    assert_eq!(stopped_at(&run).1, KdfCardState::NotConfirmed);
+
+    // The same setting in an envelope does.
+    let mut card = ModelCard {
+        f9_enveloped: true,
+        ..ModelCard::nitrokey()
+    };
+    let run = run_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &spec_do(),
+        None,
+    );
+    assert!(run.result.is_ok());
+}
+
+#[test]
+fn done_carries_what_the_check_found() {
+    // An untested family says so in the result.
+    let mut card = ModelCard {
+        version: [3, 3],
+        ..ModelCard::nitrokey()
+    };
+    let run = run_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &spec_do(),
+        None,
+    );
+    assert!(!run.result.unwrap().tested);
+}
+
+// --- the whole switch, from the check ------------------------------------
+
+/// Run [`switch_with`] on `card` with the random bytes `fill` gives.
+fn switch_on(
+    card: &mut ModelCard,
+    journal: &mut MemJournal,
+    target: KdfTarget,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), TransportError>,
+    tx_override: Option<(Vec<u8>, u16)>,
+) -> Result<KdfSwitchDone, KdfSwitchError> {
+    let mut cache = None;
+    let mut tx = |apdu: &[u8]| {
+        let reply = card.answer(apdu);
+        Ok(match &tx_override {
+            Some((prefix, sw)) if apdu.starts_with(prefix) => (vec![], *sw),
+            _ => reply,
+        })
+    };
+    switch_with(&mut tx, &mut cache, journal, target, ADMIN, USER, fill)
+}
+
+#[test]
+fn switch_refuses_before_any_pin() {
+    let mut card = ModelCard::token2().with_kdf(&spec_do(), USER, ADMIN);
+    let mut fill = |_: &mut [u8]| -> Result<(), TransportError> { panic!("no salts needed") };
+    let err = switch_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &mut fill,
+        None,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        KdfSwitchError::Refused(KdfRefusal::AlreadyInState(KdfTarget::On))
+    ));
+    assert_eq!(err.to_string(), "KDF is already on; nothing was changed.");
+    assert!(card.sent.iter().all(|a| !is_pin_command(a)));
+}
+
+#[test]
+fn switch_needs_the_host_rng_before_any_pin() {
+    let mut card = ModelCard::nitrokey();
+    let mut fill = |_: &mut [u8]| Err(TransportError::HostRngFailed);
+    let err = switch_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::On,
+        &mut fill,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, KdfSwitchError::Read(TransportError::HostRngFailed)),
+        "{err:?}"
+    );
+    assert!(card.sent.iter().all(|a| !is_pin_command(a)));
+}
+
+#[test]
+fn switch_writes_fresh_salts_at_the_write_count() {
+    // Stop at the write (refused) to keep the run short: only the value
+    // written matters here.
+    let mut card = ModelCard::nitrokey();
+    let mut journal = MemJournal::default();
+    let mut fill = |buf: &mut [u8]| {
+        assert_eq!(buf.len(), 24);
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        Ok(())
+    };
+    let result = switch_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::On,
+        &mut fill,
+        Some((hexbytes("00DA00F9"), 0x6A80)),
+    );
+    assert!(result.is_err());
+    let written = card
+        .sent
+        .iter()
+        .find(|a| a.starts_with(&hexbytes("00DA00F9")))
+        .unwrap();
+    let value = &written[5..];
+    assert_eq!(value.len(), 110);
+    assert_eq!(
+        value[..42],
+        hexbytes(
+            "810103 820108 830400780000 \
+             8408 0001020304050607 8508 08090A0B0C0D0E0F 8608 1011121314151617"
+        )[..]
+    );
+    // The record saved before the write names the same value.
+    assert_eq!(journal.history[0].new, value);
+    assert_eq!(journal.history[0].old, pgp::KDF_OFF_VALUE);
+
+    // Off writes the off value and needs no salts.
+    let mut card = ModelCard::nitrokey().with_kdf(&spec_do(), USER, ADMIN);
+    let mut fill = |_: &mut [u8]| -> Result<(), TransportError> { panic!("no salts needed") };
+    let done = switch_on(
+        &mut card,
+        &mut MemJournal::default(),
+        KdfTarget::Off,
+        &mut fill,
+        None,
+    )
+    .unwrap();
+    assert_eq!(done.target, KdfTarget::Off);
+    assert!(card.sent.contains(&hexbytes("00DA00F903810100")));
+}
+
+#[test]
+fn switch_drops_a_stale_record_and_starts_fresh() {
+    // The record's change never reached the card (it still holds the old
+    // value): dropped before the run, which then starts from the checks.
+    let mut card = ModelCard::token2();
+    let mut journal = MemJournal::holding(on_record(&card));
+    let mut fill = |buf: &mut [u8]| {
+        buf.fill(7);
+        Ok(())
+    };
+    // A wrong user PIN stops the fresh run at its first VERIFY.
+    let mut cache = None;
+    let mut tx = card.tx();
+    let err = switch_with(
+        &mut tx,
+        &mut cache,
+        &mut journal,
+        KdfTarget::On,
+        ADMIN,
+        b"111111",
+        &mut fill,
+    )
+    .unwrap_err();
+    drop(tx);
+    assert!(matches!(
+        err,
+        KdfSwitchError::Stopped {
+            step: KdfStep::CheckUserPin,
+            ..
+        }
+    ));
+    assert_eq!(journal.cleared, 1);
+    assert!(journal.records.is_empty());
+    assert!(journal.history.is_empty());
+}
+
+#[test]
+fn switch_messages() {
+    let done = KdfSwitchDone {
+        target: KdfTarget::On,
+        pins: PinBehavior::Kept,
+        finished_earlier_change: false,
+        tested: true,
+    };
+    assert_eq!(
+        done.to_string(),
+        "KDF is now on. Your PINs are the same, and any reset code was cleared."
+    );
+    assert_eq!(
+        TransportError::OpenPgpPinTooLong {
+            pin: "user PIN",
+            max: 127
+        }
+        .to_string(),
+        "OpenPGP user PIN must be at most 127 characters"
+    );
+    let stopped = KdfSwitchError::Stopped {
+        target: KdfTarget::On,
+        step: KdfStep::SetUserPin,
+        state: KdfCardState::PinsDefault,
+        cause: Box::new(TransportError::Apdu {
+            label: "openpgp reset retry counter",
+            sw1: 0x6A,
+            sw2: 0x80,
+        }),
+    };
+    assert!(stopped.to_string().starts_with(
+        "setting the user PIN failed: device rejected openpgp reset retry counter: SW=6A80"
+    ));
+    assert!(std::error::Error::source(&stopped).is_some());
+}
+
+#[test]
+fn a_card_without_a_stored_setting_turns_on() {
+    // GET F9 answers 6A88: off, and the record's old value is empty.
+    let mut card = ModelCard {
+        f9: Vec::new(),
+        ..ModelCard::nitrokey()
+    };
+    let mut journal = MemJournal::default();
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(
+        run.sent[..2],
+        [verify_apdu(0x81, USER), verify_apdu(0x83, ADMIN)]
+    );
+    assert_eq!(run.result.unwrap().pins, PinBehavior::Kept);
+    assert_eq!(journal.history[0].old, b"");
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+}
