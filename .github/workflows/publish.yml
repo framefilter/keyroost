@@ -446,6 +446,8 @@ jobs:
           ZULIP_BOT: releases-bot@keyroost.zulipchat.com
         run: |
           set -euo pipefail
+          # A key pasted into the secret can carry a trailing line break.
+          ZULIP_KEY="$(printf '%s' "$ZULIP_KEY" | tr -d '[:space:]')"
           if [ -z "$ZULIP_KEY" ]; then
             echo "ZULIP_RELEASES_BOT_KEY not configured — skipping the Zulip announcement"
             exit 0
@@ -468,11 +470,18 @@ jobs:
 
           content="**keyroost ${version}** is out: [release notes and downloads](${url})."
           # The key goes to curl on stdin, never on its command line.
-          printf 'user = "%s:%s"\n' "$ZULIP_BOT" "$ZULIP_KEY" \
-            | curl -fsS --retry 4 -K - "${ZULIP_SITE}/api/v1/messages" \
+          status="$(printf 'user = "%s:%s"\n' "$ZULIP_BOT" "$ZULIP_KEY" \
+            | curl -sS --retry 4 -K - -o posted.json -w '%{http_code}' \
+                "${ZULIP_SITE}/api/v1/messages" \
                 --data-urlencode type=stream \
                 --data-urlencode to=announcements \
                 --data-urlencode topic=releases \
-                --data-urlencode "content=${content}"
-          echo
+                --data-urlencode "content=${content}")"
+          if [ "$status" != 200 ]; then
+            echo "Zulip refused the post (HTTP ${status}): $(cat posted.json)" >&2
+            if [ "$status" = 401 ]; then
+              echo "ZULIP_RELEASES_BOT_KEY isn't the current API key of ${ZULIP_BOT}." >&2
+            fi
+            exit 1
+          fi
           echo "posted ${TAG} to #announcements > releases"
