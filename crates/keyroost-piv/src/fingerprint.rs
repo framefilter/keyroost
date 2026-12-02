@@ -1799,7 +1799,13 @@ pub fn classify(
         // generic one — see `UTrustVariant::Gov`'s doc — so every uTrust ATR
         // match becomes `Generic` for now.
         AppletFingerprint::UTrust(UTrustVariant::Generic)
-    } else if atr == Some("yubikey") {
+    } else if matches!(
+        atr,
+        Some("yubikey" | "yubikey4" | "yubikeyneo" | "yubikeyneor3")
+    ) {
+        // YubiKey 5 uses compact-TLV tag 5 ("YubiKey"), while YubiKey 4 and
+        // NEO put plain ASCII historical bytes ("Yubikey4", "YubikeyNEO",
+        // "YubikeyNEOr3") in the ATR.
         AppletFingerprint::YubiKey
     } else if atr == Some("canokey") {
         AppletFingerprint::CanoKey
@@ -2301,8 +2307,46 @@ mod tests {
             classify(Some("uTrust"), None, false, false, false),
             AppletFingerprint::UTrust(UTrustVariant::Generic)
         );
+        for id in ["YubiKey", "Yubikey4", "YubikeyNEO", "YubikeyNEOr3"] {
+            assert_eq!(
+                classify(Some(id), None, false, false, false),
+                AppletFingerprint::YubiKey,
+                "expected YubiKey fingerprint for ATR identity {id:?}"
+            );
+        }
         assert_eq!(
-            classify(Some("YubiKey"), None, false, false, false),
+            classify(Some("YubiKeyClone"), None, false, false, false),
+            AppletFingerprint::Generic
+        );
+    }
+
+    #[test]
+    fn yubikey4_and_neo_atrs_classify_as_yubikey() {
+        // Hardware-observed YubiKey 4 (firmware 4.3.7) CCID ATR:
+        // historical bytes are plain ASCII "Yubikey4".
+        let yk4 = hex("3B F8 13 00 00 81 31 FE 15 59 75 62 69 6B 65 79 34 D4");
+        let yk4_id = atr_historical_bytes(&yk4).and_then(atr_identity);
+        assert_eq!(yk4_id.as_deref(), Some("Yubikey4"));
+        assert_eq!(
+            classify(yk4_id.as_deref(), None, false, false, false),
+            AppletFingerprint::YubiKey
+        );
+
+        // YubiKey NEO (USB CCID) ATR: historical bytes are "YubikeyNEOr3".
+        let neo_r3 = hex("3B FC 13 00 00 81 31 FE 15 59 75 62 69 6B 65 79 4E 45 4F 72 33 E1");
+        let neo_r3_id = atr_historical_bytes(&neo_r3).and_then(atr_identity);
+        assert_eq!(neo_r3_id.as_deref(), Some("YubikeyNEOr3"));
+        assert_eq!(
+            classify(neo_r3_id.as_deref(), None, false, false, false),
+            AppletFingerprint::YubiKey
+        );
+
+        // YubiKey NEO (base) ATR: historical bytes are "YubikeyNEO".
+        let neo = hex("3B FA 13 00 00 81 31 FE 15 59 75 62 69 6B 65 79 4E 45 4F A6");
+        let neo_id = atr_historical_bytes(&neo).and_then(atr_identity);
+        assert_eq!(neo_id.as_deref(), Some("YubikeyNEO"));
+        assert_eq!(
+            classify(neo_id.as_deref(), None, false, false, false),
             AppletFingerprint::YubiKey
         );
     }
