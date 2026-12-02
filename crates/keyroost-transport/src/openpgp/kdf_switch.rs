@@ -337,7 +337,8 @@ pub enum KdfStep {
     /// The user PIN, checked on the host and then by the card in the old
     /// form.
     CheckUserPin,
-    /// The admin PIN, likewise.
+    /// The admin PIN, likewise; on a run finishing a change that set
+    /// both PINs, checked by the card in the new form.
     CheckAdminPin,
     /// Saving the recovery record, just before the write.
     SaveRecord,
@@ -350,9 +351,12 @@ pub enum KdfStep {
     Probe,
     /// Setting the user PIN (RESET RETRY COUNTER), including the admin
     /// PIN sent again in the form the probe implies, on a card that
-    /// dropped the admin PIN's verified state on the write.
+    /// dropped the admin PIN's verified state on the write, or first on a
+    /// run finishing an earlier change.
     SetUserPin,
-    /// Setting the admin PIN (CHANGE REFERENCE DATA).
+    /// Setting the admin PIN (CHANGE REFERENCE DATA), including the admin
+    /// PIN sent first in the form the card holds it in, on a run finishing
+    /// a change that set the user PIN.
     SetAdminPin,
     /// Clearing the reset code, on a card that kept its PINs.
     ClearResetCode,
@@ -561,10 +565,12 @@ impl OpenPgpSession {
     /// Both PINs are checked by the card before anything is written, and
     /// a recovery record is saved in `journal` just before the write, so a
     /// run cut off after it is finished by the next run of the same
-    /// change. The card either resets its PINs to the defaults on the write
-    /// or keeps them as stored; a VERIFY of the default user PIN tells
-    /// which. The PINs come from the caller and are never stored or
-    /// logged.
+    /// change: that run writes nothing, and sets the PINs from where the
+    /// record says the earlier one stopped
+    /// ([`KdfSwitchDone::finished_earlier_change`]). The card either resets
+    /// its PINs to the defaults on the write or keeps them as stored; a
+    /// VERIFY of the default user PIN tells which. The PINs come from the
+    /// caller and are never stored or logged.
     ///
     /// # Errors
     ///
@@ -661,8 +667,9 @@ fn read_check(tx: &mut Tx, journal: &mut dyn KdfJournal) -> Result<KdfSwitchChec
 }
 
 /// [`OpenPgpSession::switch_kdf`] over any card exchange, with salts from
-/// `fill`: the check, its refusal, a stale record dropped, the value to
-/// write (the record's on a finish run), then [`run_switch`].
+/// `fill`: the check, its refusal, a stale record dropped, the new value
+/// (fresh, or on a finish run the record's, which the card already
+/// holds), then [`run_switch`].
 fn switch_with(
     tx: &mut Tx,
     cache: &mut Option<pgp::Kdf>,
@@ -745,13 +752,25 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 ///    fails, [`KdfCardState::NotReadBack`] (the record stays, so the next
 ///    run can confirm it).
 ///
+/// A run that finishes an earlier change ([`KdfPending::Finish`]) takes
+/// the old setting from the record (the card already holds the new one),
+/// skips steps 2 to 4, and goes on from the record's progress: the probe
+/// while the card's PIN behavior is unknown, then the first PIN the
+/// record doesn't mark as set. Its admin rights aren't given yet, so
+/// `VERIFY 83` comes first, in the form the card holds the admin PIN in
+/// (with both PINs set, the new form), and a `6982` on step 6 isn't
+/// retried. The user PIN typed can't be checked against the old one on
+/// a card that reset its PINs (it holds the default).
+///
 /// The record's progress is saved after each step the card takes (best
 /// effort). A run stops at the first failure and sends nothing after it
 /// but step 4's read; the state it reports is where the last `9000` left
-/// the card, or [`KdfCardState::Unexpected`] when a known kind of card
-/// wouldn't have answered so (a probe answer other than `9000`/`63Cx`, or
-/// a refused admin PIN in steps 6 and 7), or [`KdfCardState::NoAnswer`]
-/// when a command setting a PIN got no answer (steps 6 and 7).
+/// the card (on a finish run that stops before its first one, where the
+/// record left it), or [`KdfCardState::Unexpected`] when a known kind of
+/// card wouldn't have answered so (a probe answer other than
+/// `9000`/`63Cx`, or a refused admin PIN after the write), or
+/// [`KdfCardState::NoAnswer`] when a command setting a PIN got no answer
+/// (steps 6 and 7).
 #[expect(
     clippy::too_many_arguments,
     reason = "the card, the session cache, the journal, the check, the change and both PINs"
@@ -766,121 +785,126 @@ fn run_switch(
     admin_pin: &[u8],
     user_pin: &[u8],
 ) -> Result<KdfSwitchDone, KdfSwitchError> {
-    let stop = |step, state, cause| KdfSwitchError::Stopped {
-        target,
-        step,
-        state,
-        cause: Box::new(cause),
+    let stop = |step, state, cause| stopped(target, step, state, cause);
+    // A PIN command that failed: a refused PIN is unexpected, anything
+    // else leaves the card in `state`.
+    let refused_or = |step, state, cause| {
+        let state = unless_pin_refused(&cause, state);
+        stopped(target, step, state, cause)
     };
     let unrecognized = |e| KdfSwitchError::Refused(KdfRefusal::Unrecognized(e));
-    let old = pgp::parse_kdf(&check.current).map_err(unrecognized)?;
+    let earlier = match &check.pending {
+        KdfPending::Finish(rec) => Some(rec),
+        _ => None,
+    };
+    let old_value = earlier.map_or(check.current.as_slice(), |rec| rec.old.as_slice());
+    let old = pgp::parse_kdf(old_value).map_err(unrecognized)?;
     let new = pgp::parse_kdf(new_value).map_err(unrecognized)?;
     let user = pgp::PinRole::User;
     let admin = pgp::PinRole::Admin;
 
-    // 1-2. Nothing has changed yet.
-    let unchanged = KdfCardState::Unchanged;
+    // 1. Nothing is sent yet: the card is unchanged, or where the record
+    // left it.
+    let before = earlier.map_or(KdfCardState::Unchanged, recorded_state);
     host_pin_check(&old, &new, user, user_pin, check.max_pw1)
-        .map_err(|e| stop(KdfStep::CheckUserPin, unchanged, e))?;
+        .map_err(|e| stop(KdfStep::CheckUserPin, before, e))?;
     host_pin_check(&old, &new, admin, admin_pin, check.max_pw3)
-        .map_err(|e| stop(KdfStep::CheckAdminPin, unchanged, e))?;
-    verify_with(tx, &old, pgp::PW1_SIGN, user_pin)
-        .map_err(|e| stop(KdfStep::CheckUserPin, unchanged, e))?;
-    verify_with(tx, &old, pgp::PW3_ADMIN, admin_pin)
-        .map_err(|e| stop(KdfStep::CheckAdminPin, unchanged, e))?;
+        .map_err(|e| stop(KdfStep::CheckAdminPin, before, e))?;
 
-    // 3.
-    let mut rec = KdfJournalRecord {
-        aid: check.aid.clone(),
-        target,
-        old: check.current.clone(),
-        new: new_value.to_vec(),
-        pins: None,
-        user_pin_set: false,
-        admin_pin_set: false,
+    // 2-4, on a fresh run only; they give it admin rights.
+    let fresh = earlier.is_none();
+    let mut rec = match earlier {
+        Some(rec) => rec.clone(),
+        None => write_setting(
+            tx, cache, journal, check, target, &old, &new, new_value, admin_pin, user_pin,
+        )?,
     };
-    journal.save(&rec).map_err(|e| {
-        stop(
-            KdfStep::SaveRecord,
-            unchanged,
-            TransportError::OpenPgpKdfRecordNotSaved(e),
-        )
-    })?;
-
-    // 4. Whatever the card answers, the setting the session cached may
-    // be gone.
-    let written = tx(&pgp::put_kdf(new_value));
-    *cache = None;
-    let answer = written.map(|(_, sw)| sw);
-    if answer.as_ref().ok() != Some(&pgp::SW_OK) {
-        return Err(write_failed(tx, journal, check, target, &old, &new, answer));
-    }
+    let mut admin_verified = fresh;
 
     // 5.
-    let probe = Zeroizing::new(pgp::verify(
-        pgp::PW1_SIGN,
-        &new.derive(user, DEFAULT_USER_PIN),
-    ));
-    let (_, sw) = tx(&probe).map_err(|e| stop(KdfStep::Probe, KdfCardState::NotSetBack, e))?;
-    let pins = if sw == pgp::SW_OK {
-        PinBehavior::Reset
-    } else if crate::sw_tries_remaining(sw).is_some() {
-        PinBehavior::Kept
-    } else {
-        return Err(stop(
-            KdfStep::Probe,
-            KdfCardState::Unexpected,
-            apdu_error("openpgp verify", sw),
-        ));
+    let pins = match rec.pins {
+        Some(pins) => pins,
+        None => {
+            let probe = Zeroizing::new(pgp::verify(
+                pgp::PW1_SIGN,
+                &new.derive(user, DEFAULT_USER_PIN),
+            ));
+            let (_, sw) =
+                tx(&probe).map_err(|e| stop(KdfStep::Probe, KdfCardState::NotSetBack, e))?;
+            let pins = if sw == pgp::SW_OK {
+                PinBehavior::Reset
+            } else if crate::sw_tries_remaining(sw).is_some() {
+                PinBehavior::Kept
+            } else {
+                return Err(stop(
+                    KdfStep::Probe,
+                    KdfCardState::Unexpected,
+                    apdu_error("openpgp verify", sw),
+                ));
+            };
+            rec.pins = Some(pins);
+            save_progress(journal, &rec);
+            pins
+        }
     };
-    rec.pins = Some(pins);
-    save_progress(journal, &rec);
-    let (pins_state, admin_held) = match pins {
-        PinBehavior::Reset => (
-            KdfCardState::PinsDefault,
-            new.derive(admin, DEFAULT_ADMIN_PIN),
-        ),
-        PinBehavior::Kept => (KdfCardState::PinsOldForm, old.derive(admin, admin_pin)),
+    // The admin PIN as the card holds it until step 7.
+    let admin_held = match pins {
+        PinBehavior::Reset => new.derive(admin, DEFAULT_ADMIN_PIN),
+        PinBehavior::Kept => old.derive(admin, admin_pin),
     };
 
     // 6.
-    let rrc = Zeroizing::new(pgp::reset_retry_counter(&new.derive(user, user_pin)));
-    // A refusal changes nothing; a lost answer may hide a run command
-    // (a VERIFY changes no PIN, so its lost answer leaves `pins_state`).
-    let user_failed = |e| stop(KdfStep::SetUserPin, pins_state, e);
-    let user_lost = |e| stop(KdfStep::SetUserPin, KdfCardState::NoAnswer, e);
-    let (_, mut sw) = tx(&rrc).map_err(user_lost)?;
-    if sw == SW_SECURITY_NOT_SATISFIED {
-        let again = Zeroizing::new(pgp::verify(pgp::PW3_ADMIN, &admin_held));
-        let (_, verify_sw) = tx(&again).map_err(user_failed)?;
-        if verify_sw != pgp::SW_OK {
-            let cause = pin_answer_error("openpgp verify", verify_sw);
-            let state = unless_pin_refused(&cause, pins_state);
-            return Err(stop(KdfStep::SetUserPin, state, cause));
+    if !rec.user_pin_set {
+        let pins_state = recorded_state(&rec);
+        // A refusal changes nothing; a lost answer may hide a run command
+        // (a VERIFY changes no PIN, so its lost answer leaves `pins_state`).
+        let user_failed = |e| stop(KdfStep::SetUserPin, pins_state, e);
+        let user_lost = |e| stop(KdfStep::SetUserPin, KdfCardState::NoAnswer, e);
+        if !admin_verified {
+            verify_admin(tx, &admin_held)
+                .map_err(|e| refused_or(KdfStep::SetUserPin, pins_state, e))?;
+            admin_verified = true;
         }
-        sw = tx(&rrc).map_err(user_lost)?.1;
+        let rrc = Zeroizing::new(pgp::reset_retry_counter(&new.derive(user, user_pin)));
+        let (_, mut sw) = tx(&rrc).map_err(user_lost)?;
+        // Only a run whose admin rights came before the write retries: a
+        // finish run just gave them.
+        if sw == SW_SECURITY_NOT_SATISFIED && fresh {
+            verify_admin(tx, &admin_held)
+                .map_err(|e| refused_or(KdfStep::SetUserPin, pins_state, e))?;
+            sw = tx(&rrc).map_err(user_lost)?.1;
+        }
+        ok_or_apdu("openpgp reset retry counter", sw).map_err(user_failed)?;
+        rec.user_pin_set = true;
+        save_progress(journal, &rec);
     }
-    ok_or_apdu("openpgp reset retry counter", sw).map_err(user_failed)?;
-    rec.user_pin_set = true;
-    save_progress(journal, &rec);
 
-    // 7.
-    let user_set = KdfCardState::UserPinSet {
-        admin_default: pins == PinBehavior::Reset,
-    };
-    let crd = Zeroizing::new(pgp::change_reference_data(
-        pgp::PW3_ADMIN,
-        &admin_held,
-        &new.derive(admin, admin_pin),
-    ));
-    let (_, sw) = tx(&crd).map_err(|e| stop(KdfStep::SetAdminPin, KdfCardState::NoAnswer, e))?;
-    if sw != pgp::SW_OK {
-        let cause = pin_answer_error("openpgp change pin", sw);
-        let state = unless_pin_refused(&cause, user_set);
-        return Err(stop(KdfStep::SetAdminPin, state, cause));
+    // 7. A finish run that already set the user PIN has no admin rights
+    // yet; with both PINs set, it checks the admin PIN in the new form
+    // (step 8 needs the rights, and the PINs are the ones typed).
+    if !rec.admin_pin_set {
+        let user_set = recorded_state(&rec);
+        if !admin_verified {
+            verify_admin(tx, &admin_held)
+                .map_err(|e| refused_or(KdfStep::SetAdminPin, user_set, e))?;
+        }
+        let crd = Zeroizing::new(pgp::change_reference_data(
+            pgp::PW3_ADMIN,
+            &admin_held,
+            &new.derive(admin, admin_pin),
+        ));
+        let (_, sw) =
+            tx(&crd).map_err(|e| stop(KdfStep::SetAdminPin, KdfCardState::NoAnswer, e))?;
+        if sw != pgp::SW_OK {
+            let cause = pin_answer_error("openpgp change pin", sw);
+            return Err(refused_or(KdfStep::SetAdminPin, user_set, cause));
+        }
+        rec.admin_pin_set = true;
+        save_progress(journal, &rec);
+    } else if !admin_verified {
+        verify_admin(tx, &new.derive(admin, admin_pin))
+            .map_err(|e| refused_or(KdfStep::CheckAdminPin, recorded_state(&rec), e))?;
     }
-    rec.admin_pin_set = true;
-    save_progress(journal, &rec);
 
     // 8.
     if pins == PinBehavior::Kept {
@@ -905,9 +929,108 @@ fn run_switch(
     Ok(KdfSwitchDone {
         target,
         pins,
-        finished_earlier_change: false,
+        finished_earlier_change: earlier.is_some(),
         tested: check.tested,
     })
+}
+
+/// Steps 2 to 4 of [`run_switch`], on a fresh run: both PINs checked in
+/// the old form, the recovery record saved, and the setting written. The
+/// record, once the card took the write.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the card, the session cache, the journal, the check, the change and both PINs"
+)]
+fn write_setting(
+    tx: &mut Tx,
+    cache: &mut Option<pgp::Kdf>,
+    journal: &mut dyn KdfJournal,
+    check: &KdfSwitchCheck,
+    target: KdfTarget,
+    old: &pgp::Kdf,
+    new: &pgp::Kdf,
+    new_value: &[u8],
+    admin_pin: &[u8],
+    user_pin: &[u8],
+) -> Result<KdfJournalRecord, KdfSwitchError> {
+    let unchanged = |step, cause| stopped(target, step, KdfCardState::Unchanged, cause);
+    // 2.
+    verify_with(tx, old, pgp::PW1_SIGN, user_pin)
+        .map_err(|e| unchanged(KdfStep::CheckUserPin, e))?;
+    verify_with(tx, old, pgp::PW3_ADMIN, admin_pin)
+        .map_err(|e| unchanged(KdfStep::CheckAdminPin, e))?;
+
+    // 3.
+    let rec = KdfJournalRecord {
+        aid: check.aid.clone(),
+        target,
+        old: check.current.clone(),
+        new: new_value.to_vec(),
+        pins: None,
+        user_pin_set: false,
+        admin_pin_set: false,
+    };
+    journal.save(&rec).map_err(|e| {
+        unchanged(
+            KdfStep::SaveRecord,
+            TransportError::OpenPgpKdfRecordNotSaved(e),
+        )
+    })?;
+
+    // 4. Whatever the card answers, the setting the session cached may
+    // be gone.
+    let written = tx(&pgp::put_kdf(new_value));
+    *cache = None;
+    let answer = written.map(|(_, sw)| sw);
+    if answer.as_ref().ok() != Some(&pgp::SW_OK) {
+        return Err(write_failed(tx, journal, check, target, old, new, answer));
+    }
+    Ok(rec)
+}
+
+/// A stopped switch.
+fn stopped(
+    target: KdfTarget,
+    step: KdfStep,
+    state: KdfCardState,
+    cause: TransportError,
+) -> KdfSwitchError {
+    KdfSwitchError::Stopped {
+        target,
+        step,
+        state,
+        cause: Box::new(cause),
+    }
+}
+
+/// `VERIFY 83` with `pin` (as the card compares it); a status other than
+/// `9000` maps from the status word alone, with no `C4` read after it.
+fn verify_admin(tx: &mut Tx, pin: &[u8]) -> Result<(), TransportError> {
+    let apdu = Zeroizing::new(pgp::verify(pgp::PW3_ADMIN, pin));
+    let (_, sw) = tx(&apdu)?;
+    if sw == pgp::SW_OK {
+        Ok(())
+    } else {
+        Err(pin_answer_error("openpgp verify", sw))
+    }
+}
+
+/// Where the card is, by the last step a recovery record marks as done:
+/// the setting written ([`KdfCardState::NotSetBack`]), the card's PIN
+/// behavior known, the user PIN set, or both PINs set. With both set, a
+/// card that kept its PINs may still hold its old reset code; one that
+/// reset them has only the read-back left.
+fn recorded_state(rec: &KdfJournalRecord) -> KdfCardState {
+    match (rec.pins, rec.user_pin_set, rec.admin_pin_set) {
+        (None, _, _) => KdfCardState::NotSetBack,
+        (Some(PinBehavior::Reset), false, _) => KdfCardState::PinsDefault,
+        (Some(PinBehavior::Kept), false, _) => KdfCardState::PinsOldForm,
+        (Some(pins), true, false) => KdfCardState::UserPinSet {
+            admin_default: pins == PinBehavior::Reset,
+        },
+        (Some(PinBehavior::Kept), true, true) => KdfCardState::ResetCodeLeft,
+        (Some(PinBehavior::Reset), true, true) => KdfCardState::NotReadBack,
+    }
 }
 
 /// The host's checks of one PIN before anything is sent: the minimum

@@ -467,13 +467,14 @@ impl ModelCard {
 // --- the in-memory journal ----------------------------------------------
 
 /// A [`KdfJournal`] in memory: one record per AID, every saved record
-/// in `history`, `cleared` counting clears, and `fail_save` making
-/// every save fail.
+/// in `history`, `cleared` counting clears, `ops` naming every save and
+/// clear in order, and `fail_save` making every save fail.
 #[derive(Default)]
 struct MemJournal {
     records: HashMap<Vec<u8>, KdfJournalRecord>,
     history: Vec<KdfJournalRecord>,
     cleared: usize,
+    ops: Vec<&'static str>,
     fail_save: bool,
 }
 
@@ -492,6 +493,7 @@ impl KdfJournal for MemJournal {
     }
 
     fn save(&mut self, record: &KdfJournalRecord) -> std::io::Result<()> {
+        self.ops.push("save");
         if self.fail_save {
             return Err(std::io::Error::other("the model journal refuses saves"));
         }
@@ -502,6 +504,7 @@ impl KdfJournal for MemJournal {
 
     fn clear(&mut self, aid: &[u8]) -> std::io::Result<()> {
         self.cleared += 1;
+        self.ops.push("clear");
         self.records.remove(aid);
         Ok(())
     }
@@ -2617,4 +2620,553 @@ fn a_card_without_a_stored_setting_turns_on() {
     assert_eq!(run.result.unwrap().pins, PinBehavior::Kept);
     assert_eq!(journal.history[0].old, b"");
     assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+}
+
+// --- finishing an interrupted change ---------------------------------------
+
+/// A card an interrupted "on" (to [`spec_do`]) left at `progress`, and
+/// the record it left: a reset-kind card (Token2) or a kept-kind one
+/// (Nitrokey, with a reset code), holding the PINs that progress implies.
+fn interrupted(reset_kind: bool, progress: Progress) -> (ModelCard, KdfJournalRecord) {
+    let (_, user_set, admin_set) = progress;
+    let mut card = if reset_kind {
+        ModelCard::token2()
+    } else {
+        ModelCard {
+            rc: Some(b"resetcode".to_vec()),
+            tries_rc: MODEL_MAX_TRIES,
+            ..ModelCard::nitrokey()
+        }
+    };
+    let kdf = pgp::parse_kdf(&spec_do()).unwrap();
+    card.f9 = spec_do();
+    if reset_kind {
+        card.pw1 = kdf.derive(pgp::PinRole::User, DEFAULT_USER).to_vec();
+        card.pw3 = kdf.derive(pgp::PinRole::Admin, DEFAULT_ADMIN).to_vec();
+        card.rc = None;
+    }
+    if user_set {
+        card.pw1 = hexbytes(U);
+    }
+    if admin_set {
+        card.pw3 = hexbytes(A);
+    }
+    let (pins, user_pin_set, admin_pin_set) = progress;
+    let rec = KdfJournalRecord {
+        pins,
+        user_pin_set,
+        admin_pin_set,
+        ..on_record(&card)
+    };
+    (card, rec)
+}
+
+/// Every point an interrupted run can leave a record at, per card kind.
+fn progress_points(reset_kind: bool) -> [Progress; 4] {
+    let kind = Some(if reset_kind {
+        PinBehavior::Reset
+    } else {
+        PinBehavior::Kept
+    });
+    [
+        (None, false, false),
+        (kind, false, false),
+        (kind, true, false),
+        (kind, true, true),
+    ]
+}
+
+/// Finish the change `rec` records on `card`, through `exchange`, with
+/// the PINs `user` and `admin` typed.
+fn finish_through(
+    card: &mut ModelCard,
+    rec: KdfJournalRecord,
+    (user, admin): (&[u8], &[u8]),
+    exchange: Exchange,
+) -> (Run, MemJournal) {
+    let mut journal = MemJournal::holding(rec);
+    let run = run_through(
+        card,
+        &mut journal,
+        KdfTarget::On,
+        &spec_do(),
+        None,
+        (user, admin),
+        exchange,
+    );
+    (run, journal)
+}
+
+/// [`finish_through`] with [`USER`] and [`ADMIN`] on a card that answers.
+fn finish(card: &mut ModelCard, rec: KdfJournalRecord) -> (Run, MemJournal) {
+    finish_through(card, rec, (USER, ADMIN), &mut |card, apdu| {
+        Ok(card.answer(apdu))
+    })
+}
+
+#[test]
+fn finishing_after_the_write_probes_and_sets_the_pins() {
+    let (mut card, rec) = interrupted(true, (None, false, false));
+    let mut journal = MemJournal::holding(rec.clone());
+    let check = check_on(&mut card, &mut journal);
+    assert_eq!(check.pending, KdfPending::Finish(rec.clone()));
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::On,
+        &spec_do(),
+        pgp::parse_kdf(&spec_do()).ok(),
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x81, &hexbytes(SPEC_87)),
+            verify_apdu(0x83, &hexbytes(SPEC_88)),
+            rrc_apdu(&hexbytes(U)),
+            change_admin_apdu(&hexbytes(SPEC_88), &hexbytes(A)),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK; 5]);
+    assert!(!run.sent.iter().any(|a| is_put_f9(a)));
+    assert_eq!(
+        run.result.unwrap(),
+        KdfSwitchDone {
+            target: KdfTarget::On,
+            pins: PinBehavior::Reset,
+            finished_earlier_change: true,
+            tested: true,
+        }
+    );
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+    assert_eq!(card.admin_failures, 0);
+    // Progress saved after each step, then the record dropped.
+    assert_eq!(
+        journal.history,
+        progress(&rec, PinBehavior::Reset)[1..].to_vec()
+    );
+    assert_eq!(journal.cleared, 1);
+    assert!(journal.records.is_empty());
+}
+
+#[test]
+fn finishing_a_kept_card_after_the_user_pin() {
+    let (mut card, rec) = interrupted(false, (Some(PinBehavior::Kept), true, false));
+    assert_eq!(
+        (card.pw1.as_slice(), card.pw3.as_slice()),
+        (&hexbytes(U)[..], ADMIN)
+    );
+    card.tries_pw1 = 0;
+    let mut journal = MemJournal::holding(rec.clone());
+    // No probe is needed, so a blocked user PIN doesn't stop it.
+    assert_eq!(
+        check_on(&mut card, &mut journal).refusal(KdfTarget::On),
+        None
+    );
+    let run = run_on(&mut card, &mut journal, KdfTarget::On, &spec_do(), None);
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x83, b"87654321"),
+            change_admin_apdu(b"87654321", &hexbytes(A)),
+            hexbytes(CLEAR_RESET_CODE),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK; 4]);
+    let done = run.result.unwrap();
+    assert_eq!(
+        (done.pins, done.finished_earlier_change),
+        (PinBehavior::Kept, true)
+    );
+    assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
+    assert_eq!(card.rc, None);
+    assert_eq!(
+        journal.history,
+        progress(&rec, PinBehavior::Kept)[3..].to_vec()
+    );
+    assert!(journal.records.is_empty());
+}
+
+#[test]
+fn finishing_after_the_admin_pin_only_clears_and_confirms() {
+    let (mut card, rec) = interrupted(false, (Some(PinBehavior::Kept), true, true));
+    let (run, journal) = finish(&mut card, rec);
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x83, &hexbytes(A)),
+            hexbytes(CLEAR_RESET_CODE),
+            hexbytes(READ_F9),
+        ]
+    );
+    let done = run.result.unwrap();
+    assert!(done.finished_earlier_change);
+    assert_eq!(card.rc, None);
+    assert!(journal.history.is_empty());
+    assert!(journal.records.is_empty());
+}
+
+#[test]
+fn finishing_goes_on_from_each_point_a_run_can_stop_at() {
+    let v83 = |pin: &[u8]| verify_apdu(0x83, pin);
+    let (spec_88, u, a) = (hexbytes(SPEC_88), hexbytes(U), hexbytes(A));
+    let probe = verify_apdu(0x81, &hexbytes(SPEC_87));
+    let rrc = rrc_apdu(&u);
+    let d3 = hexbytes(CLEAR_RESET_CODE);
+    let read = hexbytes(READ_F9);
+    let reset_tail = [change_admin_apdu(&spec_88, &a), read.clone()];
+    let kept_tail = [change_admin_apdu(ADMIN, &a), d3.clone(), read.clone()];
+    let expected: [Vec<Vec<u8>>; 8] = [
+        [
+            vec![probe.clone(), v83(&spec_88), rrc.clone()],
+            reset_tail.to_vec(),
+        ]
+        .concat(),
+        [vec![v83(&spec_88), rrc.clone()], reset_tail.to_vec()].concat(),
+        [vec![v83(&spec_88)], reset_tail.to_vec()].concat(),
+        vec![v83(&a), read.clone()],
+        [vec![probe, v83(ADMIN), rrc.clone()], kept_tail.to_vec()].concat(),
+        [vec![v83(ADMIN), rrc], kept_tail.to_vec()].concat(),
+        [vec![v83(ADMIN)], kept_tail.to_vec()].concat(),
+        vec![v83(&a), d3, read],
+    ];
+    let points = [progress_points(true), progress_points(false)].concat();
+    for (i, (point, sent)) in points.into_iter().zip(expected).enumerate() {
+        let reset_kind = i < 4;
+        let (mut card, rec) = interrupted(reset_kind, point);
+        let (run, journal) = finish(&mut card, rec.clone());
+        assert_eq!(run.sent, sent, "row {i}");
+        let done = run.result.unwrap();
+        let kind = if reset_kind {
+            PinBehavior::Reset
+        } else {
+            PinBehavior::Kept
+        };
+        assert_eq!(
+            (done.pins, done.finished_earlier_change),
+            (kind, true),
+            "row {i}"
+        );
+        assert_eq!((&card.pw1, &card.pw3), (&u, &a), "row {i}");
+        assert_eq!(card.rc, None, "row {i}");
+        assert_eq!(card.admin_failures, 0, "row {i}");
+        let steps_done = [rec.pins.is_some(), rec.user_pin_set, rec.admin_pin_set]
+            .iter()
+            .filter(|d| **d)
+            .count();
+        assert_eq!(
+            journal.history,
+            progress(&rec, kind)[steps_done + 1..].to_vec(),
+            "row {i}"
+        );
+        assert_eq!(journal.ops.last(), Some(&"clear"), "row {i}");
+        assert!(journal.records.is_empty(), "row {i}");
+    }
+}
+
+#[test]
+fn a_finish_run_stopped_on_the_host_says_what_the_record_says() {
+    use KdfCardState as S;
+    // Nothing is sent this run, so the card is where the record left it,
+    // not "unchanged".
+    let states = [
+        S::NotSetBack,
+        S::PinsDefault,
+        S::UserPinSet {
+            admin_default: true,
+        },
+        S::NotReadBack,
+        S::NotSetBack,
+        S::PinsOldForm,
+        S::UserPinSet {
+            admin_default: false,
+        },
+        S::ResetCodeLeft,
+    ];
+    let points = [progress_points(true), progress_points(false)].concat();
+    for (i, (point, state)) in points.into_iter().zip(states).enumerate() {
+        let (mut card, rec) = interrupted(i < 4, point);
+        let (run, mut journal) = finish_through(
+            &mut card,
+            rec.clone(),
+            (USER, b"1234567"),
+            &mut |card, apdu| Ok(card.answer(apdu)),
+        );
+        assert_eq!(stopped_at(&run), (KdfStep::CheckAdminPin, state), "row {i}");
+        assert!(run.sent.is_empty(), "row {i}");
+        assert!(state.changed() && state.can_finish(), "row {i}");
+        assert_eq!(journal.load(&rec.aid), Some(rec), "row {i}");
+        assert!(journal.ops.is_empty(), "row {i}");
+    }
+}
+
+#[test]
+fn each_stop_on_a_finish_run_says_where_the_card_is() {
+    use KdfCardState as S;
+    type Hit = fn(&[u8]) -> bool;
+    let probe: Hit = |a| a == verify_apdu(0x81, &hexbytes(SPEC_87));
+    let v83: Hit = |a| a.starts_with(&hexbytes("00200083"));
+    let rrc: Hit = |a| a.starts_with(&hexbytes("002C0281"));
+    let crd: Hit = |a| a.starts_with(&hexbytes("00240083"));
+    let d3: Hit = |a| a == hexbytes(CLEAR_RESET_CODE);
+    let read: Hit = is_read_f9;
+    let reset = Some(PinBehavior::Reset);
+    let kept = Some(PinBehavior::Kept);
+    let lost = Fault::AnswerLost;
+    let refused = Fault::Status(0x6A80);
+    let user_set = |admin_default| S::UserPinSet { admin_default };
+    // The card kind, the record's progress, the APDU that fails and how,
+    // where that leaves the card and the record's progress after.
+    let rows: [(bool, Progress, Hit, Fault, S, Progress); 18] = [
+        // A reset-kind card (Token2).
+        (
+            true,
+            (None, false, false),
+            probe,
+            lost,
+            S::NotSetBack,
+            (None, false, false),
+        ),
+        (
+            true,
+            (None, false, false),
+            probe,
+            Fault::Status(0x6A80),
+            S::Unexpected,
+            (None, false, false),
+        ),
+        (
+            true,
+            (reset, false, false),
+            v83,
+            refused,
+            S::PinsDefault,
+            (reset, false, false),
+        ),
+        (
+            true,
+            (reset, false, false),
+            v83,
+            Fault::NotSent,
+            S::PinsDefault,
+            (reset, false, false),
+        ),
+        // Admin rights were just given: a 6982 isn't retried.
+        (
+            true,
+            (reset, false, false),
+            rrc,
+            Fault::Status(0x6982),
+            S::PinsDefault,
+            (reset, false, false),
+        ),
+        (
+            true,
+            (reset, false, false),
+            rrc,
+            lost,
+            S::NoAnswer,
+            (reset, false, false),
+        ),
+        (
+            true,
+            (reset, true, false),
+            v83,
+            refused,
+            user_set(true),
+            (reset, true, false),
+        ),
+        (
+            true,
+            (reset, true, false),
+            crd,
+            refused,
+            user_set(true),
+            (reset, true, false),
+        ),
+        (
+            true,
+            (reset, true, false),
+            crd,
+            lost,
+            S::NoAnswer,
+            (reset, true, false),
+        ),
+        (
+            true,
+            (reset, true, true),
+            v83,
+            refused,
+            S::NotReadBack,
+            (reset, true, true),
+        ),
+        (
+            true,
+            (reset, true, true),
+            read,
+            Fault::Status(0x6F00),
+            S::NotReadBack,
+            (reset, true, true),
+        ),
+        // A kept-kind card (Nitrokey, with a reset code).
+        (
+            false,
+            (None, false, false),
+            probe,
+            lost,
+            S::NotSetBack,
+            (None, false, false),
+        ),
+        (
+            false,
+            (kept, false, false),
+            v83,
+            refused,
+            S::PinsOldForm,
+            (kept, false, false),
+        ),
+        (
+            false,
+            (kept, false, false),
+            rrc,
+            Fault::NotSent,
+            S::NoAnswer,
+            (kept, false, false),
+        ),
+        (
+            false,
+            (kept, true, false),
+            v83,
+            Fault::NotSent,
+            user_set(false),
+            (kept, true, false),
+        ),
+        (
+            false,
+            (kept, true, false),
+            crd,
+            refused,
+            user_set(false),
+            (kept, true, false),
+        ),
+        (
+            false,
+            (kept, true, true),
+            v83,
+            refused,
+            S::ResetCodeLeft,
+            (kept, true, true),
+        ),
+        (
+            false,
+            (kept, true, true),
+            d3,
+            lost,
+            S::ResetCodeLeft,
+            (kept, true, true),
+        ),
+    ];
+    for (i, (reset_kind, point, hit, fault, state, after)) in rows.into_iter().enumerate() {
+        let (mut card, rec) = interrupted(reset_kind, point);
+        let (run, mut journal) =
+            finish_through(&mut card, rec, (USER, ADMIN), &mut faulting(hit, fault));
+        assert_eq!(stopped_at(&run).1, state, "row {i}");
+        assert!(
+            hit(run.sent.last().unwrap()),
+            "row {i}: nothing after the failure"
+        );
+        assert!(!run.sent.iter().any(|a| is_put_f9(a)), "row {i}");
+        assert_eq!(flags(&mut journal, &card), Some(after), "row {i}");
+        assert_eq!(journal.cleared, 0, "row {i}");
+        assert_eq!(card.admin_failures, 0, "row {i}");
+        assert_eq!(state.can_finish(), state != S::Unexpected, "row {i}");
+    }
+}
+
+#[test]
+fn a_refused_admin_pin_on_a_finish_run_is_unexpected() {
+    // A wrong admin PIN where the card should take it: one admin try,
+    // then nothing more, and the record stays for the next run.
+    let wrong = b"11111111".as_slice();
+    let cases: [(bool, Progress, &[u8], Vec<u8>); 3] = [
+        // Typed wrong, checked in the old form.
+        (
+            false,
+            (Some(PinBehavior::Kept), false, false),
+            wrong,
+            verify_apdu(0x83, wrong),
+        ),
+        // Typed wrong, checked in the new form.
+        (
+            true,
+            (Some(PinBehavior::Reset), true, true),
+            wrong,
+            verify_apdu(
+                0x83,
+                &pgp::parse_kdf(&spec_do())
+                    .unwrap()
+                    .derive(pgp::PinRole::Admin, wrong),
+            ),
+        ),
+        // The record lost its "admin PIN set" flag: the card already holds
+        // the new admin PIN, so the default is refused.
+        (
+            true,
+            (Some(PinBehavior::Reset), true, false),
+            ADMIN,
+            verify_apdu(0x83, &hexbytes(SPEC_88)),
+        ),
+    ];
+    for (i, (reset_kind, point, admin, last)) in cases.into_iter().enumerate() {
+        let (mut card, rec) = interrupted(reset_kind, point);
+        if i == 2 {
+            card.pw3 = hexbytes(A);
+        }
+        let (run, mut journal) =
+            finish_through(&mut card, rec.clone(), (USER, admin), &mut |card, apdu| {
+                Ok(card.answer(apdu))
+            });
+        assert_eq!(stopped_at(&run).1, KdfCardState::Unexpected, "case {i}");
+        assert!(
+            matches!(
+                cause_of(&run),
+                TransportError::OpenPgpPinRejected {
+                    tries_remaining: Some(2)
+                }
+            ),
+            "case {i}"
+        );
+        assert_eq!(run.sent, [last], "case {i}");
+        assert_eq!(card.admin_failures, 1, "case {i}");
+        assert_eq!(journal.load(&rec.aid), Some(rec), "case {i}");
+    }
+}
+
+#[test]
+fn a_stale_record_is_dropped_and_the_run_starts_fresh() {
+    // The record's change ("off") never reached the card, which still
+    // holds the record's old value: dropped before anything new is saved,
+    // and the run writes the setting.
+    let mut card = ModelCard::nitrokey().with_kdf(&spec_do(), USER, ADMIN);
+    let rec = KdfJournalRecord {
+        aid: card.aid(),
+        target: KdfTarget::Off,
+        old: spec_do(),
+        new: pgp::KDF_OFF_VALUE.to_vec(),
+        pins: Some(PinBehavior::Kept),
+        user_pin_set: true,
+        admin_pin_set: false,
+    };
+    let mut journal = MemJournal::holding(rec);
+    assert_eq!(check_on(&mut card, &mut journal).pending, KdfPending::Stale);
+    let mut fill = |_: &mut [u8]| -> Result<(), TransportError> { panic!("no salts needed") };
+    let done = switch_on(&mut card, &mut journal, KdfTarget::Off, &mut fill, None).unwrap();
+    assert!(!done.finished_earlier_change);
+    assert_eq!(journal.ops.first(), Some(&"clear"));
+    assert_eq!(journal.ops.iter().filter(|o| **o == "clear").count(), 2);
+    assert_eq!(journal.cleared, 2);
+    assert!(card.sent.contains(&put_f9_apdu(&pgp::KDF_OFF_VALUE)));
+    assert_eq!(journal.history[0].pins, None);
+    assert_eq!((card.pw1.as_slice(), card.pw3.as_slice()), (USER, ADMIN));
 }
