@@ -28,6 +28,7 @@ pub mod canokey;
 pub mod device;
 pub mod firmware;
 pub mod identity;
+pub mod kdf_journal;
 pub mod mds;
 pub mod names;
 pub mod private_file;
