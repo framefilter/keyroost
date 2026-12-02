@@ -480,7 +480,13 @@ jobs:
           if [ "$status" != 200 ]; then
             echo "Zulip refused the post (HTTP ${status}): $(cat posted.json)" >&2
             if [ "$status" = 401 ]; then
-              echo "ZULIP_RELEASES_BOT_KEY isn't the current API key of ${ZULIP_BOT}." >&2
+              # Describe the secret's shape without printing it: a Zulip API
+              # key is one run of letters and digits.
+              case "$ZULIP_KEY" in
+                *[!A-Za-z0-9]*) shape="contains characters other than letters and digits" ;;
+                *) shape="is letters and digits only" ;;
+              esac
+              echo "ZULIP_RELEASES_BOT_KEY must hold only the API key of ${ZULIP_BOT} (Manage bot > API key), and the current one; the secret is ${#ZULIP_KEY} characters and ${shape}." >&2
             fi
             exit 1
           fi
