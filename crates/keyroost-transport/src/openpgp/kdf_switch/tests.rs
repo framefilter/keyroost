@@ -3085,46 +3085,119 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
 }
 
 #[test]
-fn a_refused_admin_pin_on_a_finish_run_is_unexpected() {
-    // A wrong admin PIN where the card should take it: one admin try,
-    // then nothing more, and the record stays for the next run.
+fn a_mistyped_admin_pin_on_a_finish_run_says_where_the_record_left_the_card() {
+    use KdfCardState as S;
+    // A finish run checks the typed admin PIN for the first time at its
+    // first VERIFY 83, so a refusal there is a typo, not a strange card:
+    // one admin try, nothing more, the PIN-rejected cause, and the state
+    // the record describes, so running again finishes.
     let wrong = b"11111111".as_slice();
-    let cases: [(bool, Progress, &[u8], Vec<u8>); 3] = [
-        // Typed wrong, checked in the old form.
+    let new_form = pgp::parse_kdf(&spec_do())
+        .unwrap()
+        .derive(pgp::PinRole::Admin, wrong)
+        .to_vec();
+    let kept = Some(PinBehavior::Kept);
+    let reset = Some(PinBehavior::Reset);
+    // The card kind, the record's progress, the VERIFY sent, where the
+    // card is, and the record's progress after (the probe's is saved).
+    let cases: [(bool, Progress, Vec<u8>, S, Progress); 5] = [
         (
             false,
-            (Some(PinBehavior::Kept), false, false),
-            wrong,
+            (None, false, false),
             verify_apdu(0x83, wrong),
+            S::PinsOldForm,
+            (kept, false, false),
         ),
-        // Typed wrong, checked in the new form.
+        (
+            false,
+            (kept, false, false),
+            verify_apdu(0x83, wrong),
+            S::PinsOldForm,
+            (kept, false, false),
+        ),
+        (
+            false,
+            (kept, true, false),
+            verify_apdu(0x83, wrong),
+            S::UserPinSet {
+                admin_default: false,
+            },
+            (kept, true, false),
+        ),
+        (
+            false,
+            (kept, true, true),
+            verify_apdu(0x83, &new_form),
+            S::ResetCodeLeft,
+            (kept, true, true),
+        ),
         (
             true,
-            (Some(PinBehavior::Reset), true, true),
-            wrong,
-            verify_apdu(
-                0x83,
-                &pgp::parse_kdf(&spec_do())
-                    .unwrap()
-                    .derive(pgp::PinRole::Admin, wrong),
-            ),
-        ),
-        // The record lost its "admin PIN set" flag: the card already holds
-        // the new admin PIN, so the default is refused.
-        (
-            true,
-            (Some(PinBehavior::Reset), true, false),
-            ADMIN,
-            verify_apdu(0x83, &hexbytes(SPEC_88)),
+            (reset, true, true),
+            verify_apdu(0x83, &new_form),
+            S::NotReadBack,
+            (reset, true, true),
         ),
     ];
-    for (i, (reset_kind, point, admin, last)) in cases.into_iter().enumerate() {
+    for (i, (reset_kind, point, last, state, after)) in cases.into_iter().enumerate() {
         let (mut card, rec) = interrupted(reset_kind, point);
-        if i == 2 {
-            card.pw3 = hexbytes(A);
-        }
         let (run, mut journal) =
-            finish_through(&mut card, rec.clone(), (USER, admin), &mut |card, apdu| {
+            finish_through(&mut card, rec, (USER, wrong), &mut |card, apdu| {
+                Ok(card.answer(apdu))
+            });
+        assert_eq!(stopped_at(&run).1, state, "case {i}");
+        assert!(state.can_finish(), "case {i}");
+        assert!(
+            matches!(
+                cause_of(&run),
+                TransportError::OpenPgpPinRejected {
+                    tries_remaining: Some(2)
+                }
+            ),
+            "case {i}"
+        );
+        assert_eq!(run.sent.last(), Some(&last), "case {i}");
+        assert_eq!(
+            run.sent.iter().filter(|a| a[3] == 0x83).count(),
+            1,
+            "case {i}"
+        );
+        assert_eq!(card.admin_failures, 1, "case {i}");
+        assert_eq!(flags(&mut journal, &card), Some(after), "case {i}");
+        assert_eq!(journal.cleared, 0, "case {i}");
+        // The message names the rejected PIN and where the card is.
+        let message = run.result.unwrap_err().to_string();
+        assert!(
+            message.contains("PIN rejected; 2 attempt(s) remaining"),
+            "case {i}: {message}"
+        );
+        assert!(
+            message.ends_with(&state.sentence(KdfTarget::On)),
+            "case {i}: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_refused_default_admin_pin_on_a_finish_run_is_unexpected() {
+    // On a card that reset its PINs, the first VERIFY 83 before the admin
+    // PIN is set sends the default, not a typed PIN: a refusal means the
+    // card holds PINs a known kind wouldn't. One admin try, then stop.
+    let reset = Some(PinBehavior::Reset);
+    for (i, point) in [
+        (None, false, false),
+        (reset, false, false),
+        // The record lost its "admin PIN set" flag: the card already
+        // holds the new admin PIN.
+        (reset, true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut card, rec) = interrupted(true, point);
+        card.pw3 = hexbytes(A);
+        let (run, mut journal) =
+            finish_through(&mut card, rec.clone(), (USER, ADMIN), &mut |card, apdu| {
                 Ok(card.answer(apdu))
             });
         assert_eq!(stopped_at(&run).1, KdfCardState::Unexpected, "case {i}");
@@ -3137,9 +3210,18 @@ fn a_refused_admin_pin_on_a_finish_run_is_unexpected() {
             ),
             "case {i}"
         );
-        assert_eq!(run.sent, [last], "case {i}");
+        assert_eq!(
+            run.sent.last(),
+            Some(&verify_apdu(0x83, &hexbytes(SPEC_88))),
+            "case {i}"
+        );
         assert_eq!(card.admin_failures, 1, "case {i}");
-        assert_eq!(journal.load(&rec.aid), Some(rec), "case {i}");
+        let pins_after = rec.pins.or(reset);
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((pins_after, rec.user_pin_set, rec.admin_pin_set)),
+            "case {i}"
+        );
     }
 }
 

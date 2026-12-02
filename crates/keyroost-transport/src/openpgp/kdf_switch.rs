@@ -760,7 +760,10 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// `VERIFY 83` comes first, in the form the card holds the admin PIN in
 /// (with both PINs set, the new form), and a `6982` on step 6 isn't
 /// retried. The user PIN typed can't be checked against the old one on
-/// a card that reset its PINs (it holds the default).
+/// a card that reset its PINs (it holds the default). That `VERIFY 83`
+/// is the first check of the typed admin PIN (unless it sends the
+/// default), so a refusal there is a typo: the run stops where the
+/// record left the card, with the PIN-rejected cause.
 ///
 /// The record's progress is saved after each step the card takes (best
 /// effort). A run stops at the first failure and sends nothing after it
@@ -768,7 +771,8 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// the card (on a finish run that stops before its first one, where the
 /// record left it), or [`KdfCardState::Unexpected`] when a known kind of
 /// card wouldn't have answered so (a probe answer other than
-/// `9000`/`63Cx`, or a refused admin PIN after the write), or
+/// `9000`/`63Cx`, or a refused admin PIN after the write, but for a
+/// finish run's first check of the typed one), or
 /// [`KdfCardState::NoAnswer`] when a command setting a PIN got no answer
 /// (steps 6 and 7).
 #[expect(
@@ -791,6 +795,15 @@ fn run_switch(
     let refused_or = |step, state, cause| {
         let state = unless_pin_refused(&cause, state);
         stopped(target, step, state, cause)
+    };
+    // A finish run's first VERIFY 83 with a PIN the user typed is that
+    // PIN's first check: a refusal is a typo, leaving the card in `state`.
+    let first_check = |typed: bool, step, state, cause| {
+        if typed {
+            stopped(target, step, state, cause)
+        } else {
+            refused_or(step, state, cause)
+        }
     };
     let unrecognized = |e| KdfSwitchError::Refused(KdfRefusal::Unrecognized(e));
     let earlier = match &check.pending {
@@ -861,8 +874,14 @@ fn run_switch(
         let user_failed = |e| stop(KdfStep::SetUserPin, pins_state, e);
         let user_lost = |e| stop(KdfStep::SetUserPin, KdfCardState::NoAnswer, e);
         if !admin_verified {
-            verify_admin(tx, &admin_held)
-                .map_err(|e| refused_or(KdfStep::SetUserPin, pins_state, e))?;
+            verify_admin(tx, &admin_held).map_err(|e| {
+                first_check(
+                    pins == PinBehavior::Kept,
+                    KdfStep::SetUserPin,
+                    pins_state,
+                    e,
+                )
+            })?;
             admin_verified = true;
         }
         let rrc = Zeroizing::new(pgp::reset_retry_counter(&new.derive(user, user_pin)));
@@ -885,8 +904,9 @@ fn run_switch(
     if !rec.admin_pin_set {
         let user_set = recorded_state(&rec);
         if !admin_verified {
-            verify_admin(tx, &admin_held)
-                .map_err(|e| refused_or(KdfStep::SetAdminPin, user_set, e))?;
+            verify_admin(tx, &admin_held).map_err(|e| {
+                first_check(pins == PinBehavior::Kept, KdfStep::SetAdminPin, user_set, e)
+            })?;
         }
         let crd = Zeroizing::new(pgp::change_reference_data(
             pgp::PW3_ADMIN,
@@ -903,7 +923,7 @@ fn run_switch(
         save_progress(journal, &rec);
     } else if !admin_verified {
         verify_admin(tx, &new.derive(admin, admin_pin))
-            .map_err(|e| refused_or(KdfStep::CheckAdminPin, recorded_state(&rec), e))?;
+            .map_err(|e| first_check(true, KdfStep::CheckAdminPin, recorded_state(&rec), e))?;
     }
 
     // 8.
