@@ -226,6 +226,17 @@ Planned hardware support, not yet shipped:
 Want a different key supported? Open an issue requesting it — hardware-support
 requests are tracked here and added to this roadmap.
 
+## Community
+
+Chat with other keyroost users and contributors on
+[Zulip](https://keyroost.zulipchat.com): #help for questions, #hardware-testing
+for test rounds on real keys, #contributors for coordinating work. Channels are
+public and readable without an account, so never post PINs, secrets, or key
+serials. Help there comes from the community and is not official support.
+Bugs and feature requests go in [GitHub issues](https://github.com/framefilter/keyroost/issues),
+design discussion in [Discussions](https://github.com/framefilter/keyroost/discussions),
+and security reports through [SECURITY.md](SECURITY.md), never in chat.
+
 ## Independence, trademarks & acknowledgements
 
 keyroost is an independent implementation, **not affiliated with or endorsed by
@@ -248,6 +259,10 @@ firmware and hardware (Nitrokey maintains the Trussed-based Solo 2 line); and
 Token2 for affordable programmable hardware TOTP. keyroost also rests on open
 standards from the FIDO Alliance, the OATH/IETF TOTP–HOTP RFCs, and the OpenPGP
 card specification.
+
+Thanks to [Zulip](https://zulip.com/), an organized team chat app designed for
+efficient communication, for sponsoring keyroost's community chat with a free
+Zulip Cloud Standard plan.
 
 ### Contributors
 
