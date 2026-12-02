@@ -2914,7 +2914,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
     let reset = Some(PinBehavior::Reset);
     let kept = Some(PinBehavior::Kept);
     let lost = Fault::AnswerLost;
-    let refused = Fault::Status(0x6A80);
+    let other_status = Fault::Status(0x6A80);
     let user_set = |admin_default| S::UserPinSet { admin_default };
     // The card kind, the record's progress, the APDU that fails and how,
     // where that leaves the card and the record's progress after.
@@ -2940,7 +2940,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             true,
             (reset, false, false),
             v83,
-            refused,
+            other_status,
             S::PinsDefault,
             (reset, false, false),
         ),
@@ -2973,7 +2973,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             true,
             (reset, true, false),
             v83,
-            refused,
+            other_status,
             user_set(true),
             (reset, true, false),
         ),
@@ -2981,7 +2981,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             true,
             (reset, true, false),
             crd,
-            refused,
+            other_status,
             user_set(true),
             (reset, true, false),
         ),
@@ -2997,7 +2997,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             true,
             (reset, true, true),
             v83,
-            refused,
+            other_status,
             S::NotReadBack,
             (reset, true, true),
         ),
@@ -3022,7 +3022,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             false,
             (kept, false, false),
             v83,
-            refused,
+            other_status,
             S::PinsOldForm,
             (kept, false, false),
         ),
@@ -3046,7 +3046,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             false,
             (kept, true, false),
             crd,
-            refused,
+            other_status,
             user_set(false),
             (kept, true, false),
         ),
@@ -3054,7 +3054,7 @@ fn each_stop_on_a_finish_run_says_where_the_card_is() {
             false,
             (kept, true, true),
             v83,
-            refused,
+            other_status,
             S::ResetCodeLeft,
             (kept, true, true),
         ),
@@ -3251,4 +3251,102 @@ fn a_stale_record_is_dropped_and_the_run_starts_fresh() {
     assert!(card.sent.contains(&put_f9_apdu(&pgp::KDF_OFF_VALUE)));
     assert_eq!(journal.history[0].pins, None);
     assert_eq!((card.pw1.as_slice(), card.pw3.as_slice()), (USER, ADMIN));
+}
+
+#[test]
+fn finishing_a_change_to_off_checks_the_admin_pin_in_the_records_old_form() {
+    // The card already holds "off"; its PINs are still in the record's
+    // old "on" form, under that value's own salts (not the spec
+    // example's, and not as typed, which the card's setting implies).
+    let old_value = other_on_value();
+    let old = pgp::parse_kdf(&old_value).unwrap();
+    let held_admin = old.derive(pgp::PinRole::Admin, ADMIN).to_vec();
+    let mut card = ModelCard {
+        rc: Some(b"resetcode".to_vec()),
+        tries_rc: MODEL_MAX_TRIES,
+        ..ModelCard::nitrokey()
+    };
+    card.pw1 = old.derive(pgp::PinRole::User, USER).to_vec();
+    card.pw3 = held_admin.clone();
+    let rec = KdfJournalRecord {
+        aid: card.aid(),
+        target: KdfTarget::Off,
+        old: old_value,
+        new: pgp::KDF_OFF_VALUE.to_vec(),
+        pins: Some(PinBehavior::Kept),
+        user_pin_set: false,
+        admin_pin_set: false,
+    };
+    let mut journal = MemJournal::holding(rec.clone());
+    assert_eq!(
+        check_on(&mut card, &mut journal).pending,
+        KdfPending::Finish(rec)
+    );
+    let run = run_on(
+        &mut card,
+        &mut journal,
+        KdfTarget::Off,
+        &pgp::KDF_OFF_VALUE,
+        None,
+    );
+    assert_eq!(
+        run.sent,
+        [
+            verify_apdu(0x83, &held_admin),
+            rrc_apdu(USER),
+            change_admin_apdu(&held_admin, ADMIN),
+            hexbytes(CLEAR_RESET_CODE),
+            hexbytes(READ_F9),
+        ]
+    );
+    assert_eq!(run.sws, [OK; 5]);
+    let done = run.result.unwrap();
+    assert_eq!(
+        (done.target, done.pins, done.finished_earlier_change),
+        (KdfTarget::Off, PinBehavior::Kept, true)
+    );
+    assert_eq!((card.pw1.as_slice(), card.pw3.as_slice()), (USER, ADMIN));
+    assert_eq!(card.rc, None);
+    assert_eq!(card.admin_failures, 0);
+    assert!(journal.records.is_empty());
+}
+
+#[test]
+fn a_blocked_admin_pin_on_a_finish_run_is_unexpected() {
+    // A typo leaves tries (the check refuses with fewer than two). A
+    // first check of the typed admin PIN that finds it blocked, or with
+    // no tries left, isn't a typo: nothing to finish by running again.
+    let kept = Some(PinBehavior::Kept);
+    let v83: fn(&[u8]) -> bool = |a| a.starts_with(&hexbytes("00200083"));
+    for (i, (point, sw)) in [
+        ((kept, false, false), 0x6983),
+        ((kept, true, false), 0x6983),
+        ((kept, true, true), 0x6983),
+        ((kept, false, false), 0x63C0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut card, rec) = interrupted(false, point);
+        let (run, mut journal) = finish_through(
+            &mut card,
+            rec.clone(),
+            (USER, ADMIN),
+            &mut faulting(v83, Fault::Status(sw)),
+        );
+        let state = stopped_at(&run).1;
+        assert_eq!(state, KdfCardState::Unexpected, "case {i}");
+        assert!(!state.can_finish(), "case {i}");
+        assert!(
+            matches!(cause_of(&run), TransportError::OpenPgpPinRejected { .. }),
+            "case {i}"
+        );
+        assert!(v83(run.sent.last().unwrap()), "case {i}");
+        assert_eq!(run.sent.len(), 1, "case {i}");
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((rec.pins, rec.user_pin_set, rec.admin_pin_set)),
+            "case {i}"
+        );
+    }
 }

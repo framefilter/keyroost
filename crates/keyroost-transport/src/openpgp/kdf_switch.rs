@@ -287,10 +287,9 @@ impl KdfSwitchCheck {
     }
 
     /// What the change does, shown before the PINs are asked for: for a
-    /// run that finishes an earlier change to `target`, that the PINs typed now become
-    /// the card's (the card may already hold the defaults, so the typed
-    /// user PIN can't be checked against the old one); else
-    /// [`KdfTarget::confirmation`].
+    /// run that finishes an earlier change to `target`, that the PINs
+    /// typed now become the card's (neither is checked against the card's
+    /// old one before it is set); else [`KdfTarget::confirmation`].
     #[must_use]
     pub fn confirmation(&self, target: KdfTarget) -> String {
         match &self.pending {
@@ -313,7 +312,9 @@ pub struct KdfSwitchDone {
     pub target: KdfTarget,
     /// What the card did to its PINs on the write.
     pub pins: PinBehavior,
-    /// The run finished a change an earlier run left unfinished.
+    /// The run finished a change an earlier run left unfinished: the
+    /// PINs are the ones typed this run, which weren't checked against
+    /// the card's old ones before they were set.
     pub finished_earlier_change: bool,
     /// The switch was checked on this card family (see
     /// [`KdfSwitchCheck::tested`]).
@@ -567,7 +568,10 @@ impl OpenPgpSession {
     /// run cut off after it is finished by the next run of the same
     /// change: that run writes nothing, and sets the PINs from where the
     /// record says the earlier one stopped
-    /// ([`KdfSwitchDone::finished_earlier_change`]). The card either resets
+    /// ([`KdfSwitchDone::finished_earlier_change`]). On that run neither
+    /// typed PIN is checked against the card's old one before it is set,
+    /// so the caller must make sure they are the ones the user meant (see
+    /// [`KdfSwitchCheck::confirmation`]). The card either resets
     /// its PINs to the defaults on the write or keeps them as stored; a
     /// VERIFY of the default user PIN tells which. The PINs come from the
     /// caller and are never stored or logged.
@@ -759,11 +763,14 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// record doesn't mark as set. Its admin rights aren't given yet, so
 /// `VERIFY 83` comes first, in the form the card holds the admin PIN in
 /// (with both PINs set, the new form), and a `6982` on step 6 isn't
-/// retried. The user PIN typed can't be checked against the old one on
-/// a card that reset its PINs (it holds the default). That `VERIFY 83`
-/// is the first check of the typed admin PIN (unless it sends the
-/// default), so a refusal there is a typo: the run stops where the
-/// record left the card, with the PIN-rejected cause.
+/// retried. Neither typed PIN is checked against the card's old one
+/// before it is set: the card may hold the defaults, and with the user
+/// PIN still unknown a check could spend the try a typo needs, so the
+/// caller must make sure the user meant them (R10). That `VERIFY 83` is
+/// the first check of the typed admin PIN (unless it sends the default),
+/// so a refusal leaving tries is a typo: the run stops where the record
+/// left the card, with the PIN-rejected cause. A blocked admin PIN, or
+/// none left, is [`KdfCardState::Unexpected`]: the check needed two.
 ///
 /// The record's progress is saved after each step the card takes (best
 /// effort). A run stops at the first failure and sends nothing after it
@@ -771,8 +778,8 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// the card (on a finish run that stops before its first one, where the
 /// record left it), or [`KdfCardState::Unexpected`] when a known kind of
 /// card wouldn't have answered so (a probe answer other than
-/// `9000`/`63Cx`, or a refused admin PIN after the write, but for a
-/// finish run's first check of the typed one), or
+/// `9000`/`63Cx`, or a refused admin PIN after the write, but for a typo
+/// at a finish run's first check of the typed one), or
 /// [`KdfCardState::NoAnswer`] when a command setting a PIN got no answer
 /// (steps 6 and 7).
 #[expect(
@@ -797,9 +804,17 @@ fn run_switch(
         stopped(target, step, state, cause)
     };
     // A finish run's first VERIFY 83 with a PIN the user typed is that
-    // PIN's first check: a refusal is a typo, leaving the card in `state`.
-    let first_check = |typed: bool, step, state, cause| {
-        if typed {
+    // PIN's first check: a refusal that leaves tries is a typo, leaving
+    // the card in `state`. The check refused fewer than two tries, so a
+    // blocked PIN, or none left, is not a typo.
+    let first_check = |typed: bool, step, state, cause: TransportError| {
+        let typo = matches!(
+            cause,
+            TransportError::OpenPgpPinRejected {
+                tries_remaining: Some(n)
+            } if n > 0
+        );
+        if typed && typo {
             stopped(target, step, state, cause)
         } else {
             refused_or(step, state, cause)
@@ -834,7 +849,14 @@ fn run_switch(
     };
     let mut admin_verified = fresh;
 
-    // 5.
+    // 5. Also on a finish run whose record has no PIN behavior. Saves
+    // are best effort (R5): if the save after this probe is lost on a
+    // card that reset its PINs, and the run then stops after RESET RETRY
+    // COUNTER took (its answer or its save lost too), the next run's
+    // probe finds the user PIN set and takes the card for one that kept
+    // its PINs. That run sends the admin PIN in the old form and stops on
+    // its refusal, one admin try per run; R4's threshold refuses a run
+    // before the admin PIN could block.
     let pins = match rec.pins {
         Some(pins) => pins,
         None => {
