@@ -132,7 +132,7 @@ pub const YUBICO_KDF_TESTED_FROM: (u8, u8, u8) = (5, 2, 3);
 /// (manufacturer `0x0006`) running firmware [`YUBICO_KDF_TESTED_FROM`] or
 /// newer (`yubico_firmware`, from [`parse_yubico_version`]; only read for
 /// Yubico, and `None` is not tested), or a Nitrokey (`0x000F`) or Token2
-/// (`0x0011`) card on OpenPGP card spec 3.4 or newer. Any other vendor, or an
+/// (`0x0011`) card on OpenPGP card spec 3.4 exactly. Any other vendor, or an
 /// AID that does not parse, is not tested.
 #[must_use]
 pub fn kdf_switch_tested(aid: &[u8], yubico_firmware: Option<(u8, u8, u8)>) -> bool {
@@ -141,7 +141,7 @@ pub fn kdf_switch_tested(aid: &[u8], yubico_firmware: Option<(u8, u8, u8)>) -> b
     };
     match mfr {
         MANUFACTURER_ID_YUBICO => yubico_firmware.is_some_and(|f| f >= YUBICO_KDF_TESTED_FROM),
-        MANUFACTURER_ID_NITROKEY | MANUFACTURER_ID_TOKEN2 => ver >= (3, 4),
+        MANUFACTURER_ID_NITROKEY | MANUFACTURER_ID_TOKEN2 => ver == (3, 4),
         _ => false,
     }
 }
@@ -4351,6 +4351,8 @@ mod manufacturer_tests {
         assert!(!kdf_switch_tested(&aid([3, 3], 0x000F), None));
         assert!(kdf_switch_tested(&aid([3, 4], 0x0011), None));
         assert!(!kdf_switch_tested(&aid([3, 3], 0x0011), None));
+        assert!(!kdf_switch_tested(&aid([3, 5], 0x000F), None));
+        assert!(!kdf_switch_tested(&aid([4, 0], 0x0011), None));
         assert!(!kdf_switch_tested(&aid([3, 4], 0xF1D0), None));
         assert!(!kdf_switch_tested(&aid([3, 4], 0xF517), None));
         assert!(!kdf_switch_tested(
@@ -4367,6 +4369,10 @@ mod manufacturer_tests {
         assert_eq!(parse_yubico_version(&[5, 0x0A, 0]), None);
         assert_eq!(get_yubico_version(), [0x00, 0xF1, 0x00, 0x00, 0x00]);
         assert_eq!(aid_version(&aid([3, 4], 6)), Some((3, 4)));
+        assert_eq!(aid_version(&aid([3, 4], 6)[..7]), None);
+        let mut bad = aid([3, 4], 6);
+        bad[0] = 0x00;
+        assert_eq!(aid_version(&bad), None);
     }
 
     #[test]
