@@ -373,6 +373,16 @@ impl OpenPgpSession {
         ok_or_apdu("select openpgp applet", sw)
     }
 
+    /// The card's application identifier (AID), from Application Related
+    /// Data (`6E`). Read-only: no PIN, no touch.
+    pub fn application_id(&mut self) -> Result<Vec<u8>, TransportError> {
+        let (bytes, sw) = self.transmit_full(&pgp::get_application_related_data())?;
+        ok_or_apdu("get application related data", sw)?;
+        pgp::parse_application_related_data(&bytes)
+            .map(|ard| ard.aid)
+            .map_err(TransportError::OpenPgpParse)
+    }
+
     /// Read a status snapshot: Application Related Data, the signature
     /// counter, and the public cardholder name/URL. Read-only — no PIN, no touch.
     pub fn status(&mut self) -> Result<OpenPgpStatus, TransportError> {

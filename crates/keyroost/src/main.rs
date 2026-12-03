@@ -2566,11 +2566,15 @@ fn kdf_button_off_reason(supported: Option<bool>) -> &'static str {
     }
 }
 
+/// The space the PINs row adds between the KDF button and its
+/// Experimental pill, on top of the item gap.
+const KDF_PILL_GAP: f32 = 2.0;
+
 /// The width of the PINs row's KDF button, with the Experimental pill
 /// beside it when `pill`: the pair is placed as one, so a row that wraps
-/// never splits it. Matches `theme::button` (13 pt semibold, 14 pt padding
-/// each side) and `theme::pill` (11 pt semibold, 8 pt padding), plus the
-/// gap between them (one item gap and the 2 pt added).
+/// never splits it. Measured as `theme::button` and `theme::pill` lay
+/// themselves out, plus the gap between them (one item gap and
+/// [`KDF_PILL_GAP`]).
 fn kdf_pair_width(ui: &egui::Ui, label: &str, pill: bool) -> f32 {
     let text = |t: &str, size: f32| {
         ui.painter()
@@ -2578,9 +2582,13 @@ fn kdf_pair_width(ui: &egui::Ui, label: &str, pill: bool) -> f32 {
             .size()
             .x
     };
-    let button = text(label, 13.0) + 28.0;
+    let button = text(label, theme::BUTTON_FONT_SIZE) + theme::BUTTON_PAD_X * 2.0;
     if pill {
-        button + text("Experimental", 11.0) + 16.0 + 2.0 + ui.spacing().item_spacing.x
+        button
+            + text("Experimental", theme::PILL_FONT_SIZE)
+            + f32::from(theme::PILL_PAD_X) * 2.0
+            + KDF_PILL_GAP
+            + ui.spacing().item_spacing.x
     } else {
         button
     }
@@ -2718,6 +2726,14 @@ fn gui_kdf_refusal(r: &keyroost_transport::KdfRefusal) -> String {
         }
         KdfRefusal::UserPinBlocked => " (Unblock user PIN\u{2026} sets a new one)".to_string(),
         KdfRefusal::OtherChangeUnfinished(t) => format!(" (choose {})", kdf_button_quoted(*t)),
+        // Mid-change the card may hold the admin PIN in the old form or as
+        // the default, while the PIN dialogs hash a PIN per the card's new
+        // setting: using them could block it.
+        KdfRefusal::FinishAdminTriesLow { .. } | KdfRefusal::FinishUserPinBlocked { .. } => {
+            " To get back to known PINs, Reset applet wipes the card's keys and restores the \
+             default PINs"
+                .to_string()
+        }
         _ => String::new(),
     };
     sentence(format!("{r}{hint}"))
@@ -3849,7 +3865,7 @@ fn run_card_reset_step(
         .unwrap_or_else(StepOutcome::Failed);
     }
 
-    let run = || -> Result<(), String> {
+    let run = || -> Result<Option<String>, String> {
         match step {
             ResetStep::Oath => {
                 let name = reader.ok_or("no PC/SC reader for the OATH applet")?;
@@ -3870,7 +3886,14 @@ fn run_card_reset_step(
                 let name = reader.ok_or("no PC/SC reader for the OpenPGP applet")?;
                 let mut s =
                     keyroost_transport::OpenPgpSession::open(name).map_err(|e| e.to_string())?;
+                // Read before the reset; a card that can't say keeps its
+                // KDF recovery record, as the reset is the point here.
+                let aid = s.application_id().ok();
                 s.factory_reset().map_err(|e| e.to_string())?;
+                return Ok(aid.and_then(|aid| {
+                    keyroost_resolve::kdf_journal::FileJournal::open_default()
+                        .forget_after_reset(&aid)
+                }));
             }
             ResetStep::Piv => unreachable!("handled above, before this closure"),
             ResetStep::Token2Otp => {
@@ -3925,17 +3948,28 @@ fn run_card_reset_step(
                 // (`block_pin` returns at once when it already is); it then
                 // blinks five times and wants a short touch each time.
                 let name = reader.ok_or("no PC/SC reader for the CanoKey")?;
+                // The OpenPGP applet's AID, read before the Admin session
+                // holds the card, so the KDF recovery record of the applet
+                // the reset wipes can be dropped after it; best effort.
+                let pgp_aid = keyroost_transport::OpenPgpSession::open(name)
+                    .and_then(|mut s| s.application_id())
+                    .ok();
                 let mut admin = keyroost_transport::CanoKeyAdminSession::open_traced(name, false)
                     .map_err(|e| e.to_string())?;
                 admin.block_pin().map_err(|e| e.to_string())?;
                 KEY_WANTS_TOUCH.store(true, std::sync::atomic::Ordering::Relaxed);
                 admin.factory_reset().map_err(|e| e.to_string())?;
+                return Ok(pgp_aid.and_then(|aid| {
+                    keyroost_resolve::kdf_journal::FileJournal::open_default()
+                        .forget_after_reset(&aid)
+                }));
             }
         }
-        Ok(())
+        Ok(None)
     };
     match run() {
-        Ok(()) => StepOutcome::Wiped,
+        Ok(None) => StepOutcome::Wiped,
+        Ok(Some(warning)) => StepOutcome::WipedWithWarning(warning),
         Err(e) => StepOutcome::Failed(e),
     }
 }
@@ -12887,13 +12921,26 @@ impl App {
         self.spawn_job("Resetting OpenPGP applet…", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
+            // The card's KDF recovery record, dropped once the reset went
+            // through: the warning when it couldn't be.
+            let mut forget_warning = None;
             let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = keyroost_transport::OpenPgpSession::open(&name)?;
+                // Read before the reset; a card that can't say keeps its
+                // record, as the reset is the point here.
+                let aid = s.application_id().ok();
                 s.factory_reset()?;
                 wrote = true;
+                forget_warning = aid.and_then(|aid| {
+                    keyroost_resolve::kdf_journal::FileJournal::open_default()
+                        .forget_after_reset(&aid)
+                });
                 Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
+                if let Some(warning) = forget_warning {
+                    app.log(Severity::Warn, sentence(warning));
+                }
                 if !completion_still_valid(for_device.as_ref(), app.selected_device.as_ref()) {
                     app.log_moved_on(for_device.as_ref(), "resetting OpenPGP", &result);
                     return; // selection changed mid-reset; don't paint A's outcome under B
@@ -27831,14 +27878,17 @@ impl App {
                     // Laid out right to left: the KDF button (and its
                     // Experimental pill) comes last. Sized to the pair, so a
                     // row that wraps moves them to the next line together.
-                    let pair = egui::vec2(kdf_pair_width(ui, kdf_label, kdf_untested), 32.0);
+                    let pair = egui::vec2(
+                        kdf_pair_width(ui, kdf_label, kdf_untested),
+                        theme::BUTTON_HEIGHT,
+                    );
                     let rtl = egui::Layout::right_to_left(egui::Align::Center);
                     ui.allocate_ui_with_layout(pair, rtl, |ui| {
                         if let Some(target) = kdf_offered {
                             if kdf_untested {
                                 theme::pill(ui, "Experimental", p.warn, p.warn_soft())
                                     .on_hover_text(KDF_UNTESTED_HOVER);
-                                ui.add_space(2.0);
+                                ui.add_space(KDF_PILL_GAP);
                             }
                             if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
                                 open_modal = Some(OpenPgpCredKind::kdf(target));
@@ -37521,6 +37571,21 @@ mod tests {
                 vault_pane::ISSUES_URL
             )
         );
+        // The admin PIN's form unknown: running again goes on from there.
+        let e = stopped(
+            KdfTarget::On,
+            KdfStep::SetAdminPin,
+            KdfCardState::AdminFormUnknown,
+        );
+        let line = gui_kdf_error_text(&e);
+        assert!(
+            line.contains(
+                "KDF is now on and your user PIN is set; keyroost couldn't tell which form the \
+                 admin PIN is in."
+            ),
+            "{line}"
+        );
+        assert!(line.ends_with(finish_on), "{line}");
         // A read error is the transport's words.
         let e = KdfSwitchError::Read(TransportError::OpenPgpKdfReadBackDiffers);
         assert_eq!(gui_kdf_error_text(&e), sentence(&e));
@@ -37560,6 +37625,45 @@ mod tests {
                 KdfRefusal::OtherChangeUnfinished(KdfTarget::Off),
                 "An earlier change turning KDF off didn't finish; turn KDF off again to finish \
                  it; nothing was changed (choose \u{201c}Turn KDF off\u{2026}\u{201d}).",
+            ),
+            // An earlier change left unfinished: never "nothing was
+            // changed", never Verify or Unblock (both hash the PIN per the
+            // card's new setting, while the card may hold the admin PIN in
+            // the old form or as the default), and Reset applet as the way
+            // out.
+            (
+                KdfRefusal::FinishAdminTriesLow {
+                    target: KdfTarget::On,
+                    state: KdfCardState::UserPinSet {
+                        admin_default: true,
+                    },
+                    tries: 1,
+                },
+                "An earlier change turning KDF on didn't finish, and the admin PIN has 1 try \
+                 left; finishing it needs at least 2. KDF is now on and your user PIN is set; \
+                 the admin PIN is still the default 12345678. To get back to known PINs, Reset \
+                 applet wipes the card's keys and restores the default PINs.",
+            ),
+            (
+                KdfRefusal::FinishAdminTriesLow {
+                    target: KdfTarget::Off,
+                    state: KdfCardState::PinsOldForm,
+                    tries: 0,
+                },
+                "An earlier change turning KDF off didn't finish, and the admin PIN is blocked, \
+                 so keyroost can't finish it. KDF is now off, but the card still holds your \
+                 PINs in the old form. To get back to known PINs, Reset applet wipes the card's \
+                 keys and restores the default PINs.",
+            ),
+            (
+                KdfRefusal::FinishUserPinBlocked {
+                    target: KdfTarget::On,
+                    state: KdfCardState::NotSetBack,
+                },
+                "An earlier change turning KDF on didn't finish, and the user PIN is blocked, \
+                 so keyroost can't finish it. KDF is now on, but keyroost hasn't set your PINs \
+                 back yet. To get back to known PINs, Reset applet wipes the card's keys and \
+                 restores the default PINs.",
             ),
         ] {
             assert_eq!(gui_kdf_refusal(&r), want, "{r:?}");

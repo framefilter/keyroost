@@ -387,21 +387,37 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, d: f32) {
 }
 
 // ---- pill / badge ----
+/// [`pill`]'s label size (semibold).
+pub const PILL_FONT_SIZE: f32 = 11.0;
+/// [`pill`]'s padding on each side of its label.
+pub const PILL_PAD_X: i8 = 8;
+
 /// A rounded badge; its response takes a hover text.
 pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     egui::Frame {
-        inner_margin: Margin::symmetric(8, 2),
+        inner_margin: Margin::symmetric(PILL_PAD_X, 2),
         corner_radius: CornerRadius::same(255),
         fill: bg,
         ..Default::default()
     }
     .show(ui, |ui| {
-        ui.label(egui::RichText::new(text).font(f_sb(11.0)).color(fg));
+        ui.label(
+            egui::RichText::new(text)
+                .font(f_sb(PILL_FONT_SIZE))
+                .color(fg),
+        );
     })
     .response
 }
 
 // ---- button variants ----
+/// The themed buttons' label size (semibold).
+pub const BUTTON_FONT_SIZE: f32 = 13.0;
+/// The themed buttons' padding on each side of the label.
+pub const BUTTON_PAD_X: f32 = 14.0;
+/// The themed buttons' height.
+pub const BUTTON_HEIGHT: f32 = 32.0;
+
 #[derive(Clone, Copy)]
 pub enum BtnKind {
     Primary,
@@ -421,10 +437,10 @@ pub fn button(ui: &mut egui::Ui, p: &Palette, kind: BtnKind, label: &str) -> Res
         BtnKind::Danger => (p.err, p.accent_ink, Stroke::NONE),
     };
 
-    let font = f_sb(13.0);
+    let font = f_sb(BUTTON_FONT_SIZE);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, base_fg);
-    let pad_x = 14.0;
-    let size = egui::vec2(galley.size().x + pad_x * 2.0, 32.0);
+    let pad_x = BUTTON_PAD_X;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, BUTTON_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let pressed = resp.is_pointer_button_down_on();
@@ -469,7 +485,7 @@ pub fn button(ui: &mut egui::Ui, p: &Palette, kind: BtnKind, label: &str) -> Res
         stroke,
         StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(13.0), fg);
+    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(BUTTON_FONT_SIZE), fg);
     painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
     if hovered {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -515,10 +531,10 @@ pub fn waiting_hover(job: &str) -> String {
 /// user should still know is there.
 pub fn button_disabled(ui: &mut egui::Ui, p: &Palette, label: &str) -> Response {
     let fg = p.txt3;
-    let font = f_sb(13.0);
+    let font = f_sb(BUTTON_FONT_SIZE);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
-    let pad_x = 14.0;
-    let size = egui::vec2(galley.size().x + pad_x * 2.0, 32.0);
+    let pad_x = BUTTON_PAD_X;
+    let size = egui::vec2(galley.size().x + pad_x * 2.0, BUTTON_HEIGHT);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
 
     let painter = ui.painter();
@@ -529,7 +545,7 @@ pub fn button_disabled(ui: &mut egui::Ui, p: &Palette, label: &str) -> Response 
         Stroke::new(1.0, p.line_soft),
         StrokeKind::Inside,
     );
-    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(13.0), fg);
+    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(BUTTON_FONT_SIZE), fg);
     painter.galley(rect.center() - galley.size() * 0.5, galley, fg);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -576,11 +592,14 @@ pub fn button_with_icon(
         BtnKind::Danger => (p.err, p.accent_ink, Stroke::NONE),
     };
 
-    let font = f_sb(13.0);
+    let font = f_sb(BUTTON_FONT_SIZE);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, base_fg);
-    let pad_x = 14.0;
+    let pad_x = BUTTON_PAD_X;
     let icon_gap = 6.0;
-    let size = egui::vec2(galley.size().x + icon_w + icon_gap + pad_x * 2.0, 32.0);
+    let size = egui::vec2(
+        galley.size().x + icon_w + icon_gap + pad_x * 2.0,
+        BUTTON_HEIGHT,
+    );
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
 
     let pressed = resp.is_pointer_button_down_on();
@@ -624,7 +643,7 @@ pub fn button_with_icon(
     );
     // Icon sits at the left padding; label follows after the gap.
     let icon_center = egui::pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y);
-    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(13.0), fg);
+    let galley = painter.layout_no_wrap(label.to_owned(), f_sb(BUTTON_FONT_SIZE), fg);
     let label_pos = egui::pos2(
         rect.left() + pad_x + icon_w + icon_gap,
         rect.center().y - galley.size().y * 0.5,

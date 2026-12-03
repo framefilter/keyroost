@@ -77,6 +77,7 @@ fn from_file(f: FileRecord) -> Option<KdfJournalRecord> {
 }
 
 /// A [`KdfJournal`] kept in files, one per card.
+#[derive(Debug)]
 pub struct FileJournal {
     dir: Option<PathBuf>,
 }
@@ -100,6 +101,25 @@ impl FileJournal {
         self.dir
             .as_ref()
             .map(|d| d.join(format!("{}.json", hex_encode(aid))))
+    }
+
+    /// Drop the record of the card with this AID after a factory reset of
+    /// its OpenPGP applet. The reset sets the card's KDF setting and PINs
+    /// back to its defaults, so a record left behind would read as an
+    /// unfinished change on the next KDF run. Best effort: the warning to
+    /// show when the file couldn't be removed (the reset itself went
+    /// through), else `None`.
+    pub fn forget_after_reset(&mut self, aid: &[u8]) -> Option<String> {
+        self.clear(aid).err().map(|e| {
+            let file = self
+                .path_for(aid)
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!(
+                "the OpenPGP applet was reset, but keyroost couldn't remove its KDF recovery \
+                 file {file} ({e}); remove it before turning KDF on or off on this card"
+            )
+        })
     }
 }
 
@@ -232,6 +252,38 @@ mod tests {
         assert_eq!(j.load(&AID), None);
         std::fs::write(&path, good.replace("\"old\":\"810100\"", "\"old\":\"zz\"")).unwrap();
         assert_eq!(j.load(&AID), None);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_reset_card_forgets_its_record() {
+        let d = dir("forget");
+        let mut j = FileJournal::in_dir(d.clone());
+        j.save(&record(&AID)).unwrap();
+        j.save(&record(&[1, 2, 3])).unwrap();
+        assert_eq!(j.forget_after_reset(&AID), None);
+        assert_eq!(j.load(&AID), None);
+        // Another card's record stays.
+        assert!(j.load(&[1, 2, 3]).is_some());
+        // No record: nothing to say.
+        assert_eq!(j.forget_after_reset(&AID), None);
+        // A file that can't be removed is a warning, never an error.
+        std::fs::create_dir_all(j.path_for(&AID).unwrap()).unwrap();
+        let warning = j.forget_after_reset(&AID).unwrap();
+        assert!(
+            warning.starts_with(
+                "the OpenPGP applet was reset, but keyroost couldn't remove its KDF recovery \
+                 file "
+            ),
+            "{warning}"
+        );
+        assert!(
+            warning.ends_with("; remove it before turning KDF on or off on this card"),
+            "{warning}"
+        );
+        // No config directory: nothing kept, nothing to remove.
+        assert_eq!(FileJournal { dir: None }.forget_after_reset(&AID), None);
+        assert!(format!("{j:?}").contains("FileJournal"));
         let _ = std::fs::remove_dir_all(d);
     }
 
