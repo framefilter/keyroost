@@ -168,7 +168,8 @@ mod tests {
 
     #[test]
     fn a_record_round_trips_through_its_file() {
-        let mut j = FileJournal::in_dir(dir("roundtrip"));
+        let d = dir("roundtrip");
+        let mut j = FileJournal::in_dir(d.clone());
         let r = record(&AID);
         j.save(&r).unwrap();
         let path = j.path_for(&AID).unwrap();
@@ -189,25 +190,49 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(j.load(&AID), None);
         j.clear(&AID).unwrap();
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn another_cards_record_is_not_loaded() {
-        let mut j = FileJournal::in_dir(dir("other"));
+        let d = dir("other");
+        let mut j = FileJournal::in_dir(d.clone());
         j.save(&record(&AID)).unwrap();
         assert_eq!(j.load(&[1, 2, 3]), None);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
     fn a_damaged_file_reads_as_no_record() {
         let d = dir("damaged");
         std::fs::create_dir_all(&d).unwrap();
-        let mut j = FileJournal::in_dir(d);
-        std::fs::write(j.path_for(&AID).unwrap(), "{").unwrap();
+        let mut j = FileJournal::in_dir(d.clone());
+        let path = j.path_for(&AID).unwrap();
+        std::fs::write(&path, "{").unwrap();
         assert_eq!(j.load(&AID), None);
         let r = record(&AID);
         j.save(&r).unwrap();
         assert_eq!(j.load(&AID), Some(r));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn an_unknown_version_or_bad_hex_reads_as_no_record() {
+        let d = dir("fields");
+        std::fs::create_dir_all(&d).unwrap();
+        let mut j = FileJournal::in_dir(d.clone());
+        let path = j.path_for(&AID).unwrap();
+        let good = std::fs::read_to_string({
+            j.save(&record(&AID)).unwrap();
+            &path
+        })
+        .unwrap();
+        assert!(good.contains("\"version\":1") && good.contains("\"old\":\"810100\""));
+        std::fs::write(&path, good.replace("\"version\":1", "\"version\":2")).unwrap();
+        assert_eq!(j.load(&AID), None);
+        std::fs::write(&path, good.replace("\"old\":\"810100\"", "\"old\":\"zz\"")).unwrap();
+        assert_eq!(j.load(&AID), None);
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]
