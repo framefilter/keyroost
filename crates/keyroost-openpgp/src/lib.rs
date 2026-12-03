@@ -411,6 +411,13 @@ pub fn get_key_information() -> Vec<u8> {
     get_data(TAG_KEY_INFORMATION)
 }
 
+/// `PUT DATA 00D3` — set the resetting code: `00 DA 00 D3 Lc code`. Needs PW3
+/// verified. With KDF on, the caller passes the derived code.
+#[must_use]
+pub fn put_resetting_code(code: &[u8]) -> Vec<u8> {
+    put_data(TAG_RESETTING_CODE, code)
+}
+
 /// `PUT DATA 00D3` with an empty body — clear the resetting code:
 /// `00 DA 00 D3 00`.
 #[must_use]
@@ -778,10 +785,31 @@ pub fn change_reference_data(pw_ref: u8, old: &[u8], new: &[u8]) -> Vec<u8> {
 }
 
 /// `RESET RETRY COUNTER` P1: reset PW1 after PW3 (admin) has been verified; the
-/// body carries the new PW1 only. (The resetting-code variant, P1 `0x00`, which
-/// carries `resetting_code || new_pw1`, is not modelled — the admin path is what
-/// the transport layer uses.)
+/// body carries the new PW1 only. (The resetting-code variant is
+/// [`RESET_RC_BY_CODE`].)
 pub const RESET_RC_BY_ADMIN: u8 = 0x02;
+
+/// `RESET RETRY COUNTER` P1: reset PW1 with the resetting code; the body
+/// carries `resetting_code || new_pw1`. No PIN needs to be verified first.
+pub const RESET_RC_BY_CODE: u8 = 0x00;
+
+/// `RESET RETRY COUNTER` (`00 2C 00 81`) — unblock the user PIN (PW1) with the
+/// resetting code and set it to `new_pw1`. Builds a case-3 APDU
+/// `00 2C 00 81 <Lc> <code || new_pw1>`. With KDF on, the caller passes both
+/// already derived. This builder only frames the bytes.
+#[must_use]
+pub fn reset_retry_counter_with_code(code: &[u8], new_pw1: &[u8]) -> Vec<u8> {
+    let mut body = Zeroizing::new(Vec::with_capacity(code.len() + new_pw1.len()));
+    body.extend_from_slice(code);
+    body.extend_from_slice(new_pw1);
+    build_apdu(
+        0x00,
+        Instruction::ResetRetryCounter.code(),
+        RESET_RC_BY_CODE,
+        0x81, // P2 = PW1
+        &body,
+    )
+}
 
 /// `RESET RETRY COUNTER` (`00 2C 02 81`) — unblock the user PIN (PW1) and set it
 /// to `new_pw1`, after PW3 (admin) has been verified in the same session. This
@@ -3359,6 +3387,22 @@ mod tests {
             reset_retry_counter(b"246810"),
             vec![0x00, 0x2C, 0x02, 0x81, 0x06, 0x32, 0x34, 0x36, 0x38, 0x31, 0x30]
         );
+    }
+
+    #[test]
+    fn put_resetting_code_frames_d3() {
+        assert_eq!(
+            put_resetting_code(b"87654321"),
+            vec![0x00, 0xDA, 0x00, 0xD3, 0x08, b'8', b'7', b'6', b'5', b'4', b'3', b'2', b'1']
+        );
+    }
+
+    #[test]
+    fn reset_retry_counter_with_code_frames_p1_00() {
+        let mut want = vec![0x00, 0x2C, 0x00, 0x81, 0x0E];
+        want.extend_from_slice(b"87654321654321");
+        assert_eq!(reset_retry_counter_with_code(b"87654321", b"654321"), want);
+        assert_eq!(RESET_RC_BY_CODE, 0x00);
     }
 
     // --- Generated public key parsing ------------------------------------

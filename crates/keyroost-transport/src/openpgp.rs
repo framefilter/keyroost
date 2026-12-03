@@ -2595,6 +2595,14 @@ mod tests {
             cmd_redact(&pgp::put_data(0x00D3, b"12345678")),
             LengthAndBody
         );
+        assert_eq!(
+            cmd_redact(&pgp::put_resetting_code(b"87654321")),
+            LengthAndBody
+        );
+        assert_eq!(
+            cmd_redact(&pgp::reset_retry_counter_with_code(b"87654321", b"654321")),
+            LengthAndBody
+        );
         // Key import keeps its header; everything else is shown whole.
         assert_eq!(
             cmd_redact(&[0x00, 0xDB, 0x3F, 0xFF, 0x02, 0x4D, 0x00]),
