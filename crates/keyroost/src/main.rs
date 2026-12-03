@@ -265,6 +265,9 @@ fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -
 /// Width of the muted label column on the device-metadata card, shared by the
 /// one-per-line rows and the two-column grid so their labels line up.
 const MDS_LABEL_W: f32 = 138.0;
+/// Gap between a metadata label and its value, shared by both row kinds so the
+/// values start at the same x.
+const MDS_LABEL_GAP: f32 = 10.0;
 
 /// A label in a box of exactly `size`, text left-aligned and centered
 /// vertically. `Ui::add_sized` centers the text horizontally, which leaves a
@@ -18222,6 +18225,7 @@ fn key_usage_summary(
 /// label on the left, the value on the right. Wraps long values.
 fn mds_kv(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = MDS_LABEL_GAP;
         fixed_label(
             ui,
             [MDS_LABEL_W, 16.0],
@@ -18248,7 +18252,7 @@ fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
     let label_w = MDS_LABEL_W.min(w * 0.5);
     ui.allocate_ui(egui::vec2(w, 18.0), |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().item_spacing.x = MDS_LABEL_GAP;
             fixed_label(
                 ui,
                 [label_w, 16.0],
@@ -18257,8 +18261,7 @@ fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
                         .font(theme::f_reg(12.0))
                         .color(p.txt3),
                 )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .halign(egui::Align::LEFT),
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
             ui.add(
                 egui::Label::new(
