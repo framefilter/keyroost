@@ -327,6 +327,20 @@ plan's two-key manual steps were never executed):
   switch has to tell users their reset code stops working, but keyroost had
   no way to show, set or use one, so users couldn't know they had one.
 
+- **Post-quantum cryptography (PQC): what to mark, and a Learn page** — a
+  discussion item. (1) Decide how keyroost marks each key algorithm it offers
+  (RSA, the ECC curves, Ed25519/X25519, the symmetric ones) against
+  post-quantum guidance: approved for PQC, acceptable for now or as a
+  transition step, or on the way out. Start from NIST's published PQC
+  standards (FIPS 203, 204 and 205) and NIST's transition guidance (IR 8547),
+  and check what the keys keyroost supports can actually do today. (2) A
+  short blurb on the Learn site: what PQC is, what it means for someone using
+  a hardware security key, and what (if anything) they should do. The topic
+  gets a lot of mainstream attention, so the wording must be calm and plain
+  for non-technical readers: say what is established, cite sources, and don't
+  repeat unverified claims about how fast current cryptography is being
+  broken.
+
 - **The app side of `fido credential compare`** — after v0.17. The CLI
   command from [#287](https://github.com/framefilter/keyroost/pull/287)
   lists the passkeys found on only one of two keys; the app needs the same,
