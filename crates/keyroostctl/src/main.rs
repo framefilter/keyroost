@@ -1806,7 +1806,7 @@ enum OpenpgpKdfCmd {
     /// KDF means the computer hashes the PIN before sending it, so the card
     /// never receives or stores the PIN as typed. Keys on the card stay. If
     /// the card has a reset code (an optional code that unlocks a blocked
-    /// user PIN), it stops working; you can set a new one afterward. Needs
+    /// user PIN), it stops working; set a new one afterward with `openpgp reset-code set`. Needs
     /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
     /// to skip). A run that stops partway says
     /// where it left the card, and running the same command again finishes
@@ -1833,7 +1833,7 @@ enum OpenpgpKdfCmd {
     ///
     /// The card then receives the PIN as typed. Keys on the card stay. If
     /// the card has a reset code (an optional code that unlocks a blocked
-    /// user PIN), it stops working; you can set a new one afterward. Needs
+    /// user PIN), it stops working; set a new one afterward with `openpgp reset-code set`. Needs
     /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
     /// to skip). A run that stops partway says
     /// where it left the card, and running the same command again finishes
@@ -11169,6 +11169,20 @@ fn kdf_cli_refusal(r: &keyroost_transport::KdfRefusal) -> String {
     format!("{r}{hint}")
 }
 
+/// Where the CLI sets a new reset code after a KDF switch ended the old one.
+const KDF_RESET_CODE_SET: &str = "`keyroostctl openpgp reset-code set`";
+
+/// The transport's confirmation, and on a card with a reset code (it ends
+/// with the note that it stops working) where to set a new one.
+fn kdf_cli_confirmation(mut text: String, has_reset_code: bool) -> String {
+    if has_reset_code {
+        text.push_str(&format!(
+            " You can set a new one afterward with {KDF_RESET_CODE_SET}."
+        ));
+    }
+    text
+}
+
 /// A switch that didn't go through, in the CLI's words: where it left the
 /// card (the transport's sentence), then what to do: run the command for
 /// the change that stopped again when that finishes it, a factory reset
@@ -11180,6 +11194,9 @@ fn kdf_cli_error(e: &keyroost_transport::KdfSwitchError) -> String {
         KdfSwitchError::Refused(r) => kdf_cli_refusal(r),
         KdfSwitchError::Stopped { target, state, .. } => {
             let mut line = e.to_string();
+            if *state == KdfCardState::ResetCodeLeft {
+                line.push_str(&format!(" Set a new one with {KDF_RESET_CODE_SET}."));
+            }
             if state.can_finish() {
                 line.push_str(&format!(
                     " Run `{}` again to finish. If that doesn't work, `keyroostctl openpgp \
@@ -11232,14 +11249,14 @@ fn run_openpgp_kdf(cmd: &OpenpgpKdfCmd, debug: bool) -> Result<(), Box<dyn std::
     crate::prompt::confirm_statement_then_read(
         &dev,
         *yes,
-        |_| check.confirmation(target),
+        |_| kdf_cli_confirmation(check.confirmation(target), check.has_reset_code),
         &format!("turn {} KDF", target.word()),
     )?;
     let finishing = matches!(check.pending, KdfPending::Finish(_));
     let (admin, user) = kdf_secret_pair(cmd, finishing).read_text(&mut sec)?;
     match session.switch_kdf(target, admin.as_bytes(), user.as_bytes(), &mut journal) {
         Ok(done) => {
-            outln!("{done}");
+            outln!("{}", done.message(Some(KDF_RESET_CODE_SET)));
             if !done.tested {
                 outln!("{KDF_REPORT_LINE}");
             }
@@ -24510,6 +24527,44 @@ mod cli_tests {
     }
 
     #[test]
+    fn kdf_switch_points_at_the_reset_code_command() {
+        use keyroost_transport::{KdfCardState, KdfStep, KdfSwitchError, KdfTarget};
+        let cmd = "`keyroostctl openpgp reset-code set`";
+        assert_eq!(KDF_RESET_CODE_SET, cmd);
+        // Confirmation: the transport's neutral note, then the command; only
+        // on a card that has a reset code.
+        let note = KdfTarget::On.confirmation(true);
+        assert_eq!(
+            kdf_cli_confirmation(note.clone(), true),
+            format!(
+                "{note} You can set a new one afterward with \
+                 `keyroostctl openpgp reset-code set`."
+            )
+        );
+        assert!(kdf_cli_confirmation(note.clone(), true).ends_with(
+            "Your reset code will stop working. You can set a new one afterward with \
+             `keyroostctl openpgp reset-code set`."
+        ));
+        let plain = KdfTarget::On.confirmation(false);
+        assert_eq!(kdf_cli_confirmation(plain.clone(), false), plain);
+        // A reset code the card kept: the stop message names the command.
+        let e = KdfSwitchError::Stopped {
+            target: KdfTarget::Off,
+            step: KdfStep::ClearResetCode,
+            state: KdfCardState::ResetCodeLeft,
+            cause: Box::new(TransportError::OpenPgpKdfReadBackDiffers),
+        };
+        assert!(
+            kdf_cli_error(&e).contains(
+                "Your old reset code no longer works, but keyroost couldn't remove it from \
+                 the card. Set a new one with `keyroostctl openpgp reset-code set`."
+            ),
+            "{}",
+            kdf_cli_error(&e)
+        );
+    }
+
+    #[test]
     fn kdf_commands_parse_with_the_sibling_flags() {
         use keyroost_transport::KdfTarget;
         for (word, want) in [("enable", KdfTarget::On), ("disable", KdfTarget::Off)] {
@@ -24582,7 +24637,8 @@ mod cli_tests {
             assert!(
                 long.contains(
                     "If the card has a reset code (an optional code that unlocks a blocked \
-                     user PIN), it stops working; you can set a new one afterward."
+                     user PIN), it stops working; set a new one afterward with `openpgp \
+                     reset-code set`."
                 ),
                 "{w}: {long}"
             );

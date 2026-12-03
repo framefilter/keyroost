@@ -2631,6 +2631,21 @@ fn kdf_button_quoted(target: keyroost_transport::KdfTarget) -> String {
     format!("\u{201c}{}\u{201d}", kdf_button(Some(target)).0)
 }
 
+/// The app's pointer to a new reset code after a KDF switch ended the old
+/// one: the button's name, quoted.
+const KDF_RESET_CODE_SET: &str = "\u{201c}Set reset code\u{201d}";
+
+/// The transport's confirmation, and on a card with a reset code (it ends
+/// with the note that it stops working) where to set a new one.
+fn kdf_gui_confirmation(mut text: String, has_reset_code: bool) -> String {
+    if has_reset_code {
+        text.push_str(&format!(
+            " You can set a new one afterward with {KDF_RESET_CODE_SET}."
+        ));
+    }
+    text
+}
+
 /// What the KDF dialog says the change does, before the PINs are asked
 /// for; on a card with a reset code (`has_reset_code`), that it stops
 /// working.
@@ -2646,7 +2661,7 @@ fn kdf_dialog_text(target: keyroost_transport::KdfTarget, has_reset_code: bool) 
         text.push(' ');
         text.push_str(keyroost_transport::KDF_RESET_CODE_NOTE);
     }
-    text
+    kdf_gui_confirmation(text, has_reset_code)
 }
 
 /// The pane's notice after a switch that went through on a card family
@@ -2654,7 +2669,10 @@ fn kdf_dialog_text(target: keyroost_transport::KdfTarget, has_reset_code: bool) 
 /// (`has_reset_code`), that it no longer works.
 fn kdf_untested_done(target: keyroost_transport::KdfTarget, has_reset_code: bool) -> String {
     let reset_code = if has_reset_code {
-        format!(" {}", keyroost_transport::KDF_RESET_CODE_GONE)
+        format!(
+            " {}; set a new one with {KDF_RESET_CODE_SET}.",
+            keyroost_transport::KDF_RESET_CODE_GONE.trim_end_matches('.')
+        )
     } else {
         String::new()
     };
@@ -2734,7 +2752,7 @@ fn kdf_dialog_view(
     let finishing = matches!(&c.pending, KdfPending::Finish(rec) if rec.target == target);
     KdfDialogView::Form {
         text: if finishing {
-            c.confirmation(target)
+            kdf_gui_confirmation(c.confirmation(target), c.has_reset_code)
         } else {
             kdf_dialog_text(target, c.has_reset_code)
         },
@@ -2794,6 +2812,9 @@ fn gui_kdf_error_text(e: &keyroost_transport::KdfSwitchError) -> String {
         KdfSwitchError::Refused(r) => gui_kdf_refusal(r),
         KdfSwitchError::Stopped { target, state, .. } => {
             let mut line = sentence(e);
+            if *state == KdfCardState::ResetCodeLeft {
+                line.push_str(&format!(" Set a new one with {KDF_RESET_CODE_SET}."));
+            }
             if state.can_finish() {
                 line.push_str(&format!(
                     " Choose {} again to finish. If that doesn't work, Reset applet wipes the \
@@ -13279,7 +13300,7 @@ impl App {
                         Ok(done) => {
                             let switched = KdfSwitched {
                                 notice: kdf_done_notice(
-                                    &done.to_string(),
+                                    &done.message(Some(KDF_RESET_CODE_SET)),
                                     done.target,
                                     done.tested,
                                     done.finished_earlier_change,
@@ -37910,7 +37931,7 @@ mod tests {
             kdf_dialog_text(On, true),
             "With KDF on, your PINs are hashed on this computer before they reach the card. \
              Your PINs stay the same, and the keys on the card are kept. Your reset code will \
-             stop working. You can set a new one afterward."
+             stop working. You can set a new one afterward with \u{201c}Set reset code\u{201d}."
         );
         assert_eq!(
             kdf_untested_done(On, false),
@@ -37922,8 +37943,8 @@ mod tests {
         );
         assert_eq!(
             kdf_untested_done(On, true),
-            "KDF is now on. Your reset code no longer works; you can set a new one. Please \
-             report the result to help us mark this card as tested."
+            "KDF is now on. Your reset code no longer works; set a new one with \u{201c}Set \
+             reset code\u{201d}. Please report the result to help us mark this card as tested."
         );
     }
 
@@ -37993,6 +38014,34 @@ mod tests {
                 }
             );
         }
+    }
+
+    /// The finish run's confirmation and the stop after a kept reset code
+    /// name the button too.
+    #[test]
+    fn kdf_switch_points_at_the_reset_code_button() {
+        use keyroost_transport::{KdfCardState, KdfStep, KdfSwitchError, KdfTarget};
+        let base = KdfTarget::On.confirmation(true);
+        assert_eq!(
+            kdf_gui_confirmation(base.clone(), true),
+            format!("{base} You can set a new one afterward with \u{201c}Set reset code\u{201d}.")
+        );
+        let plain = KdfTarget::On.confirmation(false);
+        assert_eq!(kdf_gui_confirmation(plain.clone(), false), plain);
+        let e = KdfSwitchError::Stopped {
+            target: KdfTarget::Off,
+            step: KdfStep::ClearResetCode,
+            state: KdfCardState::ResetCodeLeft,
+            cause: Box::new(TransportError::OpenPgpKdfReadBackDiffers),
+        };
+        assert!(
+            gui_kdf_error_text(&e).contains(
+                "Your old reset code no longer works, but keyroost couldn't remove it from \
+                 the card. Set a new one with \u{201c}Set reset code\u{201d}."
+            ),
+            "{}",
+            gui_kdf_error_text(&e)
+        );
     }
 
     /// The pane's notice after a switch: the transport's words on a tested
