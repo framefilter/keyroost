@@ -34752,8 +34752,9 @@ mod tests {
 
     /// `PivMgmtAlgSel::to_choice()` feeds `PivExtension::ManagementKeyAlgorithm`
     /// correctly end to end: a HID Crescendo device gates 3DES/AES-128/Delete
-    /// `Supported` and AES-192/AES-256 `Unsupported`, while a YubiKey gates
-    /// every real algorithm `Supported` and `Delete` `Unsupported` — the same
+    /// `Supported` and AES-192/AES-256 `Unsupported`, while a YubiKey 5.7 gates
+    /// every real algorithm `Supported` and `Delete` `Unsupported` (a YubiKey
+    /// before 5.4 takes 3DES only) — the same
     /// verdicts `keyroost_piv::compat`'s own tests confirm directly against
     /// `MgmtAlgChoice`, exercised here through the GUI-side selector instead.
     #[test]
@@ -34766,6 +34767,14 @@ mod tests {
                 PivExtension::ManagementKeyAlgorithm(sel.to_choice()),
                 fp,
                 None,
+                None,
+            )
+        };
+        let yubikey_5_7 = |sel: PivMgmtAlgSel| {
+            keyroost_piv::compat::resolve(
+                PivExtension::ManagementKeyAlgorithm(sel.to_choice()),
+                AppletFingerprint::YubiKey,
+                Some(&[5, 7, 4]),
                 None,
             )
         };
@@ -34786,16 +34795,26 @@ mod tests {
             PivMgmtAlgSel::Aes256,
             PivMgmtAlgSel::TripleDes,
         ] {
+            assert_eq!(yubikey_5_7(sel), FeatureGate::Supported, "{sel:?}");
+        }
+        // A YubiKey before firmware 5.4 takes 3DES only.
+        for sel in [
+            PivMgmtAlgSel::Aes128,
+            PivMgmtAlgSel::Aes192,
+            PivMgmtAlgSel::Aes256,
+        ] {
             assert_eq!(
-                gate(AppletFingerprint::YubiKey, sel),
-                FeatureGate::Supported,
+                keyroost_piv::compat::resolve(
+                    PivExtension::ManagementKeyAlgorithm(sel.to_choice()),
+                    AppletFingerprint::YubiKey,
+                    Some(&[4, 3, 7]),
+                    None,
+                ),
+                FeatureGate::Unsupported,
                 "{sel:?}"
             );
         }
-        assert_eq!(
-            gate(AppletFingerprint::YubiKey, PivMgmtAlgSel::Delete),
-            FeatureGate::Unsupported
-        );
+        assert_eq!(yubikey_5_7(PivMgmtAlgSel::Delete), FeatureGate::Unsupported);
     }
 
     /// `piv_policy_clamp` — the PIN/touch policy counterpart of
