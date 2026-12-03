@@ -244,7 +244,8 @@ keyroostctl openpgp key generate --slot sign --algorithm ed25519 --yes --admin-p
       <code>pin verify</code> act on the user PIN, or the admin PIN with <code>--admin</code>;
       <code>name set</code>, <code>url set</code>, <code>key generate</code> and <code>key
       import</code> take the admin PIN as <code>--admin-pin</code>, and <code>pin
-      unblock</code> takes <code>--admin-pin</code> and <code>--new-pin</code>.</p>
+      unblock</code> takes <code>--admin-pin</code> (or <code>--reset-code</code> instead)
+      and <code>--new-pin</code>.</p>
     <p class="kr-muted">The card byte layer is a pure-Rust, in-tree implementation of the
       OpenPGP Card spec (APDU + BER-TLV); the host-side key generation, backup reading and
       writing, and key-file parsing use a small set of vetted cryptographic libraries. Local
