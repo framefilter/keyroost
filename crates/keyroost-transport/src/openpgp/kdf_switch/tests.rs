@@ -901,10 +901,10 @@ fn check_refusals_in_order() {
         "the admin PIN has 1 try left, and this change needs at least 2; \
          nothing was changed"
     );
+    // No tries left: the PIN is blocked, said like a blocked user PIN.
     assert_eq!(
         KdfRefusal::AdminTriesLow(0).to_string(),
-        "the admin PIN has 0 tries left, and this change needs at least 2; \
-         nothing was changed"
+        "the admin PIN is blocked, and this change needs it; nothing was changed"
     );
     let mut card = ModelCard {
         tries_pw3: KDF_MIN_ADMIN_TRIES,
@@ -1058,12 +1058,17 @@ fn confirmation_words() {
     assert_eq!(
         KdfTarget::On.confirmation(),
         "Turning KDF on changes how your PINs are sent to this card. Keys on the card \
-         stay. Any reset code is cleared. Your PINs stay the same."
+         stay. Any reset code is removed. Your PINs stay the same."
     );
     assert_eq!(
         KdfTarget::Off.confirmation(),
         "Turning KDF off changes how your PINs are sent to this card. Keys on the card \
-         stay. Any reset code is cleared. Your PINs stay the same."
+         stay. Any reset code is removed. Your PINs stay the same."
+    );
+    // The reset code is "removed" wherever the user reads about it.
+    assert_eq!(
+        KdfStep::ClearResetCode.to_string(),
+        "removing the reset code"
     );
 }
 
@@ -2097,7 +2102,19 @@ fn done_message() {
     };
     assert_eq!(
         done.to_string(),
-        "KDF is now on. Your PINs are the same, and any reset code was cleared."
+        "KDF is now on. Your PINs are the same, and any reset code was removed."
+    );
+    // A run that finished an earlier change set the PINs just typed.
+    let done = KdfSwitchDone {
+        target: KdfTarget::Off,
+        pins: PinBehavior::Reset,
+        finished_earlier_change: true,
+        tested: true,
+    };
+    assert_eq!(
+        done.to_string(),
+        "KDF is now off. keyroost finished the earlier change; your PINs are the ones you \
+         just typed, and any reset code was removed."
     );
 }
 

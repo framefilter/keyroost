@@ -47,7 +47,7 @@ impl KdfTarget {
     pub fn confirmation(self) -> String {
         format!(
             "Turning KDF {} changes how your PINs are sent to this card. Keys on the card stay. \
-             Any reset code is cleared. Your PINs stay the same.",
+             Any reset code is removed. Your PINs stay the same.",
             self.word()
         )
     }
@@ -140,7 +140,8 @@ pub enum KdfRefusal {
     AlreadyInState(KdfTarget),
     /// A YubiKey with keys on it, which refuses the write.
     KeysOnYubiKey,
-    /// Fewer admin PIN tries left than [`KDF_MIN_ADMIN_TRIES`].
+    /// Fewer admin PIN tries left than [`KDF_MIN_ADMIN_TRIES`]; 0 means the
+    /// admin PIN is blocked.
     AdminTriesLow(u8),
     /// The user PIN is blocked, and the change needs it.
     UserPinBlocked,
@@ -168,6 +169,10 @@ impl std::fmt::Display for KdfRefusal {
                 f,
                 "this YubiKey only allows changing the KDF setting with no keys on it; \
                  nothing was changed"
+            ),
+            KdfRefusal::AdminTriesLow(0) => write!(
+                f,
+                "the admin PIN is blocked, and this change needs it; nothing was changed"
             ),
             KdfRefusal::AdminTriesLow(n) => write!(
                 f,
@@ -323,11 +328,19 @@ pub struct KdfSwitchDone {
 
 impl std::fmt::Display for KdfSwitchDone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "KDF is now {}. Your PINs are the same, and any reset code was cleared.",
-            self.target.word()
-        )
+        let t = self.target.word();
+        if self.finished_earlier_change {
+            write!(
+                f,
+                "KDF is now {t}. keyroost finished the earlier change; your PINs are the ones \
+                 you just typed, and any reset code was removed."
+            )
+        } else {
+            write!(
+                f,
+                "KDF is now {t}. Your PINs are the same, and any reset code was removed."
+            )
+        }
     }
 }
 
@@ -359,7 +372,7 @@ pub enum KdfStep {
     /// PIN sent first in the form the card holds it in, on a run finishing
     /// a change that set the user PIN.
     SetAdminPin,
-    /// Clearing the reset code, on a card that kept its PINs.
+    /// Removing the reset code, on a card that kept its PINs.
     ClearResetCode,
     /// Reading the setting back.
     ReadBack,
@@ -375,7 +388,7 @@ impl std::fmt::Display for KdfStep {
             KdfStep::Probe => "checking how the card set its PINs",
             KdfStep::SetUserPin => "setting the user PIN",
             KdfStep::SetAdminPin => "setting the admin PIN",
-            KdfStep::ClearResetCode => "clearing the reset code",
+            KdfStep::ClearResetCode => "removing the reset code",
             KdfStep::ReadBack => "reading the setting back",
         })
     }
