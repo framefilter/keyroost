@@ -186,8 +186,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: FtotpCmd,
     },
-    /// Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs,
-    /// cardholder details, and reset.
+    /// Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, the
+    /// KDF setting, cardholder details, and reset.
     ///
     /// Talks to the key over the smart-card interface (PC/SC).
     Openpgp {
@@ -1561,6 +1561,15 @@ enum OpenpgpCmd {
         #[command(subcommand)]
         cmd: OpenpgpPinCmd,
     },
+    /// Turn the card's KDF setting on or off.
+    ///
+    /// KDF means the computer hashes the PIN before sending it, so the card
+    /// never receives or stores the PIN as typed. `openpgp info` shows the
+    /// card's setting.
+    Kdf {
+        #[command(subcommand)]
+        cmd: OpenpgpKdfCmd,
+    },
     /// Generate, import or show the card's keys, change when they expire, and list the algorithms it supports.
     Key {
         #[command(subcommand)]
@@ -1734,6 +1743,62 @@ enum OpenpgpPinCmd {
         /// asks.
         #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
         new_pin: Option<SecretSource>,
+        #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
+        reader: Option<String>,
+    },
+}
+
+/// `openpgp kdf`: whether the card's PINs are hashed on the computer.
+#[derive(Subcommand)]
+enum OpenpgpKdfCmd {
+    /// Turn KDF on, keeping your PINs (experimental on card families keyroost hasn't tested).
+    ///
+    /// KDF means the computer hashes the PIN before sending it, so the card
+    /// never receives or stores the PIN as typed. Keys on the card stay; any
+    /// reset code is cleared. Needs the admin PIN (PW3) and the user PIN
+    /// (PW1), and asks first (`--yes` to skip). A run that stops partway says
+    /// where it left the card, and running the same command again finishes
+    /// the change; that run sets your PINs to the ones you type, so a
+    /// terminal asks for each twice.
+    Enable {
+        /// Confirm without asking (required when not run from a terminal).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
+        /// reads one line (first line; hidden when typed at a terminal). With
+        /// neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        admin_pin: Option<SecretSource>,
+        /// The user PIN (PW1): env:NAME reads that environment variable, stdin
+        /// reads one line (second line when --admin-pin stdin is also given;
+        /// hidden when typed at a terminal). With neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        pin: Option<SecretSource>,
+        #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
+        reader: Option<String>,
+    },
+    /// Turn KDF off, keeping your PINs (experimental on card families keyroost hasn't tested).
+    ///
+    /// The card then receives the PIN as typed. Keys on the card stay; any
+    /// reset code is cleared. Needs the admin PIN (PW3) and the user PIN
+    /// (PW1), and asks first (`--yes` to skip). A run that stops partway says
+    /// where it left the card, and running the same command again finishes
+    /// the change; that run sets your PINs to the ones you type, so a
+    /// terminal asks for each twice.
+    Disable {
+        /// Confirm without asking (required when not run from a terminal).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
+        /// reads one line (first line; hidden when typed at a terminal). With
+        /// neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        admin_pin: Option<SecretSource>,
+        /// The user PIN (PW1): env:NAME reads that environment variable, stdin
+        /// reads one line (second line when --admin-pin stdin is also given;
+        /// hidden when typed at a terminal). With neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        pin: Option<SecretSource>,
         #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
         reader: Option<String>,
     },
@@ -10927,6 +10992,150 @@ const PGP_OLD_ADMIN_PIN: Spec = Spec::current("current admin PIN (PW3)", "pin");
 const PGP_NEW_ADMIN_PIN: Spec = Spec::new_secret("new admin PIN (PW3)", "new-pin");
 const PGP_NEW_PASSPHRASE: Spec = Spec::new_secret("backup passphrase", "passphrase");
 const PGP_PASSPHRASE: Spec = Spec::current("backup passphrase", "passphrase");
+/// `openpgp kdf` on a run that finishes an earlier change: the PINs typed
+/// become the card's without being checked, so a prompt asks each twice.
+const KDF_FINISH_ADMIN_PIN: Spec = Spec::new_secret("admin PIN (PW3)", "admin-pin");
+const KDF_FINISH_USER_PIN: Spec = Spec::new_secret("user PIN (PW1)", "pin");
+
+/// Shown on stderr before the question, on a card family the switch wasn't
+/// checked on.
+const KDF_EXPERIMENTAL_LINE: &str = "Experimental: keyroost hasn't been tested with this card \
+                                     family yet. It checks each step and stops if anything is \
+                                     unexpected.";
+/// Shown after a switch that went through on such a card.
+const KDF_REPORT_LINE: &str = "Please report the result to help us mark this card as tested: \
+                               https://github.com/framefilter/keyroost/issues";
+
+/// The setting an `openpgp kdf` command asks for.
+fn kdf_target(cmd: &OpenpgpKdfCmd) -> keyroost_transport::KdfTarget {
+    match cmd {
+        OpenpgpKdfCmd::Enable { .. } => keyroost_transport::KdfTarget::On,
+        OpenpgpKdfCmd::Disable { .. } => keyroost_transport::KdfTarget::Off,
+    }
+}
+
+/// The command that asks for `target`, for hints.
+fn kdf_command(target: keyroost_transport::KdfTarget) -> &'static str {
+    match target {
+        keyroost_transport::KdfTarget::On => "keyroostctl openpgp kdf enable",
+        keyroost_transport::KdfTarget::Off => "keyroostctl openpgp kdf disable",
+    }
+}
+
+/// The admin PIN (stdin line 1) and the user PIN (line 2). On a run that
+/// finishes an earlier change (`finishing`), a PIN typed at the prompt is
+/// asked twice.
+fn kdf_secret_pair(cmd: &OpenpgpKdfCmd, finishing: bool) -> SecretPair<'_> {
+    let (OpenpgpKdfCmd::Enable { admin_pin, pin, .. }
+    | OpenpgpKdfCmd::Disable { admin_pin, pin, .. }) = cmd;
+    if finishing {
+        secret_pair(
+            (&KDF_FINISH_ADMIN_PIN, admin_pin),
+            (&KDF_FINISH_USER_PIN, pin),
+        )
+    } else {
+        secret_pair((&PGP_ADMIN_PIN, admin_pin), (&PGP_USER_PIN, pin))
+    }
+}
+
+/// A refusal in the CLI's words: the transport's sentence, and the command
+/// that gets past it when there is one.
+fn kdf_cli_refusal(r: &keyroost_transport::KdfRefusal) -> String {
+    use keyroost_transport::KdfRefusal;
+    let hint = match r {
+        KdfRefusal::KeysOnYubiKey => " (`keyroostctl openpgp reset` wipes the keys)".to_string(),
+        KdfRefusal::AdminTriesLow(_) => {
+            " (`keyroostctl openpgp pin verify --admin` with the right PIN refills them)"
+                .to_string()
+        }
+        KdfRefusal::UserPinBlocked => " (`keyroostctl openpgp pin unblock`)".to_string(),
+        KdfRefusal::OtherChangeUnfinished(t) => format!(" (`{}`)", kdf_command(*t)),
+        _ => String::new(),
+    };
+    format!("{r}{hint}")
+}
+
+/// A switch that didn't go through, in the CLI's words: where it left the
+/// card (the transport's sentence), then what to do: run the same command
+/// again when that finishes it, a factory reset when the PINs may be lost,
+/// and a report when the card answered like no known card.
+fn kdf_cli_error(
+    e: &keyroost_transport::KdfSwitchError,
+    target: keyroost_transport::KdfTarget,
+) -> String {
+    use keyroost_transport::{KdfCardState, KdfSwitchError};
+    match e {
+        KdfSwitchError::Refused(r) => kdf_cli_refusal(r),
+        KdfSwitchError::Stopped { state, .. } => {
+            let mut line = e.to_string();
+            if state.can_finish() {
+                line.push_str(&format!(
+                    " Run `{}` again to finish. If that doesn't work, `keyroostctl openpgp \
+                     reset` wipes the card's keys and restores the default PINs.",
+                    kdf_command(target)
+                ));
+            } else if state.changed() {
+                line.push_str(
+                    " If your PINs no longer work, `keyroostctl openpgp reset` wipes the card's \
+                     keys and restores the default PINs.",
+                );
+            }
+            if *state == KdfCardState::Unexpected {
+                line.push_str(
+                    " Please report this card: https://github.com/framefilter/keyroost/issues",
+                );
+            }
+            line
+        }
+        _ => e.to_string(),
+    }
+}
+
+/// `openpgp kdf enable|disable`: refuse what the card's public state
+/// refuses, ask, read both PINs, switch.
+fn run_openpgp_kdf(cmd: &OpenpgpKdfCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> {
+    use keyroost_transport::{KdfPending, KdfRefusal};
+    let target = kdf_target(cmd);
+    let (OpenpgpKdfCmd::Enable { yes, reader, .. } | OpenpgpKdfCmd::Disable { yes, reader, .. }) =
+        cmd;
+    let mut sec = Secrets::real();
+    kdf_secret_pair(cmd, false).check(&sec)?;
+    let dev = crate::target::select(Need::OpenPgp, reader.as_deref(), None)?;
+    let mut session = open_openpgp_at(&crate::target::reader_of(&dev)?, debug)?;
+    let mut journal = keyroost_resolve::kdf_journal::FileJournal::open_default();
+    let check = session.kdf_switch_check(&mut journal)?;
+    match check.refusal(target) {
+        Some(r @ KdfRefusal::AlreadyInState(_)) => {
+            outln!("{r}");
+            return Ok(());
+        }
+        Some(r) => return Err(kdf_cli_refusal(&r).into()),
+        None => {}
+    }
+    if !check.tested {
+        errln!("{KDF_EXPERIMENTAL_LINE}");
+    }
+    // The session stays open across the question, which ties it to the
+    // card the user saw: no re-check (that would SELECT applets on it).
+    crate::prompt::confirm_statement_then_read(
+        &dev,
+        *yes,
+        |_| check.confirmation(target),
+        &format!("turn {} KDF", target.word()),
+    )?;
+    let finishing = matches!(check.pending, KdfPending::Finish(_));
+    let (admin, user) = kdf_secret_pair(cmd, finishing).read_text(&mut sec)?;
+    match session.switch_kdf(target, admin.as_bytes(), user.as_bytes(), &mut journal) {
+        Ok(done) => {
+            outln!("{done}");
+            if !done.tested {
+                outln!("{KDF_REPORT_LINE}");
+            }
+            Ok(())
+        }
+        Err(e) => Err(kdf_cli_error(&e, target).into()),
+    }
+}
 
 fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
@@ -11354,6 +11563,7 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
             session.reset_retry_counter(admin.as_bytes(), new.as_bytes())?;
             outln!("User PIN (PW1) unblocked and reset.");
         }
+        OpenpgpCmd::Kdf { cmd } => run_openpgp_kdf(cmd, debug)?,
     }
     Ok(())
 }
@@ -14000,6 +14210,9 @@ fn pgp_secret_pair(cmd: &OpenpgpCmd) -> Option<SecretPair<'_>> {
                 admin_pin, new_pin, ..
             },
         } => secret_pair((&PGP_ADMIN_PIN, admin_pin), (&PGP_NEW_USER_PIN, new_pin)),
+        // The pair a fresh run reads; a run finishing an earlier change
+        // reads the same flags, asked twice at a prompt.
+        OpenpgpCmd::Kdf { cmd } => kdf_secret_pair(cmd, false),
         // The passphrase is needed to write (or read) the backup before the
         // question; the admin PIN after it.
         OpenpgpCmd::Key {
@@ -19002,8 +19215,9 @@ mod cli_tests {
         // key only with the optional `--generate-key`, a key's name, and the
         // code imports, which replace a code only with `--replace`, a vault
         // rotate, whose old vault goes only after its entries are checked
-        // in the new one, and a vault import, which replaces an entry only
-        // with a newer copy unless asked.
+        // in the new one, a vault import, which replaces an entry only
+        // with a newer copy unless asked, and the OpenPGP KDF switch, which
+        // keeps the keys and the PINs.
         let confirms_only = [
             "prog config set",
             "piv cert request",
@@ -19014,6 +19228,8 @@ mod cli_tests {
             "feitian import",
             "fido vault rotate",
             "fido vault import",
+            "openpgp kdf enable",
+            "openpgp kdf disable",
         ];
         let tree = all_commands();
         for p in marked.iter().map(|(p, _)| *p).chain(confirms_only) {
@@ -24009,6 +24225,249 @@ mod cli_tests {
     }
 
     #[test]
+    fn kdf_commands_parse_with_the_sibling_flags() {
+        use keyroost_transport::KdfTarget;
+        for (word, want) in [("enable", KdfTarget::On), ("disable", KdfTarget::Off)] {
+            let cli = parse(&[
+                "keyroostctl",
+                "openpgp",
+                "kdf",
+                word,
+                "--admin-pin",
+                "env:A",
+                "--pin",
+                "env:B",
+                "-y",
+                "--reader",
+                "Yubi",
+            ])
+            .unwrap_or_else(|e| panic!("{word}: {e}"));
+            let Some(Cmd::Openpgp {
+                cmd: OpenpgpCmd::Kdf { cmd },
+            }) = cli.command
+            else {
+                panic!("expected openpgp kdf {word}");
+            };
+            assert_eq!(kdf_target(&cmd), want);
+            assert_eq!(
+                matches!(cmd, OpenpgpKdfCmd::Enable { .. }),
+                word == "enable"
+            );
+            let (OpenpgpKdfCmd::Enable {
+                yes,
+                admin_pin,
+                pin,
+                reader,
+            }
+            | OpenpgpKdfCmd::Disable {
+                yes,
+                admin_pin,
+                pin,
+                reader,
+            }) = cmd;
+            assert!(yes, "{word}");
+            assert_eq!(admin_pin, Some(SecretSource::Env("A".into())));
+            assert_eq!(pin, Some(SecretSource::Env("B".into())));
+            assert_eq!(reader.as_deref(), Some("Yubi"));
+        }
+        // Without -y it still parses: the question is asked at a terminal.
+        assert!(parse(&["keyroostctl", "openpgp", "kdf", "enable"]).is_ok());
+        assert!(parse(&["keyroostctl", "openpgp", "kdf"]).is_err());
+    }
+
+    #[test]
+    fn kdf_help_ends_with_the_experimental_note() {
+        let about = |p: &[&str]| find(p).get_about().map(|a| a.to_string()).unwrap();
+        assert_eq!(
+            about(&["openpgp", "kdf", "enable"]),
+            "Turn KDF on, keeping your PINs (experimental on card families keyroost hasn't tested)"
+        );
+        assert_eq!(
+            about(&["openpgp", "kdf", "disable"]),
+            "Turn KDF off, keeping your PINs (experimental on card families keyroost hasn't tested)"
+        );
+        assert!(about(&["openpgp", "kdf"]).starts_with("Turn the card's KDF setting on or off"));
+        let long = find(&["openpgp", "kdf"])
+            .get_long_about()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        assert!(
+            long.contains(
+                "KDF means the computer hashes the PIN before sending it, so the card never \
+                 receives or stores the PIN as typed."
+            ),
+            "{long}"
+        );
+    }
+
+    #[test]
+    fn kdf_cli_words() {
+        use keyroost_transport::{KdfCardState, KdfRefusal, KdfStep, KdfSwitchError, KdfTarget};
+        assert_eq!(
+            KDF_EXPERIMENTAL_LINE,
+            "Experimental: keyroost hasn't been tested with this card family yet. It checks each \
+             step and stops if anything is unexpected."
+        );
+        assert_eq!(
+            KDF_REPORT_LINE,
+            "Please report the result to help us mark this card as tested: \
+             https://github.com/framefilter/keyroost/issues"
+        );
+        // Every refusal: the transport's sentence, plus where to go next
+        // when there is somewhere.
+        for (r, want) in [
+            (
+                KdfRefusal::NotSupported,
+                "this card doesn't support the KDF setting; nothing was changed",
+            ),
+            (
+                KdfRefusal::Unrecognized(keyroost_openpgp::KdfError::UnknownAlgorithm(0x07)),
+                "this card's KDF setting is one keyroost doesn't recognize (algorithm 0x07); \
+                 nothing was changed",
+            ),
+            (
+                KdfRefusal::AlreadyInState(KdfTarget::On),
+                "KDF is already on; nothing was changed.",
+            ),
+            (
+                KdfRefusal::AlreadyInState(KdfTarget::Off),
+                "KDF is already off; nothing was changed.",
+            ),
+            (
+                KdfRefusal::KeysOnYubiKey,
+                "this YubiKey only allows changing the KDF setting with no keys on it; nothing \
+                 was changed (`keyroostctl openpgp reset` wipes the keys)",
+            ),
+            (
+                KdfRefusal::AdminTriesLow(1),
+                "the admin PIN has 1 try left, and this change needs at least 2; nothing was \
+                 changed (`keyroostctl openpgp pin verify --admin` with the right PIN refills \
+                 them)",
+            ),
+            (
+                KdfRefusal::UserPinBlocked,
+                "the user PIN is blocked, and this change needs it; nothing was changed \
+                 (`keyroostctl openpgp pin unblock`)",
+            ),
+            (
+                KdfRefusal::OtherChangeUnfinished(KdfTarget::On),
+                "an earlier change turning KDF on didn't finish; turn KDF on again to finish \
+                 it; nothing was changed (`keyroostctl openpgp kdf enable`)",
+            ),
+            (
+                KdfRefusal::OtherChangeUnfinished(KdfTarget::Off),
+                "an earlier change turning KDF off didn't finish; turn KDF off again to finish \
+                 it; nothing was changed (`keyroostctl openpgp kdf disable`)",
+            ),
+        ] {
+            assert_eq!(kdf_cli_refusal(&r), want, "{r:?}");
+            // A refusal at the write reads the same.
+            assert_eq!(
+                kdf_cli_error(&KdfSwitchError::Refused(r), KdfTarget::On),
+                want
+            );
+        }
+
+        let stopped = |target, step, state| KdfSwitchError::Stopped {
+            target,
+            step,
+            state,
+            cause: Box::new(TransportError::OpenPgpKdfReadBackDiffers),
+        };
+        let finish_on = "Run `keyroostctl openpgp kdf enable` again to finish. If that doesn't \
+                         work, `keyroostctl openpgp reset` wipes the card's keys and restores \
+                         the default PINs.";
+        let e = stopped(
+            KdfTarget::On,
+            KdfStep::SetUserPin,
+            KdfCardState::PinsDefault,
+        );
+        let line = kdf_cli_error(&e, KdfTarget::On);
+        assert!(line.starts_with(&e.to_string()), "{line}");
+        assert!(line.ends_with(finish_on), "{line}");
+        // The hint names the command for the change that stopped.
+        let e = stopped(KdfTarget::Off, KdfStep::Probe, KdfCardState::NotSetBack);
+        assert!(kdf_cli_error(&e, KdfTarget::Off)
+            .ends_with(&finish_on.replace("kdf enable", "kdf disable")));
+        // Nothing changed: the transport's words alone.
+        let e = stopped(
+            KdfTarget::On,
+            KdfStep::CheckAdminPin,
+            KdfCardState::Unchanged,
+        );
+        assert_eq!(kdf_cli_error(&e, KdfTarget::On), e.to_string());
+        // Changed, but running again can't finish it: only the reset hint,
+        // and for an unexpected answer the request to report the card.
+        let reset = " If your PINs no longer work, `keyroostctl openpgp reset` wipes the card's \
+                     keys and restores the default PINs.";
+        let e = stopped(KdfTarget::On, KdfStep::ReadBack, KdfCardState::NotConfirmed);
+        assert_eq!(kdf_cli_error(&e, KdfTarget::On), format!("{e}{reset}"));
+        let e = stopped(KdfTarget::On, KdfStep::Probe, KdfCardState::Unexpected);
+        assert_eq!(
+            kdf_cli_error(&e, KdfTarget::On),
+            format!(
+                "{e}{reset} Please report this card: https://github.com/framefilter/keyroost/issues"
+            )
+        );
+        // A read error is the transport's words.
+        let e = KdfSwitchError::Read(TransportError::OpenPgpKdfReadBackDiffers);
+        assert_eq!(kdf_cli_error(&e, KdfTarget::On), e.to_string());
+    }
+
+    /// A run that finishes an earlier change sets the PINs typed without
+    /// checking them, so a typed PIN is asked twice, like a new one; a
+    /// fresh run asks once (the card checks it). env: and piped PINs are
+    /// read once either way.
+    #[test]
+    fn kdf_finish_run_asks_each_typed_pin_twice() {
+        use crate::secrets::fake::FakeIo;
+        let cmd = OpenpgpKdfCmd::Enable {
+            yes: true,
+            admin_pin: None,
+            pin: None,
+            reader: None,
+        };
+        let mut sec = Secrets::new(FakeIo::terminal().typing(&["12345678", "123456"]));
+        let (admin, user) = kdf_secret_pair(&cmd, false).read_text(&mut sec).unwrap();
+        assert_eq!([admin.as_str(), user.as_str()], ["12345678", "123456"]);
+        assert_eq!(sec.io.prompts, ["Admin PIN (PW3): ", "User PIN (PW1): "]);
+
+        let mut sec =
+            Secrets::new(FakeIo::terminal().typing(&["12345678", "12345678", "123456", "123456"]));
+        let (admin, user) = kdf_secret_pair(&cmd, true).read_text(&mut sec).unwrap();
+        assert_eq!([admin.as_str(), user.as_str()], ["12345678", "123456"]);
+        assert_eq!(
+            sec.io.prompts,
+            [
+                "Admin PIN (PW3): ",
+                "Repeat admin PIN (PW3): ",
+                "User PIN (PW1): ",
+                "Repeat user PIN (PW1): ",
+            ]
+        );
+        let mut sec = Secrets::new(FakeIo::terminal().typing(&["12345678", "12345679"]));
+        assert_eq!(
+            kdf_secret_pair(&cmd, true)
+                .read_text(&mut sec)
+                .err()
+                .unwrap(),
+            "the two admin PIN (PW3) entries did not match; nothing was changed"
+        );
+
+        let piped = OpenpgpKdfCmd::Disable {
+            yes: true,
+            admin_pin: Some(SecretSource::Stdin),
+            pin: Some(SecretSource::Stdin),
+            reader: None,
+        };
+        let mut sec = Secrets::new(FakeIo::piped(&["12345678\n", "123456\n"]));
+        let (admin, user) = kdf_secret_pair(&piped, true).read_text(&mut sec).unwrap();
+        assert_eq!([admin.as_str(), user.as_str()], ["12345678", "123456"]);
+        assert_eq!(sec.io.lines_read, 2);
+        assert!(sec.io.prompts.is_empty());
+    }
+
+    #[test]
     fn oath_otp_molto_nest_by_topic() {
         for a in [
             &["keyroostctl", "oath", "password", "set"][..],
@@ -27617,6 +28076,8 @@ mod cli_tests {
                 "openpgp key import",
                 "openpgp pin change",
                 "openpgp pin unblock",
+                "openpgp kdf enable",
+                "openpgp kdf disable",
                 "piv pin change",
                 "piv pin unblock",
                 "piv puk change",
