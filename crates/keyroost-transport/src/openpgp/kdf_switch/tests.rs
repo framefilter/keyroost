@@ -2523,6 +2523,31 @@ fn each_stop_after_the_write_says_where_the_card_is() {
 }
 
 #[test]
+fn a_refused_reset_code_removal_says_removed_not_cleared() {
+    // The step's words reach the user in the error text: they say what
+    // the confirmation says ("Any reset code is removed").
+    let mut card = ModelCard {
+        rc: Some(b"resetcode".to_vec()),
+        tries_rc: MODEL_MAX_TRIES,
+        ..ModelCard::nitrokey()
+    };
+    let d3 = hexbytes(CLEAR_RESET_CODE);
+    let run = run_on_through(
+        &mut card,
+        &mut MemJournal::default(),
+        &mut faulting(|a| a == d3, Fault::Status(0x6A80)),
+    );
+    let Err(e @ KdfSwitchError::Stopped { cause, .. }) = &run.result else {
+        panic!("{:?}", run.result);
+    };
+    assert!(
+        cause.to_string().contains("openpgp remove reset code"),
+        "{cause}"
+    );
+    assert!(!e.to_string().contains("clear"), "{e}");
+}
+
+#[test]
 fn a_failed_read_back_is_not_reported_as_a_different_setting() {
     // Everything went through but the last read: the PINs are set, the
     // setting is unconfirmed, and the record stays so the next run can

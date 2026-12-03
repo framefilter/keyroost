@@ -1829,11 +1829,32 @@ impl Drop for OathAddDialog {
     }
 }
 
-/// One OpenPGP card read: status, supported algorithms, per-slot key presence.
+/// A KDF switch job's outcome: what the switch did, with the card read
+/// again after it; or why it didn't go through, with that read when it
+/// worked.
+type KdfRun = Result<
+    (
+        keyroost_transport::KdfSwitchDone,
+        Result<OpenPgpReread, TransportError>,
+    ),
+    (keyroost_transport::KdfSwitchError, Option<OpenPgpReread>),
+>;
+
+/// One OpenPGP card read: status, supported algorithms, per-slot key
+/// presence, and what turning KDF on or off needs to know (best effort).
 type OpenPgpRead = (
     keyroost_transport::OpenPgpStatus,
     Option<keyroost_transport::AlgorithmInformation>,
     [Option<bool>; 3],
+    Option<keyroost_transport::KdfSwitchCheck>,
+);
+
+/// The card read again after a write: its status, and the KDF check read
+/// with it (best effort), so the PINs row's KDF button follows what the
+/// write changed (PIN tries, keys, the setting itself).
+type OpenPgpReread = (
+    keyroost_transport::OpenPgpStatus,
+    Option<keyroost_transport::KdfSwitchCheck>,
 );
 
 /// State for the OpenPGP pane. Like OATH, the applet is driven over PC/SC, so a
@@ -1914,6 +1935,18 @@ struct OpenPgpState {
     /// New user PIN for the unblock flow (reset retry counter); authorised by
     /// `admin_pin`. Cleared after use.
     unblock_new: String,
+    /// What turning KDF on or off needs to know about the card, read with
+    /// its status (no PIN); `None` until read, or when it couldn't be. Drives
+    /// the PINs row's KDF button and its dialog.
+    kdf_check: Option<keyroost_transport::KdfSwitchCheck>,
+    /// The KDF dialog's user PIN (PW1); its admin PIN is `admin_pin`.
+    /// Cleared after use.
+    kdf_user_pin: String,
+    /// On a KDF run that finishes an earlier change, the PINs typed become
+    /// the card's unchecked, so each is typed twice: these are the repeats.
+    /// Cleared after use.
+    kdf_admin_repeat: String,
+    kdf_user_repeat: String,
     /// "Use default admin PIN (PW3)" toggle in the credential modal: when set,
     /// the well-known factory default (`12345678`) fills `admin_pin` on Submit
     /// instead of whatever was typed. Reset per modal. (Most cards still on the
@@ -1949,6 +1982,9 @@ impl TypedSecrets for OpenPgpState {
             &mut self.admin_pin_new,
             &mut self.unblock_new,
             &mut self.passphrase,
+            &mut self.kdf_user_pin,
+            &mut self.kdf_admin_repeat,
+            &mut self.kdf_user_repeat,
         ];
         out.extend(self.create.secrets_mut());
         out.extend(self.expiry.secrets_mut());
@@ -2329,9 +2365,27 @@ enum OpenPgpCredKind {
     /// backup.
     ChangeExpiry,
     Reset,
+    /// Turn the card's KDF setting on, or off.
+    KdfOn,
+    KdfOff,
 }
 
 impl OpenPgpCredKind {
+    /// The KDF flow that asks for `target`.
+    fn kdf(target: keyroost_transport::KdfTarget) -> Self {
+        match target {
+            keyroost_transport::KdfTarget::On => OpenPgpCredKind::KdfOn,
+            keyroost_transport::KdfTarget::Off => OpenPgpCredKind::KdfOff,
+        }
+    }
+    /// The setting a KDF flow asks for; `None` for the other flows.
+    fn kdf_target(self) -> Option<keyroost_transport::KdfTarget> {
+        match self {
+            OpenPgpCredKind::KdfOn => Some(keyroost_transport::KdfTarget::On),
+            OpenPgpCredKind::KdfOff => Some(keyroost_transport::KdfTarget::Off),
+            _ => None,
+        }
+    }
     /// Modal title, matching the FIDO/PIV dialogs' title style.
     fn title(self) -> &'static str {
         match self {
@@ -2346,6 +2400,8 @@ impl OpenPgpCredKind {
             OpenPgpCredKind::RestoreBackup => "Restore a backup",
             OpenPgpCredKind::ChangeExpiry => "Change expiry date",
             OpenPgpCredKind::Reset => "Reset applet",
+            OpenPgpCredKind::KdfOn => "Turn KDF on",
+            OpenPgpCredKind::KdfOff => "Turn KDF off",
         }
     }
     /// Label for the modal's primary Submit button. Shorter than the title for
@@ -2363,6 +2419,8 @@ impl OpenPgpCredKind {
             OpenPgpCredKind::RestoreBackup => "Load onto card",
             OpenPgpCredKind::ChangeExpiry => "Change date",
             OpenPgpCredKind::Reset => "Reset applet",
+            OpenPgpCredKind::KdfOn => "Turn on KDF",
+            OpenPgpCredKind::KdfOff => "Turn off KDF",
         }
     }
     /// Spinner caption shown while this flow's op runs.
@@ -2379,6 +2437,8 @@ impl OpenPgpCredKind {
             OpenPgpCredKind::RestoreBackup => "Working\u{2026}",
             OpenPgpCredKind::ChangeExpiry => "Working\u{2026}",
             OpenPgpCredKind::Reset => "Resetting OpenPGP applet\u{2026}",
+            OpenPgpCredKind::KdfOn => "Turning KDF on\u{2026}",
+            OpenPgpCredKind::KdfOff => "Turning KDF off\u{2026}",
         }
     }
     /// In-modal success confirmation text. The key flows whose *detailed* result
@@ -2397,12 +2457,14 @@ impl OpenPgpCredKind {
             OpenPgpCredKind::RestoreBackup => "Keys loaded",
             OpenPgpCredKind::ChangeExpiry => "Expiry date changed",
             OpenPgpCredKind::Reset => "Applet reset",
+            OpenPgpCredKind::KdfOn => "KDF is now on",
+            OpenPgpCredKind::KdfOff => "KDF is now off",
         }
     }
     /// True when this flow collects the *admin* PIN (PW3) — i.e. it shows the
     /// admin-PIN field and the "Use default admin PIN (PW3)" convenience toggle.
     /// The user-PIN change (PW1, self-authorising) and the reset (PIN-less) do
-    /// not.
+    /// not, and the KDF flows draw their own PIN fields.
     fn needs_admin_pin(self) -> bool {
         matches!(
             self,
@@ -2432,6 +2494,9 @@ struct OpenPgpCredModal {
     /// Reset flow needs no PIN, so this binding is the only thing standing
     /// between a stale modal and a factory reset of the wrong card.
     device: Option<DeviceId>,
+    /// A KDF switch went through on a card family keyroost hasn't tested:
+    /// the success line asks for a report.
+    report: bool,
 }
 
 impl OpenPgpCredModal {
@@ -2441,6 +2506,7 @@ impl OpenPgpCredModal {
             busy: false,
             result: None,
             device,
+            report: false,
         }
     }
 }
@@ -2459,6 +2525,162 @@ fn openpgp_cred_mismatch(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> Option<&'
     // place to add a confirm guard later without touching the render path.
     let _ = (pgp, kind);
     None
+}
+
+/// Hover text of the "Experimental" pill beside the KDF button, on a card
+/// family the switch wasn't checked on.
+const KDF_UNTESTED_HOVER: &str = "Not yet tested with this card family. keyroost checks each \
+                                  step and stops if the card responds unexpectedly.";
+
+/// The PINs row's KDF button: its label, and whether it is enabled. It
+/// offers what the card's check offers (`KdfSwitchCheck::offered`), and is
+/// off when that is nothing (no check, or a setting the card doesn't
+/// support or keyroost doesn't recognize).
+fn kdf_button(offered: Option<keyroost_transport::KdfTarget>) -> (&'static str, bool) {
+    match offered {
+        Some(keyroost_transport::KdfTarget::On) => ("Turn KDF on\u{2026}", true),
+        Some(keyroost_transport::KdfTarget::Off) => ("Turn KDF off\u{2026}", true),
+        None => ("Turn KDF on\u{2026}", false),
+    }
+}
+
+/// Why the KDF button is off, for its hover text: the card's setting from
+/// its check (`None`: the check couldn't be read).
+fn kdf_button_off_reason(kdf: Option<&keyroost_transport::OpenPgpKdf>) -> &'static str {
+    match kdf {
+        Some(keyroost_transport::OpenPgpKdf::NotSupported) => {
+            "This card doesn't support the KDF setting."
+        }
+        Some(keyroost_transport::OpenPgpKdf::Unrecognized(_)) => {
+            "This card's KDF setting is one keyroost doesn't recognize."
+        }
+        _ => "keyroost couldn't read this card's KDF setting.",
+    }
+}
+
+/// The width of the PINs row's KDF button, with the Experimental pill
+/// beside it when `pill`: the pair is placed as one, so a row that wraps
+/// never splits it. Matches `theme::button` (13 pt semibold, 14 pt padding
+/// each side) and `theme::pill` (11 pt semibold, 8 pt padding), plus the
+/// gap between them.
+fn kdf_pair_width(ui: &egui::Ui, label: &str, pill: bool) -> f32 {
+    let text = |t: &str, size: f32| {
+        ui.painter()
+            .layout_no_wrap(t.to_owned(), theme::f_sb(size), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let button = text(label, 13.0) + 28.0;
+    if pill {
+        button + text("Experimental", 11.0) + 16.0 + 2.0 + 2.0 * ui.spacing().item_spacing.x
+    } else {
+        button
+    }
+}
+
+/// The KDF button's label for `target`, quoted, for hints that send the
+/// user back to it.
+fn kdf_button_quoted(target: keyroost_transport::KdfTarget) -> String {
+    format!("\u{201c}{}\u{201d}", kdf_button(Some(target)).0)
+}
+
+/// What the KDF dialog says the change does, before the PINs are asked for.
+fn kdf_dialog_text(target: keyroost_transport::KdfTarget) -> String {
+    let what = match target {
+        keyroost_transport::KdfTarget::On => {
+            "With KDF on, your PINs are hashed on this computer before they reach the card."
+        }
+        keyroost_transport::KdfTarget::Off => "With KDF off, the card receives your PINs as typed.",
+    };
+    format!(
+        "{what} Your PINs stay the same, and the keys on the card are kept. Any reset code is \
+         removed."
+    )
+}
+
+/// The pane's notice after a switch that went through on a card family
+/// keyroost hasn't tested.
+fn kdf_untested_done(target: keyroost_transport::KdfTarget) -> String {
+    format!(
+        "KDF is now {}. Please report the result to help us mark this card as tested.",
+        target.word()
+    )
+}
+
+/// On a KDF run that finishes an earlier change: both PINs typed, and each
+/// repeated the same.
+fn kdf_finish_ready(pgp: &OpenPgpState) -> bool {
+    !pgp.admin_pin.is_empty()
+        && !pgp.kdf_user_pin.is_empty()
+        && pgp.admin_pin == pgp.kdf_admin_repeat
+        && pgp.kdf_user_pin == pgp.kdf_user_repeat
+}
+
+/// On a KDF run that finishes an earlier change: the pair whose repeat,
+/// once typed, differs.
+fn kdf_finish_mismatch(pgp: &OpenPgpState) -> Option<&'static str> {
+    if !pgp.kdf_admin_repeat.is_empty() && pgp.admin_pin != pgp.kdf_admin_repeat {
+        Some("The admin PINs don't match.")
+    } else if !pgp.kdf_user_repeat.is_empty() && pgp.kdf_user_pin != pgp.kdf_user_repeat {
+        Some("The user PINs don't match.")
+    } else {
+        None
+    }
+}
+
+/// A KDF refusal in the app's words: the transport's sentence, and the
+/// button that gets past it when there is one (as the CLI's hints name its
+/// commands).
+fn gui_kdf_refusal(r: &keyroost_transport::KdfRefusal) -> String {
+    use keyroost_transport::KdfRefusal;
+    let hint = match r {
+        KdfRefusal::KeysOnYubiKey => " (Reset applet wipes the keys)".to_string(),
+        KdfRefusal::AdminTriesLow(0) => {
+            " (Reset applet wipes the card's keys and restores the default PINs)".to_string()
+        }
+        KdfRefusal::AdminTriesLow(_) => {
+            " (the right admin PIN refills them the next time you use it)".to_string()
+        }
+        KdfRefusal::UserPinBlocked => " (Unblock user PIN\u{2026} sets a new one)".to_string(),
+        KdfRefusal::OtherChangeUnfinished(t) => format!(" (choose {})", kdf_button_quoted(*t)),
+        _ => String::new(),
+    };
+    sentence(format!("{r}{hint}"))
+}
+
+/// A KDF switch that didn't go through, in the app's words: where it left
+/// the card (the transport's sentence), then what to do: choose the button
+/// for the change that stopped again when that finishes it, Reset applet
+/// when the PINs may be lost, and a report when the card answered like no
+/// known card. One for one with the CLI's `kdf_cli_error`.
+fn gui_kdf_error_text(e: &keyroost_transport::KdfSwitchError) -> String {
+    use keyroost_transport::{KdfCardState, KdfSwitchError};
+    match e {
+        KdfSwitchError::Refused(r) => gui_kdf_refusal(r),
+        KdfSwitchError::Stopped { target, state, .. } => {
+            let mut line = sentence(e);
+            if state.can_finish() {
+                line.push_str(&format!(
+                    " Choose {} again to finish. If that doesn't work, Reset applet wipes the \
+                     card's keys and restores the default PINs.",
+                    kdf_button_quoted(*target)
+                ));
+            } else if state.changed() {
+                line.push_str(
+                    " If your PINs no longer work, Reset applet wipes the card's keys and \
+                     restores the default PINs.",
+                );
+            }
+            if *state == KdfCardState::Unexpected {
+                line.push_str(&format!(
+                    " Please report this card: {}",
+                    vault_pane::ISSUES_URL
+                ));
+            }
+            line
+        }
+        _ => sentence(e),
+    }
 }
 
 /// Zeroize a secret-bearing text field (wipes the bytes, then leaves the
@@ -11715,16 +11937,22 @@ impl App {
                     session.key_present(keyroost_transport::KeyCrt::Decrypt),
                     session.key_present(keyroost_transport::KeyCrt::Auth),
                 ];
-                Ok((status, supported, present))
+                let kdf = session
+                    .kdf_switch_check(
+                        &mut keyroost_resolve::kdf_journal::FileJournal::open_default(),
+                    )
+                    .ok();
+                Ok((status, supported, present, kdf))
             })();
             Box::new(move |app: &mut App| {
                 if !completion_still_valid(for_device.as_ref(), app.selected_device.as_ref()) {
                     return; // selection changed mid-read; discard
                 }
                 match result {
-                    Ok((status, supported, present)) => {
+                    Ok((status, supported, present, kdf)) => {
                         app.openpgp.key_present = present;
                         app.openpgp.supported = supported;
+                        app.openpgp.kdf_check = kdf;
                         app.openpgp.loaded = true;
                         app.set_openpgp_status(status);
                     }
@@ -11763,6 +11991,17 @@ impl App {
         Ok((session, touch))
     }
 
+    /// Off-thread: read the card again after a write (see [`OpenPgpReread`]).
+    fn openpgp_reread(
+        s: &mut keyroost_transport::OpenPgpSession,
+    ) -> Result<OpenPgpReread, TransportError> {
+        let status = s.status()?;
+        let kdf = s
+            .kdf_switch_check(&mut keyroost_resolve::kdf_journal::FileJournal::open_default())
+            .ok();
+        Ok((status, kdf))
+    }
+
     /// Re-read status after a write and store it, surfacing `notice` on success.
     /// `keys_changed`: the write replaced or wiped keys, so what was read about
     /// key presence no longer holds; other writes (name, URL, PINs) keep it.
@@ -11770,13 +12009,13 @@ impl App {
     /// the status re-read after it; the change is still logged as done.
     fn apply_openpgp_write(
         app: &mut App,
-        result: Result<keyroost_transport::OpenPgpStatus, TransportError>,
+        result: Result<OpenPgpReread, TransportError>,
         notice: String,
         keys_changed: bool,
         wrote: bool,
     ) {
         match result {
-            Ok(status) => {
+            Ok((status, kdf)) => {
                 // Record the card identity, so a swap that landed mid-write
                 // can't leave the next read treating the new card as the old
                 // one. The name/URL edit marks are the callers': each write
@@ -11784,6 +12023,7 @@ impl App {
                 // field (or of both, across a PIN change) survives.
                 app.openpgp.card_id = Some(status.aid.clone());
                 app.openpgp.status = Some(status);
+                app.openpgp.kdf_check = kdf;
                 if keys_changed {
                     app.openpgp.key_present = [None; 3];
                 }
@@ -11873,11 +12113,11 @@ impl App {
         self.spawn_job("Setting cardholder name…", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = Self::openpgp_open_admin(&name, &pin)?;
                 s.set_cardholder_name(value.as_bytes())?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 // The name on the card is now what was typed: let reads fill
@@ -11901,11 +12141,11 @@ impl App {
         self.spawn_job("Setting public-key URL…", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = Self::openpgp_open_admin(&name, &pin)?;
                 s.set_url(value.as_bytes())?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 // As for the name: only the URL entry follows the card again.
@@ -12572,11 +12812,11 @@ impl App {
         self.spawn_job("Resetting OpenPGP applet…", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = keyroost_transport::OpenPgpSession::open(&name)?;
                 s.factory_reset()?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 if !completion_still_valid(for_device.as_ref(), app.selected_device.as_ref()) {
@@ -12611,11 +12851,11 @@ impl App {
         self.spawn_job("Changing user PIN\u{2026}", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = keyroost_transport::OpenPgpSession::open(&name)?;
                 s.change_user_pin(old.as_bytes(), new.as_bytes())?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.user_pin_old);
@@ -12642,11 +12882,11 @@ impl App {
         self.spawn_job("Changing admin PIN\u{2026}", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = keyroost_transport::OpenPgpSession::open(&name)?;
                 s.change_admin_pin(old.as_bytes(), new.as_bytes())?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.admin_pin_old);
@@ -12674,11 +12914,11 @@ impl App {
         self.spawn_job("Unblocking user PIN\u{2026}", move || {
             // The change was made, whatever the status re-read after it says.
             let mut wrote = false;
-            let result = (|| -> Result<keyroost_transport::OpenPgpStatus, TransportError> {
+            let result = (|| -> Result<OpenPgpReread, TransportError> {
                 let mut s = keyroost_transport::OpenPgpSession::open(&name)?;
                 s.reset_retry_counter(admin.as_bytes(), new.as_bytes())?;
                 wrote = true;
-                s.status()
+                Self::openpgp_reread(&mut s)
             })();
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.unblock_new);
@@ -12689,6 +12929,76 @@ impl App {
                     false,
                     wrote,
                 );
+            })
+        });
+    }
+
+    /// Turn the card's KDF setting on or off (`target`) with the dialog's
+    /// admin and user PINs, then read the card again. The transport reads
+    /// the card and refuses what its check refuses before any PIN is sent,
+    /// and keeps the recovery file (in the config directory, no PINs) that
+    /// lets a run cut off after the write be finished by the next one.
+    fn switch_openpgp_kdf(&mut self, target: keyroost_transport::KdfTarget) {
+        use keyroost_transport::KdfSwitchError;
+        let Some(name) = self.selected_openpgp_reader() else {
+            return;
+        };
+        let admin = zeroize::Zeroizing::new(self.openpgp.admin_pin.clone());
+        let user = zeroize::Zeroizing::new(self.openpgp.kdf_user_pin.clone());
+        let for_device = self.selected_device.clone();
+        self.openpgp.notice = None;
+        self.spawn_job(OpenPgpCredKind::kdf(target).busy_label(), move || {
+            // The card is read again whatever the switch did (best effort
+            // when it failed): a stop can leave the card changed, and a
+            // refusal or a wrong PIN changes what the dialog offers next.
+            let outcome: KdfRun = match keyroost_transport::OpenPgpSession::open(&name) {
+                Err(e) => Err((KdfSwitchError::Read(e), None)),
+                Ok(mut s) => {
+                    let mut journal = keyroost_resolve::kdf_journal::FileJournal::open_default();
+                    let out = s.switch_kdf(target, admin.as_bytes(), user.as_bytes(), &mut journal);
+                    let again = Self::openpgp_reread(&mut s);
+                    match out {
+                        Ok(done) => Ok((done, again)),
+                        Err(e) => Err((e, again.ok())),
+                    }
+                }
+            };
+            Box::new(move |app: &mut App| {
+                let what = format!("turning KDF {}", target.word());
+                if !completion_still_valid(for_device.as_ref(), app.selected_device.as_ref()) {
+                    let logged = outcome.as_ref().map(|_| ()).map_err(|(e, _)| e);
+                    app.log_moved_on(for_device.as_ref(), &what, &logged);
+                    return;
+                }
+                wipe(&mut app.openpgp.admin_pin);
+                wipe(&mut app.openpgp.kdf_user_pin);
+                wipe(&mut app.openpgp.kdf_admin_repeat);
+                wipe(&mut app.openpgp.kdf_user_repeat);
+                // What the card offers now comes from the read after the
+                // switch; without one, the old check no longer holds.
+                app.openpgp.kdf_check = None;
+                match outcome {
+                    Ok((done, again)) => {
+                        let notice = if done.tested {
+                            done.to_string()
+                        } else {
+                            kdf_untested_done(done.target)
+                        };
+                        Self::apply_openpgp_write(app, again, notice, false, true);
+                        if let Some(m) = app.openpgp.cred_modal.as_mut() {
+                            m.report = !done.tested;
+                        }
+                    }
+                    Err((e, again)) => {
+                        if let Some((status, kdf)) = again {
+                            app.openpgp.kdf_check = kdf;
+                            app.openpgp.loaded = true;
+                            app.set_openpgp_status(status);
+                        }
+                        app.openpgp_failed(gui_kdf_error_text(&e));
+                        Self::apply_openpgp_cred_result(app);
+                    }
+                }
             })
         });
     }
@@ -13312,6 +13622,7 @@ impl App {
         self.openpgp.url_dirty = false;
         self.openpgp.card_id = None;
         self.openpgp.supported = None;
+        self.openpgp.kdf_check = None;
         self.openpgp.gen_alg = OpenPgpKeyAlgSel::CardDefault;
         self.piv = PivState::default();
         // Typed secrets must never survive a selection change — a PIN entered
@@ -25977,6 +26288,10 @@ impl App {
             self.render_openpgp_backup_modal(ctx, p, kind);
             return;
         }
+        if let Some(target) = kind.kdf_target() {
+            self.render_openpgp_kdf_modal(ctx, p, kind, target);
+            return;
+        }
         let busy = self.openpgp.cred_modal.as_ref().is_some_and(|m| m.busy);
         let result = self
             .openpgp
@@ -26095,10 +26410,13 @@ impl App {
                                  by a full reset). May need a touch.",
                             );
                         }
-                        // Drawn by `render_openpgp_backup_modal`.
+                        // Drawn by `render_openpgp_backup_modal` and
+                        // `render_openpgp_kdf_modal`.
                         OpenPgpCredKind::CreateWithBackup
                         | OpenPgpCredKind::RestoreBackup
-                        | OpenPgpCredKind::ChangeExpiry => {}
+                        | OpenPgpCredKind::ChangeExpiry
+                        | OpenPgpCredKind::KdfOn
+                        | OpenPgpCredKind::KdfOff => {}
                         OpenPgpCredKind::Reset => {
                             card_note(
                                 ui,
@@ -26199,10 +26517,13 @@ impl App {
                 OpenPgpCredKind::ImportKeyFile => {
                     self.import_openpgp_key();
                 }
-                // Drawn and dispatched by `render_openpgp_backup_modal`.
+                // Drawn and dispatched by `render_openpgp_backup_modal` and
+                // `render_openpgp_kdf_modal`.
                 OpenPgpCredKind::CreateWithBackup
                 | OpenPgpCredKind::RestoreBackup
-                | OpenPgpCredKind::ChangeExpiry => {}
+                | OpenPgpCredKind::ChangeExpiry
+                | OpenPgpCredKind::KdfOn
+                | OpenPgpCredKind::KdfOff => {}
                 OpenPgpCredKind::Reset => {
                     self.reset_openpgp();
                 }
@@ -26219,6 +26540,194 @@ impl App {
                         m.result = Some(Err(e));
                     }
                 }
+            }
+        }
+    }
+
+    /// The "Turn KDF on" / "Turn KDF off" dialog. From the card's check
+    /// (read with its status): a refusal shows on its own, with only Cancel;
+    /// else what the change does, the Experimental line on a card family
+    /// keyroost hasn't tested, and the admin and user PINs, each typed
+    /// twice on a run that finishes an earlier change (those PINs become
+    /// the card's unchecked).
+    fn render_openpgp_kdf_modal(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        kind: OpenPgpCredKind,
+        target: keyroost_transport::KdfTarget,
+    ) {
+        use keyroost_transport::{KdfPending, KdfRefusal};
+        let waiting = self.waiting_for().map(str::to_owned);
+        let Some((busy, result, report)) = self
+            .openpgp
+            .cred_modal
+            .as_ref()
+            .map(|m| (m.busy, m.result.clone(), m.report))
+        else {
+            return;
+        };
+        let check = self.openpgp.kdf_check.as_ref();
+        let refusal = check.and_then(|c| c.refusal(target));
+        let finishing = check
+            .is_some_and(|c| matches!(&c.pending, KdfPending::Finish(rec) if rec.target == target));
+        let text = match check {
+            Some(c) if finishing => c.confirmation(target),
+            _ => kdf_dialog_text(target),
+        };
+        let untested = check.is_some_and(|c| !c.tested);
+        let mismatch = if finishing {
+            kdf_finish_mismatch(&self.openpgp)
+        } else {
+            None
+        };
+        let ready = !finishing || kdf_finish_ready(&self.openpgp);
+
+        let mut want_submit = false;
+        let mut want_close = false;
+        let closed = Self::modal_window(ctx, p, "openpgp_kdf", kind.title(), 300.0, |ui| {
+            let body = |ui: &mut egui::Ui, t: &str, c: egui::Color32| {
+                ui.label(egui::RichText::new(t).font(theme::f_reg(13.0)).color(c));
+            };
+            if let Some(Ok(())) = &result {
+                ui.label(
+                    egui::RichText::new(format!("\u{2713} {}", kind.success()))
+                        .font(theme::f_sb(13.0))
+                        .color(p.ok),
+                );
+                if report {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        let text = |s: &str| {
+                            egui::Label::new(
+                                egui::RichText::new(s)
+                                    .font(theme::f_reg(12.5))
+                                    .color(p.txt2),
+                            )
+                        };
+                        ui.add(text("Please "));
+                        ui.hyperlink_to(
+                            egui::RichText::new("report the result")
+                                .font(theme::f_reg(12.5))
+                                .color(ui.visuals().hyperlink_color)
+                                .underline(),
+                            vault_pane::ISSUES_URL,
+                        );
+                        ui.add(text(" to help us mark this card as tested."));
+                    });
+                }
+                ui.add_space(16.0);
+                if theme::button(ui, p, BtnKind::Primary, "Done").clicked() {
+                    want_close = true;
+                }
+                return;
+            }
+            let error = match &result {
+                Some(Err(e)) => Some(e.as_str()),
+                _ => None,
+            };
+            if let Some(r) = &refusal {
+                // Refused before any PIN is asked: nothing to type. "Already
+                // on" is no failure, so it reads as plain text.
+                let words = gui_kdf_refusal(r);
+                if let Some(e) = error.filter(|e| *e != words) {
+                    ui.colored_label(p.err, e);
+                    ui.add_space(6.0);
+                }
+                let color = if matches!(r, KdfRefusal::AlreadyInState(_)) {
+                    p.txt
+                } else {
+                    p.err
+                };
+                body(ui, &words, color);
+                ui.add_space(16.0);
+                if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
+                    want_close = true;
+                }
+                return;
+            }
+            body(ui, &text, p.txt);
+            if untested {
+                ui.add_space(6.0);
+                vault_pane::experimental_line(ui, p, ".");
+            }
+            ui.add_space(10.0);
+            pin_field(ui, p, "Admin PIN", &mut self.openpgp.admin_pin);
+            if finishing {
+                pin_field(ui, p, "Repeat", &mut self.openpgp.kdf_admin_repeat);
+            }
+            pin_field(ui, p, "User PIN", &mut self.openpgp.kdf_user_pin);
+            if finishing {
+                pin_field(ui, p, "Repeat", &mut self.openpgp.kdf_user_repeat);
+            }
+            if let Some(e) = mismatch.or(error) {
+                ui.add_space(6.0);
+                ui.colored_label(p.err, e);
+            }
+            ui.add_space(16.0);
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.add(egui::Spinner::new());
+                    ui.label(
+                        egui::RichText::new(kind.busy_label())
+                            .font(theme::f_reg(12.5))
+                            .color(p.txt2),
+                    );
+                } else {
+                    if !ready {
+                        theme::button_disabled(ui, p, kind.submit_label());
+                    } else if theme::key_button(
+                        ui,
+                        p,
+                        BtnKind::Primary,
+                        kind.submit_label(),
+                        waiting.as_deref(),
+                    )
+                    .clicked()
+                    {
+                        want_submit = true;
+                    }
+                    ui.add_space(8.0);
+                    if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
+                        want_close = true;
+                    }
+                }
+            });
+        });
+
+        // ✕ / Esc dismiss too, but never while the switch runs.
+        if (closed || want_close) && !busy {
+            self.openpgp_cred_modal_close();
+            return;
+        }
+        if !want_submit || busy || refusal.is_some() {
+            return;
+        }
+        // Bound to the device it opened for (KEY-013).
+        if !completion_still_valid(
+            self.openpgp
+                .cred_modal
+                .as_ref()
+                .and_then(|m| m.device.as_ref()),
+            self.selected_device.as_ref(),
+        ) {
+            self.openpgp_cred_modal_close();
+            return;
+        }
+        if self.refuse_if_busy() {
+            return;
+        }
+        if let Some(m) = self.openpgp.cred_modal.as_mut() {
+            m.busy = true;
+            m.result = None;
+        }
+        self.openpgp.error = None;
+        self.switch_openpgp_kdf(target);
+        // Not queued (no card selected): unstick the dialog.
+        if !self.busy() {
+            if let Some(m) = self.openpgp.cred_modal.as_mut() {
+                m.busy = false;
             }
         }
     }
@@ -27177,9 +27686,19 @@ impl App {
                 self.openpgp.url_dirty = true;
             }
 
-            // PINs: change user / admin, unblock user. Each opens a dialog where
-            // the PIN entry happens; nothing secret is typed inline.
+            // PINs: change user / admin, unblock user, turn KDF on or off. Each
+            // opens a dialog where the PIN entry happens; nothing secret is
+            // typed inline.
             ui.add_space(10.0);
+            let kdf_offered = self.openpgp.kdf_check.as_ref().and_then(|c| c.offered());
+            let (kdf_label, _) = kdf_button(kdf_offered);
+            let kdf_untested =
+                kdf_offered.is_some() && self.openpgp.kdf_check.as_ref().is_some_and(|c| !c.tested);
+            // Why the button is off, once the card has been read.
+            let kdf_off_reason = self
+                .openpgp
+                .loaded
+                .then(|| kdf_button_off_reason(self.openpgp.kdf_check.as_ref().map(|c| &c.kdf)));
             self.adaptive_row(
                 ui,
                 |app, ui| {
@@ -27192,6 +27711,29 @@ impl App {
                     app.help_dot(ui, p, "pin");
                 },
                 |_, ui| {
+                    // Laid out right to left: the KDF button (and its
+                    // Experimental pill) comes last. Sized to the pair, so a
+                    // row that wraps moves them to the next line together.
+                    let pair = egui::vec2(kdf_pair_width(ui, kdf_label, kdf_untested), 32.0);
+                    let rtl = egui::Layout::right_to_left(egui::Align::Center);
+                    ui.allocate_ui_with_layout(pair, rtl, |ui| {
+                        if let Some(target) = kdf_offered {
+                            if kdf_untested {
+                                theme::pill(ui, "Experimental", p.warn, p.warn_soft())
+                                    .on_hover_text(KDF_UNTESTED_HOVER);
+                                ui.add_space(2.0);
+                            }
+                            if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
+                                open_modal = Some(OpenPgpCredKind::kdf(target));
+                            }
+                        } else {
+                            let r = theme::button_disabled(ui, p, kdf_label);
+                            if let Some(why) = kdf_off_reason {
+                                r.on_hover_text(why);
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
                     if theme::button(ui, p, BtnKind::Default, "Unblock user PIN\u{2026}").clicked()
                     {
                         open_modal = Some(OpenPgpCredKind::UnblockUserPin);
@@ -36060,6 +36602,7 @@ mod tests {
             busy: true,
             result: None,
             device: None,
+            report: false,
         });
         app.openpgp.error = None;
         App::apply_openpgp_cred_result(&mut app);
@@ -36510,6 +37053,9 @@ mod tests {
             &mut pgp.create.pass,
             &mut pgp.create.pass_repeat,
             &mut pgp.expiry.user_pin,
+            &mut pgp.kdf_user_pin,
+            &mut pgp.kdf_admin_repeat,
+            &mut pgp.kdf_user_repeat,
         ] {
             *f = "secret".into();
         }
@@ -36525,8 +37071,249 @@ mod tests {
             &pgp.create.pass,
             &pgp.create.pass_repeat,
             &pgp.expiry.user_pin,
+            &pgp.kdf_user_pin,
+            &pgp.kdf_admin_repeat,
+            &pgp.kdf_user_repeat,
         ] {
             assert!(f.is_empty());
+        }
+    }
+
+    /// The KDF dialog's user PIN goes with the other typed secrets.
+    #[test]
+    fn kdf_user_pin_is_wiped_with_the_other_secrets() {
+        let mut pgp = OpenPgpState::default();
+        pgp.kdf_user_pin = "654321".into();
+        pgp.wipe_secrets();
+        assert!(pgp.kdf_user_pin.is_empty());
+    }
+
+    /// The PINs row's KDF button offers what the card's check offers, and is
+    /// off when there is nothing to offer (no check, an unsupported or
+    /// unrecognized setting).
+    #[test]
+    fn kdf_button_follows_the_card() {
+        use keyroost_transport::KdfTarget;
+        assert_eq!(
+            kdf_button(Some(KdfTarget::On)),
+            ("Turn KDF on\u{2026}", true)
+        );
+        assert_eq!(
+            kdf_button(Some(KdfTarget::Off)),
+            ("Turn KDF off\u{2026}", true)
+        );
+        assert_eq!(kdf_button(None), ("Turn KDF on\u{2026}", false));
+        // Off: the hover says why.
+        use keyroost_transport::OpenPgpKdf;
+        assert_eq!(
+            kdf_button_off_reason(Some(&OpenPgpKdf::NotSupported)),
+            "This card doesn't support the KDF setting."
+        );
+        assert_eq!(
+            kdf_button_off_reason(None),
+            "keyroost couldn't read this card's KDF setting."
+        );
+    }
+
+    /// The KDF dialog's words, as designed.
+    #[test]
+    fn kdf_dialog_words() {
+        use keyroost_transport::KdfTarget::{Off, On};
+        use OpenPgpCredKind::{KdfOff, KdfOn};
+        assert!(OpenPgpCredKind::kdf(On) == KdfOn && OpenPgpCredKind::kdf(Off) == KdfOff);
+        assert_eq!(KdfOn.kdf_target(), Some(On));
+        assert_eq!(KdfOff.kdf_target(), Some(Off));
+        assert_eq!(OpenPgpCredKind::Reset.kdf_target(), None);
+        assert_eq!(
+            [
+                KdfOn.title(),
+                KdfOn.submit_label(),
+                KdfOn.busy_label(),
+                KdfOn.success()
+            ],
+            [
+                "Turn KDF on",
+                "Turn on KDF",
+                "Turning KDF on\u{2026}",
+                "KDF is now on"
+            ]
+        );
+        assert_eq!(
+            [
+                KdfOff.title(),
+                KdfOff.submit_label(),
+                KdfOff.busy_label(),
+                KdfOff.success()
+            ],
+            [
+                "Turn KDF off",
+                "Turn off KDF",
+                "Turning KDF off\u{2026}",
+                "KDF is now off"
+            ]
+        );
+        // The dialog draws its own PIN fields: no default-PIN checkbox.
+        assert!(!KdfOn.needs_admin_pin() && !KdfOff.needs_admin_pin());
+        assert_eq!(
+            KDF_UNTESTED_HOVER,
+            "Not yet tested with this card family. keyroost checks each step and stops if the \
+             card responds unexpectedly."
+        );
+        assert_eq!(
+            kdf_dialog_text(On),
+            "With KDF on, your PINs are hashed on this computer before they reach the card. \
+             Your PINs stay the same, and the keys on the card are kept. Any reset code is \
+             removed."
+        );
+        assert_eq!(
+            kdf_dialog_text(Off),
+            "With KDF off, the card receives your PINs as typed. Your PINs stay the same, and \
+             the keys on the card are kept. Any reset code is removed."
+        );
+        assert_eq!(
+            kdf_untested_done(On),
+            "KDF is now on. Please report the result to help us mark this card as tested."
+        );
+        assert_eq!(
+            kdf_untested_done(Off),
+            "KDF is now off. Please report the result to help us mark this card as tested."
+        );
+    }
+
+    /// A finish run sets the PINs typed without checking them, so each is
+    /// typed twice: the dialog goes ahead only when both pairs match, and
+    /// says which pair doesn't once its repeat is typed.
+    #[test]
+    fn kdf_finish_run_asks_each_pin_twice() {
+        let mut pgp = OpenPgpState::default();
+        assert!(!kdf_finish_ready(&pgp));
+        assert_eq!(kdf_finish_mismatch(&pgp), None);
+        pgp.admin_pin = "12345678".into();
+        pgp.kdf_user_pin = "123456".into();
+        // Repeats not typed yet: not ready, and no complaint.
+        assert!(!kdf_finish_ready(&pgp));
+        assert_eq!(kdf_finish_mismatch(&pgp), None);
+        pgp.kdf_admin_repeat = "12345679".into();
+        assert_eq!(
+            kdf_finish_mismatch(&pgp),
+            Some("The admin PINs don't match.")
+        );
+        pgp.kdf_admin_repeat = "12345678".into();
+        pgp.kdf_user_repeat = "123457".into();
+        assert!(!kdf_finish_ready(&pgp));
+        assert_eq!(
+            kdf_finish_mismatch(&pgp),
+            Some("The user PINs don't match.")
+        );
+        pgp.kdf_user_repeat = "123456".into();
+        assert!(kdf_finish_ready(&pgp));
+        assert_eq!(kdf_finish_mismatch(&pgp), None);
+        // Matching but empty is not ready either.
+        let mut pgp = OpenPgpState::default();
+        pgp.admin_pin = "12345678".into();
+        pgp.kdf_admin_repeat = "12345678".into();
+        assert!(!kdf_finish_ready(&pgp));
+    }
+
+    /// A switch that didn't go through, in the app's words: the transport's
+    /// sentence, then the button or dialog that gets past it, one for one
+    /// with the CLI's hints.
+    #[test]
+    fn gui_kdf_error_text_points_at_the_button() {
+        use keyroost_transport::{KdfCardState, KdfRefusal, KdfStep, KdfSwitchError, KdfTarget};
+        let stopped = |target, step, state| KdfSwitchError::Stopped {
+            target,
+            step,
+            state,
+            cause: Box::new(TransportError::Apdu {
+                label: "openpgp reset retry counter",
+                sw1: 0x6A,
+                sw2: 0x80,
+            }),
+        };
+        let finish_on = "Choose \u{201c}Turn KDF on\u{2026}\u{201d} again to finish. If that \
+                         doesn't work, Reset applet wipes the card's keys and restores the \
+                         default PINs.";
+        let e = stopped(
+            KdfTarget::On,
+            KdfStep::SetUserPin,
+            KdfCardState::PinsDefault,
+        );
+        let line = gui_kdf_error_text(&e);
+        assert!(line.starts_with("Setting the user PIN failed: "), "{line}");
+        assert!(line.ends_with(finish_on), "{line}");
+        // The hint names the button for the change that stopped.
+        let e = stopped(KdfTarget::Off, KdfStep::Probe, KdfCardState::NotSetBack);
+        let line = gui_kdf_error_text(&e);
+        assert!(
+            line.ends_with(&finish_on.replace("KDF on", "KDF off")),
+            "{line}"
+        );
+        // Nothing changed: the transport's words alone, as a sentence.
+        let e = stopped(
+            KdfTarget::On,
+            KdfStep::CheckAdminPin,
+            KdfCardState::Unchanged,
+        );
+        assert_eq!(gui_kdf_error_text(&e), sentence(&e));
+        // Changed, but running again can't finish it: the reset hint, and
+        // for an unexpected answer the request to report the card.
+        let reset = " If your PINs no longer work, Reset applet wipes the card's keys and \
+                     restores the default PINs.";
+        let e = stopped(KdfTarget::On, KdfStep::ReadBack, KdfCardState::NotConfirmed);
+        assert_eq!(gui_kdf_error_text(&e), format!("{}{reset}", sentence(&e)));
+        let e = stopped(KdfTarget::On, KdfStep::Probe, KdfCardState::Unexpected);
+        assert_eq!(
+            gui_kdf_error_text(&e),
+            format!(
+                "{}{reset} Please report this card: {}",
+                sentence(&e),
+                vault_pane::ISSUES_URL
+            )
+        );
+        // A read error is the transport's words.
+        let e = KdfSwitchError::Read(TransportError::OpenPgpKdfReadBackDiffers);
+        assert_eq!(gui_kdf_error_text(&e), sentence(&e));
+
+        // Every refusal: the transport's sentence, then where to go next.
+        for (r, want) in [
+            (
+                KdfRefusal::NotSupported,
+                "This card doesn't support the KDF setting; nothing was changed.",
+            ),
+            (
+                KdfRefusal::AlreadyInState(KdfTarget::On),
+                "KDF is already on; nothing was changed.",
+            ),
+            (
+                KdfRefusal::KeysOnYubiKey,
+                "This YubiKey only allows changing the KDF setting with no keys on it; nothing \
+                 was changed (Reset applet wipes the keys).",
+            ),
+            (
+                KdfRefusal::AdminTriesLow(1),
+                "The admin PIN has 1 try left, and this change needs at least 2; nothing was \
+                 changed (the right admin PIN refills them the next time you use it).",
+            ),
+            // A blocked admin PIN can't be used to refill its tries.
+            (
+                KdfRefusal::AdminTriesLow(0),
+                "The admin PIN is blocked, and this change needs it; nothing was changed \
+                 (Reset applet wipes the card's keys and restores the default PINs).",
+            ),
+            (
+                KdfRefusal::UserPinBlocked,
+                "The user PIN is blocked, and this change needs it; nothing was changed \
+                 (Unblock user PIN\u{2026} sets a new one).",
+            ),
+            (
+                KdfRefusal::OtherChangeUnfinished(KdfTarget::Off),
+                "An earlier change turning KDF off didn't finish; turn KDF off again to finish \
+                 it; nothing was changed (choose \u{201c}Turn KDF off\u{2026}\u{201d}).",
+            ),
+        ] {
+            assert_eq!(gui_kdf_refusal(&r), want, "{r:?}");
+            assert_eq!(gui_kdf_error_text(&KdfSwitchError::Refused(r)), want);
         }
     }
 

@@ -959,7 +959,7 @@ fn run_switch(
     if pins == PinBehavior::Kept {
         let left = |e| stop(KdfStep::ClearResetCode, KdfCardState::ResetCodeLeft, e);
         let (_, sw) = tx(&pgp::clear_resetting_code()).map_err(left)?;
-        ok_or_apdu("openpgp clear reset code", sw).map_err(left)?;
+        ok_or_apdu("openpgp remove reset code", sw).map_err(left)?;
     }
 
     // 9. A read that fails says nothing about the setting; one that

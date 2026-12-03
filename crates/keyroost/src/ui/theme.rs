@@ -387,7 +387,8 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32, d: f32) {
 }
 
 // ---- pill / badge ----
-pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
+/// A rounded badge; its response takes a hover text.
+pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) -> egui::Response {
     egui::Frame {
         inner_margin: Margin::symmetric(8, 2),
         corner_radius: CornerRadius::same(255),
@@ -396,7 +397,8 @@ pub fn pill(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
     }
     .show(ui, |ui| {
         ui.label(egui::RichText::new(text).font(f_sb(11.0)).color(fg));
-    });
+    })
+    .response
 }
 
 // ---- button variants ----
