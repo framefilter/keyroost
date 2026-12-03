@@ -37571,7 +37571,8 @@ mod tests {
                 vault_pane::ISSUES_URL
             )
         );
-        // The admin PIN's form unknown: running again goes on from there.
+        // The admin PIN's form unknown: running again may not finish it,
+        // so only the reset hint.
         let e = stopped(
             KdfTarget::On,
             KdfStep::SetAdminPin,
@@ -37585,7 +37586,7 @@ mod tests {
             ),
             "{line}"
         );
-        assert!(line.ends_with(finish_on), "{line}");
+        assert_eq!(line, format!("{}{reset}", sentence(&e)));
         // A read error is the transport's words.
         let e = KdfSwitchError::Read(TransportError::OpenPgpKdfReadBackDiffers);
         assert_eq!(gui_kdf_error_text(&e), sentence(&e));
@@ -37634,15 +37635,13 @@ mod tests {
             (
                 KdfRefusal::FinishAdminTriesLow {
                     target: KdfTarget::On,
-                    state: KdfCardState::UserPinSet {
-                        admin_default: true,
-                    },
+                    state: KdfCardState::AdminFormUnknown,
                     tries: 1,
                 },
                 "An earlier change turning KDF on didn't finish, and the admin PIN has 1 try \
                  left; finishing it needs at least 2. KDF is now on and your user PIN is set; \
-                 the admin PIN is still the default 12345678. To get back to known PINs, Reset \
-                 applet wipes the card's keys and restores the default PINs.",
+                 keyroost couldn't tell which form the admin PIN is in. To get back to known \
+                 PINs, Reset applet wipes the card's keys and restores the default PINs.",
             ),
             (
                 KdfRefusal::FinishAdminTriesLow {

@@ -485,7 +485,10 @@ pub enum KdfCardState {
     /// old form.
     PinsOldForm,
     /// The user PIN is set; the admin PIN is still the default
-    /// (`admin_default`) or in the old form.
+    /// (`admin_default`) or in the old form. Only for a CHANGE REFERENCE
+    /// DATA the card refused after this run knew the admin PIN's form (it
+    /// verified, or this run set the user PIN); a recovery record alone
+    /// is [`AdminFormUnknown`](Self::AdminFormUnknown).
     UserPinSet {
         /// The admin PIN is the default, else in the old form.
         admin_default: bool,
@@ -507,10 +510,13 @@ pub enum KdfCardState {
     /// Both PINs are set (and on a card that kept its PINs, the reset
     /// code cleared), but the setting couldn't be read back.
     NotReadBack,
-    /// The user PIN is set, and the card refused the admin PIN both in
-    /// the form the record says it holds and in the new form (or had too
-    /// few tries left to try the second): an earlier run may have set it
-    /// without the record saying so, so its form is unknown.
+    /// The user PIN is set and the admin PIN's form is unknown: an
+    /// earlier run's CHANGE REFERENCE DATA may have run without the
+    /// recovery record saying so. What a record with the user PIN set and
+    /// the admin PIN not says on its own, and where a run stops when the
+    /// card refused the admin PIN in the form the record implies and in
+    /// the new form (or had too few tries left to try the second). The
+    /// record is kept, but running again may not finish it.
     AdminFormUnknown,
 }
 
@@ -570,14 +576,20 @@ impl KdfCardState {
 
     /// Whether running the same change again finishes it: the recovery
     /// record is kept for that run, which reads the card and goes on from
-    /// where it is. False when nothing changed, and when the card answered
-    /// in a way neither known kind does ([`Unexpected`](Self::Unexpected))
-    /// or reports another setting ([`NotConfirmed`](Self::NotConfirmed)).
+    /// where it is. False when nothing changed, when the card answered in
+    /// a way neither known kind does ([`Unexpected`](Self::Unexpected)) or
+    /// reports another setting ([`NotConfirmed`](Self::NotConfirmed)), and
+    /// when the admin PIN's form is unknown
+    /// ([`AdminFormUnknown`](Self::AdminFormUnknown): the record is kept,
+    /// but a run may spend the admin PIN's tries without finishing).
     #[must_use]
     pub fn can_finish(self) -> bool {
         !matches!(
             self,
-            KdfCardState::Unchanged | KdfCardState::Unexpected | KdfCardState::NotConfirmed
+            KdfCardState::Unchanged
+                | KdfCardState::Unexpected
+                | KdfCardState::NotConfirmed
+                | KdfCardState::AdminFormUnknown
         )
     }
 
@@ -1022,10 +1034,14 @@ fn run_switch(
     // PIN in the new form (step 8 needs the rights, and the PINs are the
     // ones typed).
     if !rec.admin_pin_set {
-        let user_set = recorded_state(&rec);
+        // Once the admin PIN's form is known (it verified, or this run set
+        // the user PIN), a refused CHANGE REFERENCE DATA leaves it so.
+        let user_set = KdfCardState::UserPinSet {
+            admin_default: pins == PinBehavior::Reset,
+        };
         let typed_new = new.derive(admin, admin_pin);
         let already_set = !admin_verified
-            && check_admin_either_form(tx, check.tries_pw3, &admin_held, &typed_new, user_set)
+            && check_admin_either_form(tx, check.tries_pw3, &admin_held, &typed_new)
                 .map_err(|(state, cause)| stop(KdfStep::SetAdminPin, state, cause))?;
         if !already_set {
             let crd = Zeroizing::new(pgp::change_reference_data(
@@ -1171,25 +1187,25 @@ fn check_admin(tx: &mut Tx, pin: &[u8]) -> Result<(), (TransportError, bool)> {
 /// PIN either as the record says (`held`) or as typed in the new form
 /// (`typed_new`). `held` goes first. A typo answer to it (see
 /// [`check_admin`]) that leaves at least [`KDF_MIN_ADMIN_TRIES`] tries
-/// gets one `VERIFY 83` with `typed_new`; a `6982` with no count is taken
-/// to have spent one of `tries_pw3`, the count the check read. `Ok(false)`:
-/// the card holds `held`. `Ok(true)`: it holds `typed_new`, so the admin
-/// PIN is set already. Else the stop's state and cause: both refused as
-/// typos, or too few tries for the second, is
-/// [`KdfCardState::AdminFormUnknown`]; an answer to the first that isn't
-/// about the PIN leaves the card at `user_set`.
+/// gets one `VERIFY 83` with `typed_new`, unless the two are the same
+/// bytes (the default typed on a card that reset its PINs); a `6982` with
+/// no count is taken to have spent one of `tries_pw3`, the count the
+/// check read. `Ok(false)`: the card holds `held`. `Ok(true)`: it holds
+/// `typed_new`, so the admin PIN is set already. Else the stop's state and
+/// cause: a refused PIN that isn't a typo is [`KdfCardState::Unexpected`];
+/// anything else is [`KdfCardState::AdminFormUnknown`], as no answer here
+/// says which form the card holds.
 fn check_admin_either_form(
     tx: &mut Tx,
     tries_pw3: u8,
     held: &[u8],
     typed_new: &[u8],
-    user_set: KdfCardState,
 ) -> Result<bool, (KdfCardState, TransportError)> {
     let unknown = KdfCardState::AdminFormUnknown;
     let cause = match check_admin(tx, held) {
         Ok(()) => return Ok(false),
         Err((cause, true)) => cause,
-        Err((cause, false)) => return Err((unless_pin_refused(&cause, user_set), cause)),
+        Err((cause, false)) => return Err((unless_pin_refused(&cause, unknown), cause)),
     };
     let left = match cause {
         TransportError::OpenPgpPinRejected {
@@ -1197,7 +1213,7 @@ fn check_admin_either_form(
         } => n,
         _ => tries_pw3.saturating_sub(1),
     };
-    if left < KDF_MIN_ADMIN_TRIES {
+    if left < KDF_MIN_ADMIN_TRIES || held == typed_new {
         return Err((unknown, cause));
     }
     match check_admin(tx, typed_new) {
@@ -1209,17 +1225,17 @@ fn check_admin_either_form(
 
 /// Where the card is, by the last step a recovery record marks as done:
 /// the setting written ([`KdfCardState::NotSetBack`]), the card's PIN
-/// behavior known, the user PIN set, or both PINs set. With both set, a
-/// card that kept its PINs may still hold its old reset code; one that
-/// reset them has only the read-back left.
+/// behavior known, the user PIN set, or both PINs set. With the user PIN
+/// set, the admin PIN's form is unknown (a CHANGE REFERENCE DATA may have
+/// run unrecorded). With both set, a card that kept its PINs may still
+/// hold its old reset code; one that reset them has only the read-back
+/// left.
 fn recorded_state(rec: &KdfJournalRecord) -> KdfCardState {
     match (rec.pins, rec.user_pin_set, rec.admin_pin_set) {
         (None, _, _) => KdfCardState::NotSetBack,
         (Some(PinBehavior::Reset), false, _) => KdfCardState::PinsDefault,
         (Some(PinBehavior::Kept), false, _) => KdfCardState::PinsOldForm,
-        (Some(pins), true, false) => KdfCardState::UserPinSet {
-            admin_default: pins == PinBehavior::Reset,
-        },
+        (Some(_), true, false) => KdfCardState::AdminFormUnknown,
         (Some(PinBehavior::Kept), true, true) => KdfCardState::ResetCodeLeft,
         (Some(PinBehavior::Reset), true, true) => KdfCardState::NotReadBack,
     }

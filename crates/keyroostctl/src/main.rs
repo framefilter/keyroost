@@ -7626,12 +7626,6 @@ fn run_canokey_factory_reset(
     debug: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let reader = crate::target::reader_of(dev)?;
-    // The OpenPGP applet's AID, read before the Admin session holds the
-    // card, so the KDF recovery record of the applet the reset wipes can
-    // be dropped after it; best effort (no applet, or no answer: none).
-    let pgp_aid = keyroost_transport::OpenPgpSession::open_traced(&reader, debug)
-        .and_then(|mut s| s.application_id())
-        .ok();
     let mut admin = keyroost_transport::CanoKeyAdminSession::open_traced(&reader, debug)?;
     // The session stays open across the question, which ties the run to the
     // key the user saw; re-finding the key then would SELECT other applets on
@@ -7643,6 +7637,14 @@ fn run_canokey_factory_reset(
         "factory reset: the whole CanoKey was reset; every PIN is back to its default \
          (Admin PIN 123456)."
     );
+    // The OpenPGP applet's AID, read once the reset is done (before it the
+    // Admin session holds the card, and a declined reset sends nothing
+    // more), so the KDF recovery record of the applet it wiped can be
+    // dropped; best effort (no applet, or no answer: none).
+    drop(admin);
+    let pgp_aid = keyroost_transport::OpenPgpSession::open_traced(&reader, debug)
+        .and_then(|mut s| s.application_id())
+        .ok();
     let mut journal = keyroost_resolve::kdf_journal::FileJournal::open_default();
     if let Some(warning) = forget_kdf_record(&mut journal, pgp_aid.as_deref()) {
         output::warn(&warning);
@@ -24423,16 +24425,14 @@ mod cli_tests {
             (
                 KdfRefusal::FinishAdminTriesLow {
                     target: KdfTarget::On,
-                    state: KdfCardState::UserPinSet {
-                        admin_default: true,
-                    },
+                    state: KdfCardState::AdminFormUnknown,
                     tries: 1,
                 },
                 "an earlier change turning KDF on didn't finish, and the admin PIN has 1 try \
                  left; finishing it needs at least 2. KDF is now on and your user PIN is set; \
-                 the admin PIN is still the default 12345678. To get back to known PINs, \
-                 `keyroostctl openpgp reset` wipes the card's keys and restores the default \
-                 PINs.",
+                 keyroost couldn't tell which form the admin PIN is in. To get back to known \
+                 PINs, `keyroostctl openpgp reset` wipes the card's keys and restores the \
+                 default PINs.",
             ),
             (
                 KdfRefusal::FinishAdminTriesLow {
@@ -24507,21 +24507,21 @@ mod cli_tests {
                 "{e}{reset} Please report this card: https://github.com/framefilter/keyroost/issues"
             )
         );
-        // The admin PIN's form unknown: running again goes on from there.
+        // The admin PIN's form unknown: running again may not finish it,
+        // so only the reset hint.
         let e = stopped(
             KdfTarget::On,
             KdfStep::SetAdminPin,
             KdfCardState::AdminFormUnknown,
         );
-        let line = kdf_cli_error(&e);
-        assert!(
-            line.contains(
-                "KDF is now on and your user PIN is set; keyroost couldn't tell which form the \
-                 admin PIN is in."
-            ),
-            "{line}"
+        assert_eq!(
+            kdf_cli_error(&e),
+            format!(
+                "setting the admin PIN failed: {}. KDF is now on and your user PIN is set; \
+                 keyroost couldn't tell which form the admin PIN is in.{reset}",
+                TransportError::OpenPgpKdfReadBackDiffers
+            )
         );
-        assert!(line.ends_with(finish_on), "{line}");
         // A read error is the transport's words.
         let e = KdfSwitchError::Read(TransportError::OpenPgpKdfReadBackDiffers);
         assert_eq!(kdf_cli_error(&e), e.to_string());
