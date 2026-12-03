@@ -550,12 +550,20 @@ impl OpenPgpSession {
     /// Set the reset code to `code`, replacing any the card has. Verifies the
     /// admin PIN first (a wrong one is a tries-remaining error and nothing
     /// more is sent), then writes the code (`PUT DATA D3`). A code shorter
-    /// than 8 is refused before anything is sent. With the KDF setting on,
-    /// the code is sent hashed with the reset-code salt. Secrets come from
-    /// the caller and are never stored or logged.
+    /// than 8 is refused before anything is sent, and one over the card's
+    /// maximum (`C4`, with the KDF setting off) before any PIN is. With the
+    /// KDF setting on, the code is sent hashed with the reset-code salt.
+    /// Secrets come from the caller and are never stored or logged.
     pub fn set_reset_code(&mut self, admin_pin: &[u8], code: &[u8]) -> Result<(), TransportError> {
-        let kdf = self.kdf()?;
-        set_reset_code_with(&mut |apdu| self.transmit_full(apdu), &kdf, admin_pin, code)
+        let mut cache = self.kdf.take();
+        let r = set_reset_code_with(
+            &mut |apdu| self.transmit_full(apdu),
+            &mut cache,
+            admin_pin,
+            code,
+        );
+        self.kdf = cache;
+        r
     }
 
     /// Remove the reset code (an empty `PUT DATA D3`) after verifying the
@@ -568,8 +576,10 @@ impl OpenPgpSession {
 
     /// Unblock the user PIN (PW1) with the reset code and set it to
     /// `new_user_pin`, no admin PIN needed (RESET RETRY COUNTER, P1 `00`).
-    /// Lengths are checked before anything is sent. A card whose reset-code
-    /// counter is 0 is refused after reading it
+    /// Values under the minimum are refused before anything is sent, and,
+    /// with the KDF setting off, values over the card's maximum (`C4`)
+    /// before the code is. A card whose reset-code counter is 0 is refused
+    /// after reading it
     /// ([`TransportError::OpenPgpNoResetCode`]); a wrong code is
     /// [`TransportError::OpenPgpResetCodeRejected`] with the tries left.
     /// With the KDF setting on, both values are sent hashed, each with its
@@ -579,13 +589,15 @@ impl OpenPgpSession {
         code: &[u8],
         new_user_pin: &[u8],
     ) -> Result<(), TransportError> {
-        let kdf = self.kdf()?;
-        unblock_with_reset_code_with(
+        let mut cache = self.kdf.take();
+        let r = unblock_with_reset_code_with(
             &mut |apdu| self.transmit_full(apdu),
-            &kdf,
+            &mut cache,
             code,
             new_user_pin,
-        )
+        );
+        self.kdf = cache;
+        r
     }
 
     /// Generate a fresh asymmetric key pair in the given slot and return its
@@ -1633,6 +1645,25 @@ fn check_pin_len(kdf: &pgp::Kdf, role: pgp::PinRole, pin: &[u8]) -> Result<(), T
     Ok(())
 }
 
+/// With the KDF setting off, refuse `pin` when it's longer than the
+/// card's maximum `max` (from `C4`; the caller masks PW1's format bit). A
+/// maximum of 0 is unknown and checks nothing. With the setting on the card
+/// stores a hash, so the typed length doesn't matter to it.
+fn check_max_len(
+    kdf: &pgp::Kdf,
+    role: pgp::PinRole,
+    pin: &[u8],
+    max: u8,
+) -> Result<(), TransportError> {
+    if !kdf.is_on() && max != 0 && pin.len() > usize::from(max) {
+        return Err(TransportError::OpenPgpPinTooLong {
+            pin: role.label(),
+            max: usize::from(max),
+        });
+    }
+    Ok(())
+}
+
 /// Refuse `pin` when it's shorter than the spec's minimum for `role`,
 /// whatever the KDF setting.
 fn check_min_len(role: pgp::PinRole, pin: &[u8]) -> Result<(), TransportError> {
@@ -1697,18 +1728,23 @@ fn reset_retry_counter_with(
     ok_or_apdu("openpgp reset retry counter", sw)
 }
 
-/// VERIFY the admin PIN, then PUT DATA `D3` with `code`, derived as `kdf`
-/// says (the reset-code salt). Both lengths are checked before anything is
-/// sent; the reset code's always, since cards refuse a short one (`6A80`)
-/// rather than say why.
+/// Read the PW status (`C4`), then VERIFY the admin PIN, then PUT DATA
+/// `D3` with `code`, derived as `kdf` says (the reset-code salt). The
+/// lengths are checked before any PIN goes out: the reset code's minimum
+/// first, before even the setting is read from `cache` (cards refuse a
+/// short code with `6A80` and don't say why); then the admin PIN's as the
+/// setting says, and, with the setting off, the card's reset-code maximum.
 fn set_reset_code_with(
     tx: &mut Tx,
-    kdf: &pgp::Kdf,
+    cache: &mut Option<pgp::Kdf>,
     admin: &[u8],
     code: &[u8],
 ) -> Result<(), TransportError> {
     check_min_len(pgp::PinRole::ResetCode, code)?;
+    let kdf = &cached_kdf(cache, tx)?;
     check_pin_len(kdf, pgp::PinRole::Admin, admin)?;
+    let status = read_pw_status(tx)?;
+    check_max_len(kdf, pgp::PinRole::ResetCode, code, status.max_rc)?;
     verify_with(tx, kdf, pgp::PW3_ADMIN, admin)?;
     let code = kdf.derive(pgp::PinRole::ResetCode, code);
     let apdu = Zeroizing::new(pgp::put_resetting_code(&code));
@@ -1729,23 +1765,33 @@ fn clear_reset_code_with(tx: &mut Tx, kdf: &pgp::Kdf, admin: &[u8]) -> Result<()
 }
 
 /// RESET RETRY COUNTER with the reset code (P1 `00`): unblock the user PIN
-/// and set it to `new_user`, no admin PIN. Both lengths are checked before
-/// anything is sent. A card whose reset-code counter reads 0 gets nothing
-/// more ([`TransportError::OpenPgpNoResetCode`]): it has no code, or the code
-/// is blocked. A wrong code is [`TransportError::OpenPgpResetCodeRejected`]
-/// with the tries left, from `63Cx` or, for a card that answers
-/// `6982`/`6983` without a count, from a re-read of `C4`.
+/// and set it to `new_user`, no admin PIN. Both minimum lengths are checked
+/// before anything is sent, even the setting read from `cache`. Then the
+/// PW status (`C4`): a reset-code counter of 0 gets nothing more
+/// ([`TransportError::OpenPgpNoResetCode`]: no code, or a blocked one), and
+/// with the setting off, both values must fit the card's maxima.
+///
+/// A wrong code is [`TransportError::OpenPgpResetCodeRejected`] with the
+/// tries left: from `63Cx`, or, for a card that answers `6982`/`6983`
+/// without a count, from a re-read of `C4`. A `6982`/`6983` whose re-read
+/// shows the counter unmoved cost no try, so it isn't a wrong code: it is
+/// the plain APDU error.
 fn unblock_with_reset_code_with(
     tx: &mut Tx,
-    kdf: &pgp::Kdf,
+    cache: &mut Option<pgp::Kdf>,
     code: &[u8],
     new_user: &[u8],
 ) -> Result<(), TransportError> {
     check_min_len(pgp::PinRole::ResetCode, code)?;
     check_min_len(pgp::PinRole::User, new_user)?;
-    if read_pw_status(tx)?.tries_rc == 0 {
+    let kdf = &cached_kdf(cache, tx)?;
+    let status = read_pw_status(tx)?;
+    let before = status.tries_rc;
+    if before == 0 {
         return Err(TransportError::OpenPgpNoResetCode);
     }
+    check_max_len(kdf, pgp::PinRole::ResetCode, code, status.max_rc)?;
+    check_max_len(kdf, pgp::PinRole::User, new_user, status.max_pw1 & 0x7F)?;
     let code = kdf.derive(pgp::PinRole::ResetCode, code);
     let new_user = kdf.derive(pgp::PinRole::User, new_user);
     let apdu = Zeroizing::new(pgp::reset_retry_counter_with_code(&code, &new_user));
@@ -1759,15 +1805,19 @@ fn unblock_with_reset_code_with(
         });
     }
     if sw == SW_SECURITY_NOT_SATISFIED || sw == SW_AUTH_BLOCKED {
-        return Err(match read_pw_status(tx).map(|s| s.tries_rc) {
-            Ok(0) => TransportError::OpenPgpNoResetCode,
-            Ok(n) => TransportError::OpenPgpResetCodeRejected {
-                tries_remaining: Some(n),
-            },
-            Err(_) => TransportError::OpenPgpResetCodeRejected {
-                tries_remaining: None,
-            },
-        });
+        match read_pw_status(tx).map(|s| s.tries_rc) {
+            Ok(n) if n < before => {
+                return Err(TransportError::OpenPgpResetCodeRejected {
+                    tries_remaining: Some(n),
+                })
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(TransportError::OpenPgpResetCodeRejected {
+                    tries_remaining: None,
+                })
+            }
+        }
     }
     Err(apdu_error("openpgp reset retry counter", sw))
 }
@@ -2608,7 +2658,15 @@ mod tests {
 
     /// A bare `C4` reply (PW status bytes) with `rc` reset-code tries left.
     fn pw_status(rc: u8) -> (Vec<u8>, u16) {
-        (vec![0x01, 0x7F, 0x7F, 0x7F, 0x03, rc, 0x03], pgp::SW_OK)
+        c4(0x7F, 0x7F, rc)
+    }
+
+    /// A bare `C4` reply with the PW1 and reset-code maxima given.
+    fn c4(max_pw1: u8, max_rc: u8, rc: u8) -> (Vec<u8>, u16) {
+        (
+            vec![0x01, max_pw1, max_rc, 0x7F, 0x03, rc, 0x03],
+            pgp::SW_OK,
+        )
     }
 
     fn spec_kdf_parsed() -> pgp::Kdf {
@@ -2621,7 +2679,7 @@ mod tests {
         admin: &[u8],
         code: &[u8],
     ) -> Result<(), TransportError> {
-        set_reset_code_with(&mut card.tx(), kdf, admin, code)
+        set_reset_code_with(&mut card.tx(), &mut Some(kdf.clone()), admin, code)
     }
 
     fn clear_rc_on(
@@ -2638,22 +2696,23 @@ mod tests {
         code: &[u8],
         new: &[u8],
     ) -> Result<(), TransportError> {
-        unblock_with_reset_code_with(&mut card.tx(), kdf, code, new)
+        unblock_with_reset_code_with(&mut card.tx(), &mut Some(kdf.clone()), code, new)
     }
 
     #[test]
     fn set_reset_code_verifies_admin_then_puts_d3() {
-        let mut card = ScriptedCard::new(vec![ok(), ok()]);
+        let mut card = ScriptedCard::new(vec![pw_status(0), ok(), ok()]);
         set_rc_on(&mut card, &pgp::Kdf::Off, b"12345678", b"87654321").unwrap();
         assert_eq!(
             card.sent,
             vec![
+                pgp::get_pw_status(),
                 apdu([0x00, 0x20, 0x00, 0x83], b"12345678"),
                 apdu([0x00, 0xDA, 0x00, 0xD3], b"87654321"),
             ]
         );
         // A refused PUT is a labeled APDU error.
-        let mut card = ScriptedCard::new(vec![ok(), (vec![], 0x6A80)]);
+        let mut card = ScriptedCard::new(vec![pw_status(3), ok(), (vec![], 0x6A80)]);
         assert!(matches!(
             set_rc_on(&mut card, &pgp::Kdf::Off, b"12345678", b"87654321"),
             Err(TransportError::Apdu {
@@ -2667,10 +2726,10 @@ mod tests {
     #[test]
     fn set_reset_code_hashes_with_salt_85_when_kdf_on() {
         let kdf = spec_kdf_parsed();
-        let mut card = ScriptedCard::new(vec![ok(), ok()]);
+        let mut card = ScriptedCard::new(vec![pw_status(3), ok(), ok()]);
         set_rc_on(&mut card, &kdf, b"12345678", b"87654321").unwrap();
         assert_eq!(
-            card.sent[0],
+            card.sent[1],
             apdu([0x00, 0x20, 0x00, 0x83], &hexbytes(SPEC_88))
         );
         let derived = kdf.derive(pgp::PinRole::ResetCode, b"87654321");
@@ -2679,7 +2738,7 @@ mod tests {
             derived.as_slice(),
             kdf.derive(pgp::PinRole::User, b"87654321").as_slice()
         );
-        assert_eq!(card.sent[1], apdu([0x00, 0xDA, 0x00, 0xD3], &derived));
+        assert_eq!(card.sent[2], apdu([0x00, 0xDA, 0x00, 0xD3], &derived));
     }
 
     #[test]
@@ -2700,14 +2759,14 @@ mod tests {
 
     #[test]
     fn wrong_admin_pin_on_set_stops_before_put() {
-        let mut card = ScriptedCard::new(vec![(vec![], 0x63C2)]);
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x63C2)]);
         assert!(matches!(
             set_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"87654321"),
             Err(TransportError::OpenPgpPinRejected {
                 tries_remaining: Some(2)
             })
         ));
-        assert_eq!(card.sent.len(), 1);
+        assert_eq!(card.sent.len(), 2);
         // The same for a clear.
         let mut card = ScriptedCard::new(vec![(vec![], 0x63C2)]);
         assert!(matches!(
@@ -2809,11 +2868,30 @@ mod tests {
         ));
         assert_eq!(card.sent.len(), 3);
         assert_eq!(card.sent[2], pgp::get_pw_status());
-        // A re-read of 0: blocked now, said as "no usable reset code".
+        // The last try: a re-read of 0 reads like Nitrokey's 63C0.
         let mut card = ScriptedCard::new(vec![pw_status(1), (vec![], 0x6983), pw_status(0)]);
         assert!(matches!(
             unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
-            Err(TransportError::OpenPgpNoResetCode)
+            Err(TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(0)
+            })
+        ));
+        let mut card = ScriptedCard::new(vec![pw_status(2), (vec![], 0x63C0)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(0)
+            })
+        ));
+        // Finding 3: a 6982 that cost no try isn't a wrong reset code.
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6982), pw_status(3)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::Apdu {
+                label: "openpgp reset retry counter",
+                sw1: 0x69,
+                sw2: 0x82
+            })
         ));
         // A failed re-read leaves the count unknown.
         let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6982), (vec![], 0x6F00)]);
@@ -2845,6 +2923,90 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn set_reset_code_refuses_a_code_over_the_card_maximum() {
+        let too_long = |r: Result<(), TransportError>| {
+            matches!(
+                r,
+                Err(TransportError::OpenPgpPinTooLong {
+                    pin: "reset code",
+                    max: 8
+                })
+            )
+        };
+        // KDF off: only the C4 read goes out.
+        let mut card = ScriptedCard::new(vec![c4(0x7F, 8, 0)]);
+        assert!(too_long(set_rc_on(
+            &mut card,
+            &pgp::Kdf::Off,
+            b"12345678",
+            b"123456789"
+        )));
+        assert_eq!(card.sent, vec![pgp::get_pw_status()]);
+        // At the maximum: fine.
+        let mut card = ScriptedCard::new(vec![c4(0x7F, 8, 0), ok(), ok()]);
+        set_rc_on(&mut card, &pgp::Kdf::Off, b"12345678", b"12345678").unwrap();
+        // A maximum of 0 is unknown, not "nothing fits".
+        let mut card = ScriptedCard::new(vec![c4(0x7F, 0, 0), ok(), ok()]);
+        set_rc_on(&mut card, &pgp::Kdf::Off, b"12345678", b"123456789").unwrap();
+        // KDF on: the card stores a hash, so the typed length doesn't matter.
+        let mut card = ScriptedCard::new(vec![c4(0x7F, 8, 0), ok(), ok()]);
+        set_rc_on(&mut card, &spec_kdf_parsed(), b"12345678", b"123456789").unwrap();
+    }
+
+    #[test]
+    fn unblock_with_reset_code_refuses_values_over_the_card_maximum() {
+        // PW1's format bit (0x80) is masked off: a maximum of 8.
+        let mut card = ScriptedCard::new(vec![c4(0x88, 8, 3)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"123456789", b"654321"),
+            Err(TransportError::OpenPgpPinTooLong {
+                pin: "reset code",
+                max: 8
+            })
+        ));
+        assert_eq!(card.sent, vec![pgp::get_pw_status()]);
+        let mut card = ScriptedCard::new(vec![c4(0x88, 8, 3)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"123456789"),
+            Err(TransportError::OpenPgpPinTooLong {
+                pin: "user PIN",
+                max: 8
+            })
+        ));
+        assert_eq!(card.sent, vec![pgp::get_pw_status()]);
+        // Maxima of 0 are unknown; KDF on sends hashes.
+        let mut card = ScriptedCard::new(vec![c4(0x00, 0, 3), ok()]);
+        unblock_rc_on(&mut card, &pgp::Kdf::Off, b"123456789", b"123456789").unwrap();
+        let mut card = ScriptedCard::new(vec![c4(0x88, 8, 3), ok()]);
+        unblock_rc_on(&mut card, &spec_kdf_parsed(), b"123456789", b"123456789").unwrap();
+    }
+
+    #[test]
+    fn short_values_are_refused_before_the_kdf_read() {
+        // No setting read yet: a too-short value sends nothing at all.
+        let mut card = ScriptedCard::new(vec![]);
+        assert!(matches!(
+            set_reset_code_with(&mut card.tx(), &mut None, b"12345678", b"1234567"),
+            Err(TransportError::OpenPgpPinTooShort { .. })
+        ));
+        assert!(matches!(
+            unblock_with_reset_code_with(&mut card.tx(), &mut None, b"1234567", b"654321"),
+            Err(TransportError::OpenPgpPinTooShort { .. })
+        ));
+        assert!(matches!(
+            unblock_with_reset_code_with(&mut card.tx(), &mut None, b"87654321", b"12345"),
+            Err(TransportError::OpenPgpPinTooShort { .. })
+        ));
+        assert!(card.sent.is_empty());
+        // Long enough: the setting is read first, then kept.
+        let mut card = ScriptedCard::new(vec![ard(false), pw_status(3), ok()]);
+        let mut cache = None;
+        unblock_with_reset_code_with(&mut card.tx(), &mut cache, b"87654321", b"654321").unwrap();
+        assert_eq!(cache, Some(pgp::Kdf::Off));
+        assert_eq!(card.sent[1], pgp::get_pw_status());
     }
 
     #[test]

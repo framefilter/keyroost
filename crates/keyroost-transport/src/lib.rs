@@ -314,8 +314,9 @@ pub enum TransportError {
     /// The admin PIN verified, but the card refused to remove its reset
     /// code (empty `PUT DATA D3`) with status word `sw`.
     OpenPgpResetCodeClearRefused { sw: u16 },
-    /// A PIN longer than the card takes as typed (`C4`'s maximum, format
-    /// bit cleared). `pin` is "user PIN" or "admin PIN". Nothing was sent.
+    /// A PIN longer than the card takes as typed (`C4`'s maximum, PW1's
+    /// format bit cleared). `pin` is "user PIN", "admin PIN" or "reset
+    /// code". No PIN was sent.
     OpenPgpPinTooLong { pin: &'static str, max: usize },
     /// The recovery record of a KDF change couldn't be saved, so the
     /// setting wasn't written.
