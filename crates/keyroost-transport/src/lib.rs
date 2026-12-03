@@ -181,7 +181,8 @@ mod openpgp;
 pub use openpgp::{
     ImportKey, KdfCardState, KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfStep,
     KdfSwitchCheck, KdfSwitchDone, KdfSwitchError, KdfTarget, KeyImport, OpenPgpKdf,
-    OpenPgpSession, OpenPgpStatus, PinBehavior, KDF_MIN_ADMIN_TRIES,
+    OpenPgpSession, OpenPgpStatus, PinBehavior, KDF_MIN_ADMIN_TRIES, KDF_RESET_CODE_GONE,
+    KDF_RESET_CODE_NOTE,
 };
 
 mod gzip;

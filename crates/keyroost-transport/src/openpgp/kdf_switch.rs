@@ -42,13 +42,18 @@ impl KdfTarget {
         }
     }
 
-    /// What the change does, shown before the PINs are asked for.
+    /// What the change does, shown before the PINs are asked for; on a
+    /// card with a reset code (`has_reset_code`), followed by
+    /// [`KDF_RESET_CODE_NOTE`].
     #[must_use]
-    pub fn confirmation(self) -> String {
-        format!(
-            "Turning KDF {} changes how your PINs are sent to this card. Your PINs stay the \
-             same, and the keys on the card stay. Any reset code is removed.",
-            self.word()
+    pub fn confirmation(self, has_reset_code: bool) -> String {
+        with_reset_code_note(
+            format!(
+                "Turning KDF {} changes how your PINs are sent to this card. Your PINs stay \
+                 the same, and the keys on the card stay.",
+                self.word()
+            ),
+            has_reset_code,
         )
     }
 
@@ -61,6 +66,24 @@ impl KdfTarget {
             _ => None,
         }
     }
+}
+
+/// Said before a change on a card with a reset code: after any change of
+/// the KDF setting, the old reset code no longer works (a card that keeps
+/// it still counts its tries), while one set afterward does.
+pub const KDF_RESET_CODE_NOTE: &str =
+    "Your reset code will stop working. You can set a new one afterward.";
+
+/// Said after a change on a card that had a reset code.
+pub const KDF_RESET_CODE_GONE: &str = "Your reset code no longer works; you can set a new one.";
+
+/// `text`, followed by [`KDF_RESET_CODE_NOTE`] when `has_reset_code`.
+fn with_reset_code_note(mut text: String, has_reset_code: bool) -> String {
+    if has_reset_code {
+        text.push(' ');
+        text.push_str(KDF_RESET_CODE_NOTE);
+    }
+    text
 }
 
 /// What a card did to its PINs when the KDF setting was written.
@@ -278,6 +301,9 @@ pub struct KdfSwitchCheck {
     pub tries_pw1: u8,
     /// Admin PIN (PW3) tries left.
     pub tries_pw3: u8,
+    /// The card has a reset code: its tries (`C4`) are above 0. A change
+    /// makes it stop working.
+    pub has_reset_code: bool,
     /// An earlier switch on this card.
     pub pending: KdfPending,
     /// The `F9` value, without an envelope; empty when the card has none.
@@ -368,22 +394,25 @@ impl KdfSwitchCheck {
     /// What the change does, shown before the PINs are asked for: for a
     /// run that finishes an earlier change to `target`, that the PINs
     /// typed now become the card's (neither is checked against the card's
-    /// old one before it is set); else [`KdfTarget::confirmation`].
+    /// old one before it is set); else [`KdfTarget::confirmation`]. On a
+    /// card with a reset code, followed by [`KDF_RESET_CODE_NOTE`].
     #[must_use]
     pub fn confirmation(&self, target: KdfTarget) -> String {
         match &self.pending {
-            KdfPending::Finish(rec) if rec.target == target => {
+            KdfPending::Finish(rec) if rec.target == target => with_reset_code_note(
                 "keyroost will finish the earlier change and set your PINs to the ones you type \
                  now."
-                    .to_string()
-            }
-            _ => target.confirmation(),
+                    .to_string(),
+                self.has_reset_code,
+            ),
+            _ => target.confirmation(self.has_reset_code),
         }
     }
 }
 
-/// A switch that went through: the setting is the one asked for, both
-/// PINs are the ones typed, in the new form, and any reset code is gone.
+/// A switch that went through: the setting is the one asked for, and both
+/// PINs are the ones typed, in the new form. A reset code the card had no
+/// longer works.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfSwitchDone {
@@ -398,6 +427,9 @@ pub struct KdfSwitchDone {
     /// The switch was checked on this card family (see
     /// [`KdfSwitchCheck::tested`]).
     pub tested: bool,
+    /// The card had a reset code (see
+    /// [`KdfSwitchCheck::has_reset_code`]), which no longer works.
+    pub has_reset_code: bool,
 }
 
 impl std::fmt::Display for KdfSwitchDone {
@@ -407,14 +439,15 @@ impl std::fmt::Display for KdfSwitchDone {
             write!(
                 f,
                 "KDF is now {t}. keyroost finished the earlier change; your PINs are the ones \
-                 you just typed, and any reset code was removed."
-            )
+                 you just typed."
+            )?;
         } else {
-            write!(
-                f,
-                "KDF is now {t}. Your PINs are the same, and any reset code was removed."
-            )
+            write!(f, "KDF is now {t}. Your PINs are the same.")?;
         }
+        if self.has_reset_code {
+            write!(f, " {KDF_RESET_CODE_GONE}")?;
+        }
+        Ok(())
     }
 }
 
@@ -493,7 +526,8 @@ pub enum KdfCardState {
         /// The admin PIN is the default, else in the old form.
         admin_default: bool,
     },
-    /// Both PINs are set; the old reset code may still be on the card.
+    /// Both PINs are set; removing the old reset code failed (it no longer
+    /// works).
     ResetCodeLeft,
     /// The setting is written, and a command setting a PIN got no answer:
     /// the card may or may not have run it.
@@ -546,8 +580,8 @@ impl KdfCardState {
                 }
             ),
             KdfCardState::ResetCodeLeft => format!(
-                "KDF is now {t} and both PINs are yours; the old reset code may still be on the \
-                 card, and it no longer works."
+                "KDF is now {t} and both PINs are yours. Your old reset code no longer works, but \
+                 keyroost couldn't remove it from the card."
             ),
             KdfCardState::NoAnswer => format!(
                 "KDF is now {t}, but the card stopped answering partway, so keyroost can't tell \
@@ -732,6 +766,7 @@ fn read_check(tx: &mut Tx, journal: &mut dyn KdfJournal) -> Result<KdfSwitchChec
         yubikey_keys_present: None,
         tries_pw1: ard.pw_status.tries_pw1,
         tries_pw3: ard.pw_status.tries_pw3,
+        has_reset_code: ard.pw_status.tries_rc > 0,
         pending: KdfPending::None,
         current: Vec::new(),
         max_pw1: ard.pw_status.max_pw1 & 0x7F,
@@ -1088,6 +1123,7 @@ fn run_switch(
         pins,
         finished_earlier_change: earlier.is_some(),
         tested: check.tested,
+        has_reset_code: check.has_reset_code,
     })
 }
 

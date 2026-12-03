@@ -1132,7 +1132,8 @@ fn finish_run_confirmation() {
     let mut card = ModelCard::token2().with_kdf(&spec_do(), DEFAULT_USER, DEFAULT_ADMIN);
     let record = on_record(&card);
     let check = check_on(&mut card, &mut MemJournal::holding(record.clone()));
-    assert_eq!(check.pending, KdfPending::Finish(record));
+    assert_eq!(check.pending, KdfPending::Finish(record.clone()));
+    assert!(!check.has_reset_code);
     assert_eq!(
         check.confirmation(KdfTarget::On),
         "keyroost will finish the earlier change and set your PINs to the ones you \
@@ -1141,17 +1142,33 @@ fn finish_run_confirmation() {
     // The opposite change isn't the one being finished.
     assert_eq!(
         check.confirmation(KdfTarget::Off),
-        KdfTarget::Off.confirmation()
+        KdfTarget::Off.confirmation(false)
     );
     let check = check_on(&mut card, &mut MemJournal::default());
     assert_eq!(check.pending, KdfPending::None);
     assert_eq!(
         check.confirmation(KdfTarget::On),
-        KdfTarget::On.confirmation()
+        KdfTarget::On.confirmation(false)
     );
     assert_eq!(
         check.confirmation(KdfTarget::Off),
-        KdfTarget::Off.confirmation()
+        KdfTarget::Off.confirmation(false)
+    );
+
+    // A card with a reset code (its tries above 0): the finish text and
+    // the fresh one both say it stops working.
+    card.tries_rc = MODEL_MAX_TRIES;
+    let check = check_on(&mut card, &mut MemJournal::holding(record));
+    assert!(check.has_reset_code);
+    assert_eq!(
+        check.confirmation(KdfTarget::On),
+        "keyroost will finish the earlier change and set your PINs to the ones you \
+         type now. Your reset code will stop working. You can set a new one afterward."
+    );
+    let check = check_on(&mut card, &mut MemJournal::default());
+    assert_eq!(
+        check.confirmation(KdfTarget::Off),
+        KdfTarget::Off.confirmation(true)
     );
 }
 
@@ -1160,16 +1177,27 @@ fn confirmation_words() {
     assert_eq!(KdfTarget::On.word(), "on");
     assert_eq!(KdfTarget::Off.word(), "off");
     assert_eq!(
-        KdfTarget::On.confirmation(),
+        KdfTarget::On.confirmation(false),
         "Turning KDF on changes how your PINs are sent to this card. Your PINs stay the \
-         same, and the keys on the card stay. Any reset code is removed."
+         same, and the keys on the card stay."
     );
     assert_eq!(
-        KdfTarget::Off.confirmation(),
+        KdfTarget::Off.confirmation(false),
         "Turning KDF off changes how your PINs are sent to this card. Your PINs stay the \
-         same, and the keys on the card stay. Any reset code is removed."
+         same, and the keys on the card stay."
     );
-    // The reset code is "removed" wherever the user reads about it.
+    // The reset code only on a card that has one.
+    assert_eq!(
+        KdfTarget::On.confirmation(true),
+        "Turning KDF on changes how your PINs are sent to this card. Your PINs stay the \
+         same, and the keys on the card stay. Your reset code will stop working. You can set \
+         a new one afterward."
+    );
+    assert_eq!(
+        KDF_RESET_CODE_NOTE,
+        "Your reset code will stop working. You can set a new one afterward."
+    );
+    // The step's words, in an error text: the step keyroost takes.
     assert_eq!(
         KdfStep::ClearResetCode.to_string(),
         "removing the reset code"
@@ -1441,6 +1469,7 @@ fn reset_kind_turns_on_and_sets_the_pins_back() {
             pins: PinBehavior::Reset,
             finished_earlier_change: false,
             tested: true,
+            has_reset_code: false,
         }
     );
     assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
@@ -1489,6 +1518,12 @@ fn kept_kind_turns_on_and_clears_the_reset_code() {
     assert_eq!(done.pins, PinBehavior::Kept);
     assert_eq!(done.target, KdfTarget::On);
     assert!(!done.finished_earlier_change);
+    // The card had a reset code (its tries above 0), so the message says
+    // it no longer works.
+    assert!(done.has_reset_code);
+    assert!(done
+        .to_string()
+        .ends_with(" Your reset code no longer works; you can set a new one."));
     assert_eq!(card.rc, None);
     assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
     assert_eq!((card.tries_pw1, card.tries_pw3), (3, 3));
@@ -2149,8 +2184,8 @@ fn stop_messages_say_where_the_card_is() {
         ),
         (
             S::ResetCodeLeft,
-            "KDF is now off and both PINs are yours; the old reset code may still be on the \
-             card, and it no longer works.",
+            "KDF is now off and both PINs are yours. Your old reset code no longer works, but \
+             keyroost couldn't remove it from the card.",
             true,
         ),
         (
@@ -2198,27 +2233,37 @@ fn stop_messages_say_where_the_card_is() {
 
 #[test]
 fn done_message() {
-    let done = KdfSwitchDone {
-        target: KdfTarget::On,
+    let done = |finished, has_reset_code| KdfSwitchDone {
+        target: if finished {
+            KdfTarget::Off
+        } else {
+            KdfTarget::On
+        },
         pins: PinBehavior::Kept,
-        finished_earlier_change: false,
+        finished_earlier_change: finished,
         tested: true,
+        has_reset_code,
     };
     assert_eq!(
-        done.to_string(),
-        "KDF is now on. Your PINs are the same, and any reset code was removed."
+        done(false, false).to_string(),
+        "KDF is now on. Your PINs are the same."
     );
     // A run that finished an earlier change set the PINs just typed.
-    let done = KdfSwitchDone {
-        target: KdfTarget::Off,
-        pins: PinBehavior::Reset,
-        finished_earlier_change: true,
-        tested: true,
-    };
     assert_eq!(
-        done.to_string(),
+        done(true, false).to_string(),
         "KDF is now off. keyroost finished the earlier change; your PINs are the ones you \
-         just typed, and any reset code was removed."
+         just typed."
+    );
+    // The reset code only when the card had one.
+    assert_eq!(
+        done(false, true).to_string(),
+        "KDF is now on. Your PINs are the same. Your reset code no longer works; you can set a \
+         new one."
+    );
+    assert_eq!(
+        done(true, true).to_string(),
+        "KDF is now off. keyroost finished the earlier change; your PINs are the ones you \
+         just typed. Your reset code no longer works; you can set a new one."
     );
 }
 
@@ -2687,8 +2732,8 @@ fn each_stop_after_the_write_says_where_the_card_is() {
 
 #[test]
 fn a_refused_reset_code_removal_says_removed_not_cleared() {
-    // The step's words reach the user in the error text: they say what
-    // the confirmation says ("Any reset code is removed").
+    // The step's words reach the user in the error text: "removing", the
+    // step keyroost takes, never "clearing".
     let mut card = ModelCard {
         rc: Some(b"resetcode".to_vec()),
         tries_rc: MODEL_MAX_TRIES,
@@ -2941,6 +2986,7 @@ fn finishing_after_the_write_probes_and_sets_the_pins() {
             pins: PinBehavior::Reset,
             finished_earlier_change: true,
             tested: true,
+            has_reset_code: false,
         }
     );
     assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));

@@ -1754,9 +1754,11 @@ enum OpenpgpKdfCmd {
     /// Turn KDF on, keeping your PINs (experimental on card families keyroost hasn't tested).
     ///
     /// KDF means the computer hashes the PIN before sending it, so the card
-    /// never receives or stores the PIN as typed. Keys on the card stay; any
-    /// reset code is removed. Needs the admin PIN (PW3) and the user PIN
-    /// (PW1), and asks first (`--yes` to skip). A run that stops partway says
+    /// never receives or stores the PIN as typed. Keys on the card stay. If
+    /// the card has a reset code (an optional code that unlocks a blocked
+    /// user PIN), it stops working; you can set a new one afterward. Needs
+    /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
+    /// to skip). A run that stops partway says
     /// where it left the card, and running the same command again finishes
     /// the change; that run sets your PINs to the ones you type, so a
     /// terminal asks for each twice.
@@ -1779,9 +1781,11 @@ enum OpenpgpKdfCmd {
     },
     /// Turn KDF off, keeping your PINs (experimental on card families keyroost hasn't tested).
     ///
-    /// The card then receives the PIN as typed. Keys on the card stay; any
-    /// reset code is removed. Needs the admin PIN (PW3) and the user PIN
-    /// (PW1), and asks first (`--yes` to skip). A run that stops partway says
+    /// The card then receives the PIN as typed. Keys on the card stay. If
+    /// the card has a reset code (an optional code that unlocks a blocked
+    /// user PIN), it stops working; you can set a new one afterward. Needs
+    /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
+    /// to skip). A run that stops partway says
     /// where it left the card, and running the same command again finishes
     /// the change; that run sets your PINs to the ones you type, so a
     /// terminal asks for each twice.
@@ -7646,7 +7650,7 @@ fn run_canokey_factory_reset(
         .and_then(|mut s| s.application_id())
         .ok();
     let mut journal = keyroost_resolve::kdf_journal::FileJournal::open_default();
-    if let Some(warning) = forget_kdf_record(&mut journal, pgp_aid.as_deref()) {
+    if let Some(warning) = canokey_kdf_record_warning(&mut journal, pgp_aid.as_deref()) {
         output::warn(&warning);
     }
     Ok(())
@@ -8939,6 +8943,25 @@ fn reset_one_card_applet(
         Err(e) => StepOutcome::Failed(sanitize_terminal(&e.to_string())),
     }
 }
+
+/// After a CanoKey's whole-device reset: [`forget_kdf_record`] with the
+/// OpenPGP AID read after it, or, when it couldn't be read, a warning
+/// that a record may be left (the record's file is named by the AID, so
+/// keyroost can't tell).
+fn canokey_kdf_record_warning(
+    journal: &mut keyroost_resolve::kdf_journal::FileJournal,
+    aid: Option<&[u8]>,
+) -> Option<String> {
+    match aid {
+        Some(aid) => forget_kdf_record(journal, Some(aid)),
+        None => Some(CANOKEY_KDF_RECORD_UNCHECKED.to_string()),
+    }
+}
+
+/// [`canokey_kdf_record_warning`] when the OpenPGP AID couldn't be read.
+const CANOKEY_KDF_RECORD_UNCHECKED: &str = "couldn't check for a KDF recovery record for this \
+                                            card's OpenPGP applet; if one exists, it may need \
+                                            removing before turning KDF on or off";
 
 /// After a reset that wiped the OpenPGP applet with `aid` (read before
 /// it; `None` when it couldn't be): drop the card's KDF recovery record
@@ -19259,7 +19282,8 @@ mod cli_tests {
         // rotate, whose old vault goes only after its entries are checked
         // in the new one, a vault import, which replaces an entry only
         // with a newer copy unless asked, and the OpenPGP KDF switch, which
-        // keeps the keys and the PINs and removes any reset code.
+        // keeps the keys and the PINs (a reset code stops working, and can
+        // be set again).
         let confirms_only = [
             "prog config set",
             "piv cert request",
@@ -24329,13 +24353,21 @@ mod cli_tests {
             "Turn KDF off, keeping your PINs (experimental on card families keyroost hasn't tested)"
         );
         assert!(about(&["openpgp", "kdf"]).starts_with("Turn the card's KDF setting on or off"));
-        // The reset code is "removed" wherever the user reads about it.
+        // The reset code in one plain line: what it is, and that it
+        // stops working and can be set again.
         for w in ["enable", "disable"] {
             let long = find(&["openpgp", "kdf", w])
                 .get_long_about()
                 .map(|a| a.to_string())
                 .unwrap_or_default();
-            assert!(long.contains("any reset code is removed"), "{w}: {long}");
+            assert!(
+                long.contains(
+                    "If the card has a reset code (an optional code that unlocks a blocked \
+                     user PIN), it stops working; you can set a new one afterward."
+                ),
+                "{w}: {long}"
+            );
+            assert!(!long.contains("removed"), "{w}: {long}");
             assert!(!long.contains("cleared"), "{w}: {long}");
         }
         let long = find(&["openpgp", "kdf"])
@@ -24553,6 +24585,16 @@ mod cli_tests {
         assert!(journal.load(&aid).is_some());
         assert_eq!(forget_kdf_record(&mut journal, Some(&aid)), None);
         assert_eq!(journal.load(&aid), None);
+        // After a CanoKey's whole-device reset an unread AID isn't kept
+        // quiet: the user hears a record may be left.
+        assert_eq!(canokey_kdf_record_warning(&mut journal, Some(&aid)), None);
+        assert_eq!(
+            canokey_kdf_record_warning(&mut journal, None).as_deref(),
+            Some(
+                "couldn't check for a KDF recovery record for this card's OpenPGP applet; if \
+                 one exists, it may need removing before turning KDF on or off"
+            )
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

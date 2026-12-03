@@ -2600,25 +2600,36 @@ fn kdf_button_quoted(target: keyroost_transport::KdfTarget) -> String {
     format!("\u{201c}{}\u{201d}", kdf_button(Some(target)).0)
 }
 
-/// What the KDF dialog says the change does, before the PINs are asked for.
-fn kdf_dialog_text(target: keyroost_transport::KdfTarget) -> String {
+/// What the KDF dialog says the change does, before the PINs are asked
+/// for; on a card with a reset code (`has_reset_code`), that it stops
+/// working.
+fn kdf_dialog_text(target: keyroost_transport::KdfTarget, has_reset_code: bool) -> String {
     let what = match target {
         keyroost_transport::KdfTarget::On => {
             "With KDF on, your PINs are hashed on this computer before they reach the card."
         }
         keyroost_transport::KdfTarget::Off => "With KDF off, the card receives your PINs as typed.",
     };
-    format!(
-        "{what} Your PINs stay the same, and the keys on the card are kept. Any reset code is \
-         removed."
-    )
+    let mut text = format!("{what} Your PINs stay the same, and the keys on the card are kept.");
+    if has_reset_code {
+        text.push(' ');
+        text.push_str(keyroost_transport::KDF_RESET_CODE_NOTE);
+    }
+    text
 }
 
 /// The pane's notice after a switch that went through on a card family
-/// keyroost hasn't tested.
-fn kdf_untested_done(target: keyroost_transport::KdfTarget) -> String {
+/// keyroost hasn't tested; on a card that had a reset code
+/// (`has_reset_code`), that it no longer works.
+fn kdf_untested_done(target: keyroost_transport::KdfTarget, has_reset_code: bool) -> String {
+    let reset_code = if has_reset_code {
+        format!(" {}", keyroost_transport::KDF_RESET_CODE_GONE)
+    } else {
+        String::new()
+    };
     format!(
-        "KDF is now {}. Please report the result to help us mark this card as tested.",
+        "KDF is now {}.{reset_code} Please report the result to help us mark this card as \
+         tested.",
         target.word()
     )
 }
@@ -2636,19 +2647,21 @@ fn kdf_form_ready(pgp: &OpenPgpState, finishing: bool) -> bool {
 /// transport's words (`KdfSwitchDone`'s); on a card family keyroost hasn't
 /// tested, a report request: after those words on a run that finished an
 /// earlier change (they say the PINs are the ones just typed), else
-/// [`kdf_untested_done`].
+/// [`kdf_untested_done`], which says itself that a reset code the card
+/// had (`has_reset_code`) no longer works.
 fn kdf_done_notice(
     done: &str,
     target: keyroost_transport::KdfTarget,
     tested: bool,
     finished_earlier_change: bool,
+    has_reset_code: bool,
 ) -> String {
     match (tested, finished_earlier_change) {
         (true, _) => done.to_string(),
         (false, true) => {
             format!("{done} Please report the result to help us mark this card as tested.")
         }
-        (false, false) => kdf_untested_done(target),
+        (false, false) => kdf_untested_done(target, has_reset_code),
     }
 }
 
@@ -2692,7 +2705,7 @@ fn kdf_dialog_view(
         text: if finishing {
             c.confirmation(target)
         } else {
-            kdf_dialog_text(target)
+            kdf_dialog_text(target, c.has_reset_code)
         },
         finishing,
         untested: !c.tested,
@@ -13087,6 +13100,7 @@ impl App {
                                     done.target,
                                     done.tested,
                                     done.finished_earlier_change,
+                                    done.has_reset_code,
                                 ),
                                 report: !done.tested,
                             };
@@ -37331,23 +37345,34 @@ mod tests {
              card responds unexpectedly."
         );
         assert_eq!(
-            kdf_dialog_text(On),
+            kdf_dialog_text(On, false),
             "With KDF on, your PINs are hashed on this computer before they reach the card. \
-             Your PINs stay the same, and the keys on the card are kept. Any reset code is \
-             removed."
+             Your PINs stay the same, and the keys on the card are kept."
         );
         assert_eq!(
-            kdf_dialog_text(Off),
+            kdf_dialog_text(Off, false),
             "With KDF off, the card receives your PINs as typed. Your PINs stay the same, and \
-             the keys on the card are kept. Any reset code is removed."
+             the keys on the card are kept."
+        );
+        // The reset code only on a card that has one.
+        assert_eq!(
+            kdf_dialog_text(On, true),
+            "With KDF on, your PINs are hashed on this computer before they reach the card. \
+             Your PINs stay the same, and the keys on the card are kept. Your reset code will \
+             stop working. You can set a new one afterward."
         );
         assert_eq!(
-            kdf_untested_done(On),
+            kdf_untested_done(On, false),
             "KDF is now on. Please report the result to help us mark this card as tested."
         );
         assert_eq!(
-            kdf_untested_done(Off),
+            kdf_untested_done(Off, false),
             "KDF is now off. Please report the result to help us mark this card as tested."
+        );
+        assert_eq!(
+            kdf_untested_done(On, true),
+            "KDF is now on. Your reset code no longer works; you can set a new one. Please \
+             report the result to help us mark this card as tested."
         );
     }
 
@@ -37425,21 +37450,27 @@ mod tests {
     #[test]
     fn kdf_done_notice_asks_untested_families_for_a_report() {
         use keyroost_transport::KdfTarget::{Off, On};
-        let done = "KDF is now on. Your PINs are the same, and any reset code was removed.";
-        assert_eq!(kdf_done_notice(done, On, true, false), done);
+        let done = "KDF is now on. Your PINs are the same.";
+        assert_eq!(kdf_done_notice(done, On, true, false, false), done);
         assert_eq!(
-            kdf_done_notice(done, On, false, false),
+            kdf_done_notice(done, On, false, false, false),
             "KDF is now on. Please report the result to help us mark this card as tested."
         );
         assert_eq!(
-            kdf_done_notice("KDF is now off.", Off, false, false),
-            kdf_untested_done(Off)
+            kdf_done_notice("KDF is now off.", Off, false, false, false),
+            kdf_untested_done(Off, false)
+        );
+        // A card that had a reset code: an untested family's short line
+        // still says it no longer works.
+        assert_eq!(
+            kdf_done_notice("KDF is now off.", Off, false, false, true),
+            kdf_untested_done(Off, true)
         );
         let finished = "KDF is now on. keyroost finished the earlier change; your PINs are \
-                        the ones you just typed, and any reset code was removed.";
-        assert_eq!(kdf_done_notice(finished, On, true, true), finished);
+                        the ones you just typed.";
+        assert_eq!(kdf_done_notice(finished, On, true, true, false), finished);
         assert_eq!(
-            kdf_done_notice(finished, On, false, true),
+            kdf_done_notice(finished, On, false, true, false),
             format!("{finished} Please report the result to help us mark this card as tested.")
         );
     }
@@ -37475,7 +37506,7 @@ mod tests {
         };
         fill(&mut app);
         let done = KdfSwitched {
-            notice: kdf_untested_done(KdfTarget::On),
+            notice: kdf_untested_done(KdfTarget::On, false),
             report: true,
         };
         App::apply_kdf_switch(
@@ -37495,7 +37526,7 @@ mod tests {
             .is_some_and(|n| n.starts_with("The card couldn't be read again: ")));
         assert_eq!(
             app.openpgp.notice.as_deref(),
-            Some(kdf_untested_done(KdfTarget::On).as_str())
+            Some(kdf_untested_done(KdfTarget::On, false).as_str())
         );
         assert!(app.openpgp.kdf_check.is_none());
 
