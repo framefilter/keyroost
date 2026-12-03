@@ -2632,15 +2632,28 @@ fn kdf_button_quoted(target: keyroost_transport::KdfTarget) -> String {
 }
 
 /// The app's pointer to a new reset code after a KDF switch ended the old
-/// one: the button's name, quoted.
-const KDF_RESET_CODE_SET: &str = "\u{201c}Set reset code\u{201d}";
+/// one: the PINs row, not a button (a YubiKey keeps its reset-code counter,
+/// so there the button reads "Change reset code").
+const KDF_RESET_CODE_SET: &str = "in the PINs row";
+
+/// The transport's done message, with the pointer to the PINs row where the
+/// card had a reset code.
+fn kdf_done_text(text: String, has_reset_code: bool) -> String {
+    match text.strip_suffix(keyroost_transport::KDF_RESET_CODE_GONE) {
+        Some(head) if has_reset_code => format!(
+            "{head}{}; set a new one {KDF_RESET_CODE_SET}.",
+            keyroost_transport::KDF_RESET_CODE_GONE.trim_end_matches('.')
+        ),
+        _ => text,
+    }
+}
 
 /// The transport's confirmation, and on a card with a reset code (it ends
 /// with the note that it stops working) where to set a new one.
 fn kdf_gui_confirmation(mut text: String, has_reset_code: bool) -> String {
     if has_reset_code {
         text.push_str(&format!(
-            " You can set a new one afterward with {KDF_RESET_CODE_SET}."
+            " You can set a new one afterward {KDF_RESET_CODE_SET}."
         ));
     }
     text
@@ -2670,7 +2683,7 @@ fn kdf_dialog_text(target: keyroost_transport::KdfTarget, has_reset_code: bool) 
 fn kdf_untested_done(target: keyroost_transport::KdfTarget, has_reset_code: bool) -> String {
     let reset_code = if has_reset_code {
         format!(
-            " {}; set a new one with {KDF_RESET_CODE_SET}.",
+            " {}; set a new one {KDF_RESET_CODE_SET}.",
             keyroost_transport::KDF_RESET_CODE_GONE.trim_end_matches('.')
         )
     } else {
@@ -2813,7 +2826,7 @@ fn gui_kdf_error_text(e: &keyroost_transport::KdfSwitchError) -> String {
         KdfSwitchError::Stopped { target, state, .. } => {
             let mut line = sentence(e);
             if *state == KdfCardState::ResetCodeLeft {
-                line.push_str(&format!(" Set a new one with {KDF_RESET_CODE_SET}."));
+                line.push_str(&format!(" Set a new one {KDF_RESET_CODE_SET}."));
             }
             if state.can_finish() {
                 line.push_str(&format!(
@@ -13306,7 +13319,7 @@ impl App {
                         Ok(done) => {
                             let switched = KdfSwitched {
                                 notice: kdf_done_notice(
-                                    &done.message(Some(KDF_RESET_CODE_SET)),
+                                    &kdf_done_text(done.message(None), done.has_reset_code),
                                     done.target,
                                     done.tested,
                                     done.finished_earlier_change,
@@ -26854,6 +26867,7 @@ impl App {
                             let off_hover = unblock_reset_code_off_hover(
                                 self.openpgp.loaded && self.openpgp.status.is_some(),
                             );
+                            let choice_before = self.openpgp.unblock_with;
                             if !rc_usable {
                                 self.openpgp.unblock_with = UnblockWith::AdminPin;
                             }
@@ -26876,6 +26890,7 @@ impl App {
                                     r.on_disabled_hover_text(why);
                                 }
                             });
+                            self.openpgp_unblock_choice_changed(choice_before);
                             ui.add_space(4.0);
                             let with = self.openpgp.unblock_with;
                             match with {
@@ -28702,6 +28717,16 @@ impl App {
     /// first so a PIN typed for a previous flow can't ride along. `tries_rc`:
     /// the card's reset-code counter, which titles the set dialog and picks
     /// the unblock dialog's starting choice.
+    /// The unblock dialog's choice moved off `before`: the last try's error
+    /// belonged to the other code, so it goes.
+    fn openpgp_unblock_choice_changed(&mut self, before: UnblockWith) {
+        if self.openpgp.unblock_with != before {
+            if let Some(m) = self.openpgp.cred_modal.as_mut() {
+                m.result = None;
+            }
+        }
+    }
+
     fn open_openpgp_modal(&mut self, kind: OpenPgpCredKind, tries_rc: u8) {
         self.openpgp.wipe_secrets();
         self.openpgp.error = None;
@@ -37937,7 +37962,7 @@ mod tests {
             kdf_dialog_text(On, true),
             "With KDF on, your PINs are hashed on this computer before they reach the card. \
              Your PINs stay the same, and the keys on the card are kept. Your reset code will \
-             stop working. You can set a new one afterward with \u{201c}Set reset code\u{201d}."
+             stop working. You can set a new one afterward in the PINs row."
         );
         assert_eq!(
             kdf_untested_done(On, false),
@@ -37949,8 +37974,8 @@ mod tests {
         );
         assert_eq!(
             kdf_untested_done(On, true),
-            "KDF is now on. Your reset code no longer works; set a new one with \u{201c}Set \
-             reset code\u{201d}. Please report the result to help us mark this card as tested."
+            "KDF is now on. Your reset code no longer works; set a new one in the PINs row. \
+             Please report the result to help us mark this card as tested."
         );
     }
 
@@ -38030,7 +38055,7 @@ mod tests {
         let base = KdfTarget::On.confirmation(true);
         assert_eq!(
             kdf_gui_confirmation(base.clone(), true),
-            format!("{base} You can set a new one afterward with \u{201c}Set reset code\u{201d}.")
+            format!("{base} You can set a new one afterward in the PINs row.")
         );
         let plain = KdfTarget::On.confirmation(false);
         assert_eq!(kdf_gui_confirmation(plain.clone(), false), plain);
@@ -38043,11 +38068,24 @@ mod tests {
         assert!(
             gui_kdf_error_text(&e).contains(
                 "Your old reset code no longer works, but keyroost couldn't remove it from \
-                 the card. Set a new one with \u{201c}Set reset code\u{201d}."
+                 the card. Set a new one in the PINs row."
             ),
             "{}",
             gui_kdf_error_text(&e)
         );
+    }
+
+    /// The done message points at the PINs row where the card had a reset code.
+    #[test]
+    fn kdf_done_text_points_at_the_pins_row() {
+        let with = "KDF is now on. Your PINs are the same. Your reset code no longer works.";
+        assert_eq!(
+            kdf_done_text(with.to_string(), true),
+            "KDF is now on. Your PINs are the same. Your reset code no longer works; set a \
+             new one in the PINs row."
+        );
+        let none = "KDF is now on. Your PINs are the same.";
+        assert_eq!(kdf_done_text(none.to_string(), false), none);
     }
 
     /// The pane's notice after a switch: the transport's words on a tested
@@ -38209,6 +38247,25 @@ mod tests {
         app.openpgp_cred_modal_close();
         app.open_openpgp_modal(OpenPgpCredKind::UnblockUserPin, 0);
         assert_eq!(app.openpgp.unblock_with, UnblockWith::AdminPin);
+    }
+
+    /// Switching the unblock choice drops the old try's error, so it can't
+    /// read as the other code's; the same choice keeps it.
+    #[test]
+    fn unblock_choice_change_clears_the_error() {
+        let mut app = App::default();
+        app.open_openpgp_modal(OpenPgpCredKind::UnblockUserPin, 3);
+        let failed = || {
+            Some(Err(
+                "OpenPGP PIN rejected; 2 attempt(s) remaining".to_string()
+            ))
+        };
+        app.openpgp.cred_modal.as_mut().unwrap().result = failed();
+        app.openpgp_unblock_choice_changed(UnblockWith::ResetCode);
+        assert_eq!(app.openpgp.cred_modal.as_ref().unwrap().result, failed());
+        app.openpgp.unblock_with = UnblockWith::AdminPin;
+        app.openpgp_unblock_choice_changed(UnblockWith::ResetCode);
+        assert_eq!(app.openpgp.cred_modal.as_ref().unwrap().result, None);
     }
 
     /// The status line's reset-code words, as designed: the count (singular
