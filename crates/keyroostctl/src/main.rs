@@ -1739,8 +1739,8 @@ enum OpenpgpPinCmd {
     /// --reset-code (after too many wrong user PINs).
     ///
     /// Recovers a card whose user PIN is blocked without a factory reset.
-    /// Each PIN comes from an environment variable, stdin (the admin PIN or
-    /// the reset code on the first line, the new user PIN on the second)
+    /// Each secret comes from an environment variable, stdin (the admin PIN
+    /// or the reset code on the first line, the new user PIN on the second)
     /// or, with neither, a hidden prompt — never argv.
     Unblock {
         /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
@@ -11266,6 +11266,7 @@ const RESET_CODE_CLEAR_QUESTION: &str = "Remove this card's reset code? The user
 fn reset_code_text(tries_rc: u8) -> String {
     match tries_rc {
         0 => "none, or blocked after too many wrong tries".to_string(),
+        1 => "set (1 retry left)".to_string(),
         n => format!("set ({n} retries left)"),
     }
 }
@@ -11291,6 +11292,9 @@ fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::e
               admin PIN instead (`keyroostctl openpgp pin unblock`)."
             .to_string(),
         E::OpenPgpResetCodeRejected {
+            tries_remaining: Some(1),
+        } => "Wrong reset code (1 try left).".to_string(),
+        E::OpenPgpResetCodeRejected {
             tries_remaining: Some(n),
         } => format!("Wrong reset code ({n} tries left)."),
         E::OpenPgpResetCodeRejected {
@@ -11309,6 +11313,13 @@ fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::e
         other => return other.into(),
     };
     text.into()
+}
+
+/// What `openpgp pin unblock --reset-code` refuses with, before asking for
+/// any secret, when the card's reset-code counter is 0.
+fn reset_code_unblock_refusal(tries_rc: u8) -> Option<Box<dyn std::error::Error>> {
+    (tries_rc == 0)
+        .then(|| reset_code_cli_error(keyroost_transport::TransportError::OpenPgpNoResetCode))
 }
 
 /// `openpgp reset-code set|clear`.
@@ -11788,20 +11799,29 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
             let mut sec = Secrets::real();
             let pair = pair_of(pgp_secret_pair(cmd))?;
             pair.check(&sec)?;
-            let name = crate::target::reader_for(Need::OpenPgp, reader.as_deref())?;
-            // The admin PIN, or the reset code with --reset-code.
-            let (first, new) = pair.read_text(&mut sec)?;
-            reverify_if_prompted(&sec, Need::OpenPgp, reader.as_deref())?;
-            let mut session = open_openpgp_at(&name, debug)?;
             if reset_code.is_some() {
+                let dev = crate::target::select(Need::OpenPgp, reader.as_deref(), None)?;
+                let mut session = open_openpgp_at(&crate::target::reader_of(&dev)?, debug)?;
+                // Most cards have no reset code: read the counter before
+                // asking for the code and the new PIN.
+                if let Some(e) = reset_code_unblock_refusal(session.status()?.tries_rc) {
+                    return Err(e);
+                }
+                // The session stays open while the secrets are read, which
+                // ties it to the card the counter came from.
+                let (code, new) = pair.read_text(&mut sec)?;
                 session
-                    .unblock_with_reset_code(first.as_bytes(), new.as_bytes())
+                    .unblock_with_reset_code(code.as_bytes(), new.as_bytes())
                     .map_err(reset_code_cli_error)?;
             } else {
+                let name = crate::target::reader_for(Need::OpenPgp, reader.as_deref())?;
+                let (admin, new) = pair.read_text(&mut sec)?;
+                reverify_if_prompted(&sec, Need::OpenPgp, reader.as_deref())?;
+                let mut session = open_openpgp_at(&name, debug)?;
                 // reset_retry_counter verifies PW3 internally, then RESET
                 // RETRY COUNTER sets the new user PIN — don't double-verify
                 // here.
-                session.reset_retry_counter(first.as_bytes(), new.as_bytes())?;
+                session.reset_retry_counter(admin.as_bytes(), new.as_bytes())?;
             }
             outln!("User PIN (PW1) unblocked and reset.");
         }
@@ -25151,6 +25171,7 @@ mod cli_tests {
     #[test]
     fn info_reset_code_line() {
         assert_eq!(reset_code_text(3), "set (3 retries left)");
+        assert_eq!(reset_code_text(1), "set (1 retry left)");
         assert_eq!(
             reset_code_text(0),
             "none, or blocked after too many wrong tries"
@@ -25170,6 +25191,12 @@ mod cli_tests {
                 tries_remaining: Some(2)
             }),
             "Wrong reset code (2 tries left)."
+        );
+        assert_eq!(
+            text(E::OpenPgpResetCodeRejected {
+                tries_remaining: Some(1)
+            }),
+            "Wrong reset code (1 try left)."
         );
         assert_eq!(
             text(E::OpenPgpResetCodeRejected {
@@ -25222,6 +25249,39 @@ mod cli_tests {
         );
         assert_eq!(reset_code_clear_note(1), None);
         assert_eq!(reset_code_clear_note(3), None);
+    }
+
+    /// `pin unblock --reset-code` on a card whose reset-code counter is 0
+    /// is refused after reading the counter, before any secret is asked
+    /// for, with the transport refusal's words.
+    #[test]
+    fn unblock_with_zero_counter_is_refused_before_the_secrets() {
+        let want = reset_code_cli_error(keyroost_transport::TransportError::OpenPgpNoResetCode)
+            .to_string();
+        assert_eq!(
+            reset_code_unblock_refusal(0).map(|e| e.to_string()),
+            Some(want)
+        );
+        assert!(reset_code_unblock_refusal(1).is_none());
+        assert!(reset_code_unblock_refusal(3).is_none());
+    }
+
+    /// The unblock long help calls what it reads "secrets": the reset code
+    /// isn't a PIN.
+    #[test]
+    fn unblock_long_help_says_each_secret() {
+        let long = find(&["openpgp", "pin", "unblock"])
+            .get_long_about()
+            .map(|a| a.to_string())
+            .unwrap_or_default();
+        assert!(
+            long.contains(
+                "Each secret comes from an environment variable, stdin (the admin PIN or the \
+                 reset code on the first line, the new user PIN on the second)"
+            ),
+            "{long}"
+        );
+        assert!(!long.contains("Each PIN"), "{long}");
     }
 
     #[test]

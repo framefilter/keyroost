@@ -3020,6 +3020,13 @@ mod tests {
         );
         assert_eq!(
             TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(1)
+            }
+            .to_string(),
+            "wrong reset code (1 try left)"
+        );
+        assert_eq!(
+            TransportError::OpenPgpResetCodeRejected {
                 tries_remaining: None
             }
             .to_string(),

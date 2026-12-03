@@ -699,6 +699,9 @@ impl fmt::Display for TransportError {
                 write!(f, "OpenPGP {pin} must be at least {min} characters")
             }
             TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(1),
+            } => write!(f, "wrong reset code (1 try left)"),
+            TransportError::OpenPgpResetCodeRejected {
                 tries_remaining: Some(n),
             } => write!(f, "wrong reset code ({n} tries left)"),
             TransportError::OpenPgpResetCodeRejected {
