@@ -7644,13 +7644,12 @@ fn run_canokey_factory_reset(
     // The OpenPGP applet's AID, read once the reset is done (before it the
     // Admin session holds the card, and a declined reset sends nothing
     // more), so the KDF recovery record of the applet it wiped can be
-    // dropped; best effort (no applet, or no answer: none).
+    // dropped; best effort (see `canokey_kdf_record_warning`).
     drop(admin);
     let pgp_aid = keyroost_transport::OpenPgpSession::open_traced(&reader, debug)
-        .and_then(|mut s| s.application_id())
-        .ok();
+        .and_then(|mut s| s.application_id());
     let mut journal = keyroost_resolve::kdf_journal::FileJournal::open_default();
-    if let Some(warning) = canokey_kdf_record_warning(&mut journal, pgp_aid.as_deref()) {
+    if let Some(warning) = canokey_kdf_record_warning(&mut journal, &pgp_aid) {
         output::warn(&warning);
     }
     Ok(())
@@ -8945,16 +8944,18 @@ fn reset_one_card_applet(
 }
 
 /// After a CanoKey's whole-device reset: [`forget_kdf_record`] with the
-/// OpenPGP AID read after it, or, when it couldn't be read, a warning
-/// that a record may be left (the record's file is named by the AID, so
-/// keyroost can't tell).
+/// OpenPGP AID read after it. A key with its OpenPGP applet turned off
+/// has no record to drop, so nothing is said; any other failed read is a
+/// warning that a record may be left (the record's file is named by the
+/// AID, so keyroost can't tell).
 fn canokey_kdf_record_warning(
     journal: &mut keyroost_resolve::kdf_journal::FileJournal,
-    aid: Option<&[u8]>,
+    aid: &Result<Vec<u8>, TransportError>,
 ) -> Option<String> {
     match aid {
-        Some(aid) => forget_kdf_record(journal, Some(aid)),
-        None => Some(CANOKEY_KDF_RECORD_UNCHECKED.to_string()),
+        Ok(aid) => forget_kdf_record(journal, Some(aid)),
+        Err(TransportError::NoOpenPgpApplet) => None,
+        Err(_) => Some(CANOKEY_KDF_RECORD_UNCHECKED.to_string()),
     }
 }
 
@@ -24587,13 +24588,25 @@ mod cli_tests {
         assert_eq!(journal.load(&aid), None);
         // After a CanoKey's whole-device reset an unread AID isn't kept
         // quiet: the user hears a record may be left.
-        assert_eq!(canokey_kdf_record_warning(&mut journal, Some(&aid)), None);
+        assert_eq!(canokey_kdf_record_warning(&mut journal, &Ok(aid)), None);
         assert_eq!(
-            canokey_kdf_record_warning(&mut journal, None).as_deref(),
+            canokey_kdf_record_warning(
+                &mut journal,
+                &Err(TransportError::OpenPgpPinTooLong {
+                    pin: "user",
+                    max: 1
+                })
+            )
+            .as_deref(),
             Some(
                 "couldn't check for a KDF recovery record for this card's OpenPGP applet; if \
                  one exists, it may need removing before turning KDF on or off"
             )
+        );
+        // No OpenPGP applet (turned off): no record to check, no warning.
+        assert_eq!(
+            canokey_kdf_record_warning(&mut journal, &Err(TransportError::NoOpenPgpApplet)),
+            None
         );
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -5,5 +5,6 @@
   the card is. Running the same command again finishes a change that was
   interrupted. If the card has a reset code (an optional code that unlocks a
   blocked user PIN), it stops working and can be set again afterward. A
-  YubiKey only allows the change with no keys on it. Checked on a YubiKey 5.7, a Nitrokey 3 and a Token2
-  PIN+; other cards are marked Experimental. ([#NNN])
+  YubiKey only allows the change with no keys on it. Checked on a YubiKey
+  5.7, a Nitrokey 3 and a Token2 PIN+; other cards are marked Experimental.
+  ([#NNN])
