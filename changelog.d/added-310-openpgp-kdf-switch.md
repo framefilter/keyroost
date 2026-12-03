@@ -7,4 +7,4 @@
   blocked user PIN), it stops working and can be set again afterward. A
   YubiKey only allows the change with no keys on it. Checked on a YubiKey
   5.7, a Nitrokey 3 and a Token2 PIN+; other cards are marked Experimental.
-  ([#NNN])
+  ([#310])
