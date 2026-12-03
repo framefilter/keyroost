@@ -1561,6 +1561,16 @@ enum OpenpgpCmd {
         #[command(subcommand)]
         cmd: OpenpgpPinCmd,
     },
+    /// Set or clear the reset code (an optional code that unblocks a blocked user PIN).
+    ///
+    /// A reset code lets someone unblock their user PIN without the admin
+    /// PIN, for example when IT keeps the admin PIN. Setting or clearing one
+    /// needs the admin PIN. Turning KDF on or off ends a reset code; set a
+    /// new one afterward.
+    ResetCode {
+        #[command(subcommand)]
+        cmd: OpenpgpResetCodeCmd,
+    },
     /// Turn the card's KDF setting on or off.
     ///
     /// KDF means the computer hashes the PIN before sending it, so the card
@@ -1725,24 +1735,64 @@ enum OpenpgpPinCmd {
         #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
         reader: Option<String>,
     },
-    /// Set a new user PIN using the admin PIN (after too many wrong user PINs).
+    /// Set a new user PIN using the admin PIN, or the reset code with
+    /// --reset-code (after too many wrong user PINs).
     ///
     /// Recovers a card whose user PIN is blocked without a factory reset.
-    /// Each PIN comes from an environment variable, stdin (the admin PIN on
-    /// the first line, the new user PIN on the second) or, with neither, a
-    /// hidden prompt — never argv.
+    /// Each PIN comes from an environment variable, stdin (the admin PIN or
+    /// the reset code on the first line, the new user PIN on the second)
+    /// or, with neither, a hidden prompt — never argv.
     Unblock {
         /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
         /// reads one line (first line; hidden when typed at a terminal). With
         /// neither, a terminal asks.
         #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
         admin_pin: Option<SecretSource>,
+        /// Unblock with the reset code instead of the admin PIN: env:NAME
+        /// reads that environment variable, stdin reads one line (first
+        /// line; hidden when typed at a terminal).
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true, conflicts_with = "admin_pin")]
+        reset_code: Option<SecretSource>,
         /// The new user PIN (PW1): env:NAME reads that environment variable,
-        /// stdin reads one line (second line when --admin-pin stdin is also
-        /// given; hidden when typed at a terminal). With neither, a terminal
-        /// asks.
+        /// stdin reads one line (second line when --admin-pin stdin or
+        /// --reset-code stdin is also given; hidden when typed at a
+        /// terminal). With neither, a terminal asks.
         #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
         new_pin: Option<SecretSource>,
+        #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
+        reader: Option<String>,
+    },
+}
+
+/// `openpgp reset-code`: the code that unblocks a blocked user PIN.
+#[derive(Subcommand)]
+enum OpenpgpResetCodeCmd {
+    /// Set the reset code, replacing any the card has (needs the admin PIN).
+    Set {
+        /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
+        /// reads one line (first line; hidden when typed at a terminal). With
+        /// neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        admin_pin: Option<SecretSource>,
+        /// The new reset code (at least 8 characters): env:NAME reads that
+        /// environment variable, stdin reads one line (second line when
+        /// --admin-pin stdin is also given; hidden when typed at a
+        /// terminal). With neither, a terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        reset_code: Option<SecretSource>,
+        #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
+        reader: Option<String>,
+    },
+    /// Remove the reset code (needs the admin PIN). Asks first (`--yes` to skip).
+    Clear {
+        /// Confirm without asking (required when not run from a terminal).
+        #[arg(long, short = 'y')]
+        yes: bool,
+        /// The admin PIN (PW3): env:NAME reads that environment variable, stdin
+        /// reads one line (hidden when typed at a terminal). With neither, a
+        /// terminal asks.
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true)]
+        admin_pin: Option<SecretSource>,
         #[arg(long, value_name = "SUBSTR", help = READER_HELP)]
         reader: Option<String>,
     },
@@ -11199,6 +11249,121 @@ fn run_openpgp_kdf(cmd: &OpenpgpKdfCmd, debug: bool) -> Result<(), Box<dyn std::
     }
 }
 
+const PGP_RESET_CODE: Spec = Spec::current("reset code", "reset-code");
+const PGP_NEW_RESET_CODE: Spec = Spec::new_secret("new reset code", "reset-code");
+
+/// `openpgp reset-code set`'s result line.
+const RESET_CODE_SET_DONE: &str = "Reset code set.";
+/// `openpgp reset-code clear`'s result line.
+const RESET_CODE_CLEARED: &str = "Reset code removed.";
+/// `openpgp reset-code clear`'s question, before the admin PIN.
+const RESET_CODE_CLEAR_QUESTION: &str = "Remove this card's reset code? The user PIN can then \
+                                         only be unblocked with the admin PIN.";
+
+/// The value of the `openpgp info` "Reset code" line, from the reset
+/// code's retry counter: 0 reads the same on a card with no reset code
+/// and on one whose code is blocked.
+fn reset_code_text(tries_rc: u8) -> String {
+    match tries_rc {
+        0 => "none, or blocked after too many wrong tries".to_string(),
+        n => format!("set ({n} retries left)"),
+    }
+}
+
+/// What `openpgp reset-code clear` says instead of asking, when the card's
+/// reset-code counter is 0: there is nothing usable to remove, so no admin
+/// PIN is asked and nothing is sent.
+fn reset_code_clear_note(tries_rc: u8) -> Option<&'static str> {
+    (tries_rc == 0).then_some(
+        "This card has no reset code, or it's blocked after too many wrong tries; nothing was \
+         changed.",
+    )
+}
+
+/// A reset-code error in the CLI's words, naming the command that gets
+/// past it; any other error as the transport says it.
+fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::error::Error> {
+    use keyroost_transport::TransportError as E;
+    let text = match e {
+        E::OpenPgpResetCodeRejected {
+            tries_remaining: Some(0),
+        } => "Wrong reset code. It's now blocked after too many wrong tries; unblock with the \
+              admin PIN instead (`keyroostctl openpgp pin unblock`)."
+            .to_string(),
+        E::OpenPgpResetCodeRejected {
+            tries_remaining: Some(n),
+        } => format!("Wrong reset code ({n} tries left)."),
+        E::OpenPgpResetCodeRejected {
+            tries_remaining: None,
+        } => "Wrong reset code.".to_string(),
+        E::OpenPgpNoResetCode => "This card has no reset code, or it's blocked after too many \
+                                  wrong tries. Unblock with the admin PIN instead \
+                                  (`keyroostctl openpgp pin unblock`)."
+            .to_string(),
+        E::OpenPgpResetCodeClearRefused { .. } => {
+            "This card doesn't allow removing its reset code. You can replace it with \
+             `keyroostctl openpgp reset-code set`, or remove it with an OpenPGP factory reset \
+             (`keyroostctl openpgp reset`), which also deletes the keys on the card."
+                .to_string()
+        }
+        other => return other.into(),
+    };
+    text.into()
+}
+
+/// `openpgp reset-code set|clear`.
+fn run_openpgp_reset_code(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let OpenpgpCmd::ResetCode { cmd: rc } = cmd else {
+        return Err("internal error: not a reset-code command".into());
+    };
+    match rc {
+        OpenpgpResetCodeCmd::Set { reader, .. } => {
+            let mut sec = Secrets::real();
+            let pair = pair_of(pgp_secret_pair(cmd))?;
+            pair.check(&sec)?;
+            let name = crate::target::reader_for(Need::OpenPgp, reader.as_deref())?;
+            let (admin, code) = pair.read_text(&mut sec)?;
+            reverify_if_prompted(&sec, Need::OpenPgp, reader.as_deref())?;
+            let mut session = open_openpgp_at(&name, debug)?;
+            session
+                .set_reset_code(admin.as_bytes(), code.as_bytes())
+                .map_err(reset_code_cli_error)?;
+            outln!("{RESET_CODE_SET_DONE}");
+        }
+        OpenpgpResetCodeCmd::Clear {
+            yes,
+            admin_pin,
+            reader,
+        } => {
+            let mut sec = Secrets::real();
+            let src = Source::from_flag(admin_pin.as_ref());
+            sec.check(&PGP_ADMIN_PIN, src)?;
+            let dev = crate::target::select(Need::OpenPgp, reader.as_deref(), None)?;
+            let mut session = open_openpgp_at(&crate::target::reader_of(&dev)?, debug)?;
+            // A counter of 0 leaves nothing usable to remove: say so
+            // without asking for the admin PIN.
+            if let Some(note) = reset_code_clear_note(session.status()?.tries_rc) {
+                errln!("{note}");
+                return Ok(());
+            }
+            // The session stays open across the question and the PIN,
+            // which ties it to the card the user saw (as `openpgp kdf`).
+            crate::prompt::confirm_statement_then_read(
+                &dev,
+                *yes,
+                |_| RESET_CODE_CLEAR_QUESTION.to_string(),
+                "remove the OpenPGP reset code",
+            )?;
+            let admin = sec.read(&PGP_ADMIN_PIN, src)?;
+            session
+                .clear_reset_code(admin.as_bytes())
+                .map_err(reset_code_cli_error)?;
+            outln!("{RESET_CODE_CLEARED}");
+        }
+    }
+    Ok(())
+}
+
 fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         OpenpgpCmd::Info { reader } => {
@@ -11269,6 +11434,7 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
                 status.tries_rc,
                 status.tries_pw3
             );
+            outln!("Reset code:     {}", reset_code_text(status.tries_rc));
             outln!("KDF:            {}", kdf_text(status.kdf.as_ref()));
             match status.signature_count {
                 Some(n) => outln!("Signatures:     {}", n),
@@ -11615,20 +11781,31 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
             }
         }
         OpenpgpCmd::Pin {
-            cmd: OpenpgpPinCmd::Unblock { reader, .. },
+            cmd: OpenpgpPinCmd::Unblock {
+                reset_code, reader, ..
+            },
         } => {
             let mut sec = Secrets::real();
             let pair = pair_of(pgp_secret_pair(cmd))?;
             pair.check(&sec)?;
             let name = crate::target::reader_for(Need::OpenPgp, reader.as_deref())?;
-            let (admin, new) = pair.read_text(&mut sec)?;
+            // The admin PIN, or the reset code with --reset-code.
+            let (first, new) = pair.read_text(&mut sec)?;
             reverify_if_prompted(&sec, Need::OpenPgp, reader.as_deref())?;
             let mut session = open_openpgp_at(&name, debug)?;
-            // reset_retry_counter verifies PW3 internally, then RESET RETRY
-            // COUNTER sets the new user PIN — don't double-verify here.
-            session.reset_retry_counter(admin.as_bytes(), new.as_bytes())?;
+            if reset_code.is_some() {
+                session
+                    .unblock_with_reset_code(first.as_bytes(), new.as_bytes())
+                    .map_err(reset_code_cli_error)?;
+            } else {
+                // reset_retry_counter verifies PW3 internally, then RESET
+                // RETRY COUNTER sets the new user PIN — don't double-verify
+                // here.
+                session.reset_retry_counter(first.as_bytes(), new.as_bytes())?;
+            }
             outln!("User PIN (PW1) unblocked and reset.");
         }
+        OpenpgpCmd::ResetCode { .. } => run_openpgp_reset_code(cmd, debug)?,
         OpenpgpCmd::Kdf { cmd } => run_openpgp_kdf(cmd, debug)?,
     }
     Ok(())
@@ -14272,10 +14449,28 @@ fn pgp_secret_pair(cmd: &OpenpgpCmd) -> Option<SecretPair<'_>> {
             }
         },
         OpenpgpCmd::Pin {
-            cmd: OpenpgpPinCmd::Unblock {
-                admin_pin, new_pin, ..
-            },
-        } => secret_pair((&PGP_ADMIN_PIN, admin_pin), (&PGP_NEW_USER_PIN, new_pin)),
+            cmd:
+                OpenpgpPinCmd::Unblock {
+                    admin_pin,
+                    reset_code,
+                    new_pin,
+                    ..
+                },
+        } => match reset_code {
+            Some(_) => secret_pair((&PGP_RESET_CODE, reset_code), (&PGP_NEW_USER_PIN, new_pin)),
+            None => secret_pair((&PGP_ADMIN_PIN, admin_pin), (&PGP_NEW_USER_PIN, new_pin)),
+        },
+        OpenpgpCmd::ResetCode {
+            cmd:
+                OpenpgpResetCodeCmd::Set {
+                    admin_pin,
+                    reset_code,
+                    ..
+                },
+        } => secret_pair(
+            (&PGP_ADMIN_PIN, admin_pin),
+            (&PGP_NEW_RESET_CODE, reset_code),
+        ),
         // The pair a fresh run reads; a run finishing an earlier change
         // reads the same flags, asked twice at a prompt.
         OpenpgpCmd::Kdf { cmd } => kdf_secret_pair(cmd, false),
@@ -19282,9 +19477,10 @@ mod cli_tests {
         // code imports, which replace a code only with `--replace`, a vault
         // rotate, whose old vault goes only after its entries are checked
         // in the new one, a vault import, which replaces an entry only
-        // with a newer copy unless asked, and the OpenPGP KDF switch, which
+        // with a newer copy unless asked, the OpenPGP KDF switch, which
         // keeps the keys and the PINs (a reset code stops working, and can
-        // be set again).
+        // be set again), and removing the reset code, which can be set
+        // again with the admin PIN.
         let confirms_only = [
             "prog config set",
             "piv cert request",
@@ -19297,6 +19493,7 @@ mod cli_tests {
             "fido vault import",
             "openpgp kdf enable",
             "openpgp kdf disable",
+            "openpgp reset-code clear",
         ];
         let tree = all_commands();
         for p in marked.iter().map(|(p, _)| *p).chain(confirms_only) {
@@ -23677,10 +23874,11 @@ mod cli_tests {
                 "second line when --pin stdin is also given",
             ),
             ("unblock", "admin-pin", "first line"),
+            ("unblock", "reset-code", "first line"),
             (
                 "unblock",
                 "new-pin",
-                "second line when --admin-pin stdin is also given",
+                "second line when --admin-pin stdin or --reset-code stdin is also given",
             ),
         ] {
             let arg = openpgp
@@ -24662,6 +24860,368 @@ mod cli_tests {
         assert_eq!([admin.as_str(), user.as_str()], ["12345678", "123456"]);
         assert_eq!(sec.io.lines_read, 2);
         assert!(sec.io.prompts.is_empty());
+    }
+
+    #[test]
+    fn reset_code_help_words() {
+        let about = |p: &[&str]| find(p).get_about().map(|a| a.to_string()).unwrap();
+        let long = |p: &[&str]| {
+            find(p)
+                .get_long_about()
+                .map(|a| a.to_string())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            about(&["openpgp", "reset-code"]),
+            "Set or clear the reset code (an optional code that unblocks a blocked user PIN)"
+        );
+        assert!(
+            long(&["openpgp", "reset-code"]).ends_with(
+                "A reset code lets someone unblock their user PIN without the admin PIN, for \
+                 example when IT keeps the admin PIN. Setting or clearing one needs the admin \
+                 PIN. Turning KDF on or off ends a reset code; set a new one afterward."
+            ),
+            "{}",
+            long(&["openpgp", "reset-code"])
+        );
+        assert_eq!(
+            about(&["openpgp", "reset-code", "set"]),
+            "Set the reset code, replacing any the card has (needs the admin PIN)"
+        );
+        assert_eq!(
+            about(&["openpgp", "reset-code", "clear"]),
+            "Remove the reset code (needs the admin PIN). Asks first (`--yes` to skip)"
+        );
+        let help = find(&["openpgp", "pin", "unblock"])
+            .get_arguments()
+            .find(|a| a.get_long() == Some("reset-code"))
+            .and_then(|a| a.get_help().map(|h| h.to_string()))
+            .unwrap_or_default();
+        assert_eq!(
+            help,
+            "Unblock with the reset code instead of the admin PIN: env:NAME reads that \
+             environment variable, stdin reads one line (first line; hidden when typed at a \
+             terminal)"
+        );
+        assert_eq!(RESET_CODE_SET_DONE, "Reset code set.");
+        assert_eq!(RESET_CODE_CLEARED, "Reset code removed.");
+        assert_eq!(
+            RESET_CODE_CLEAR_QUESTION,
+            "Remove this card's reset code? The user PIN can then only be unblocked with the \
+             admin PIN."
+        );
+    }
+
+    #[test]
+    fn reset_code_commands_parse() {
+        let cli = parse(&[
+            "keyroostctl",
+            "openpgp",
+            "reset-code",
+            "set",
+            "--admin-pin",
+            "env:A",
+            "--reset-code",
+            "stdin",
+            "--reader",
+            "Yubi",
+        ])
+        .unwrap();
+        let Some(Cmd::Openpgp {
+            cmd:
+                OpenpgpCmd::ResetCode {
+                    cmd:
+                        OpenpgpResetCodeCmd::Set {
+                            admin_pin,
+                            reset_code,
+                            reader,
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected openpgp reset-code set");
+        };
+        assert_eq!(admin_pin, Some(SecretSource::Env("A".into())));
+        assert_eq!(reset_code, Some(SecretSource::Stdin));
+        assert_eq!(reader.as_deref(), Some("Yubi"));
+        let cli = parse(&[
+            "keyroostctl",
+            "openpgp",
+            "reset-code",
+            "clear",
+            "-y",
+            "--admin-pin",
+            "stdin",
+        ])
+        .unwrap();
+        let Some(Cmd::Openpgp {
+            cmd:
+                OpenpgpCmd::ResetCode {
+                    cmd:
+                        OpenpgpResetCodeCmd::Clear {
+                            yes,
+                            admin_pin,
+                            reader,
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected openpgp reset-code clear");
+        };
+        assert!(yes);
+        assert_eq!(admin_pin, Some(SecretSource::Stdin));
+        assert_eq!(reader, None);
+        // `clear` takes no reset code; `set` takes no --yes (it asks nothing).
+        assert!(parse(&[
+            "keyroostctl",
+            "openpgp",
+            "reset-code",
+            "clear",
+            "--reset-code",
+            "stdin"
+        ])
+        .is_err());
+        assert!(parse(&["keyroostctl", "openpgp", "reset-code", "set", "--yes"]).is_err());
+        assert!(parse(&["keyroostctl", "openpgp", "reset-code"]).is_err());
+    }
+
+    #[test]
+    fn unblock_reset_code_conflicts_with_admin_pin() {
+        let e = parse(&[
+            "keyroostctl",
+            "openpgp",
+            "pin",
+            "unblock",
+            "--admin-pin",
+            "env:A",
+            "--reset-code",
+            "env:B",
+        ])
+        .err()
+        .expect("both refused");
+        assert_eq!(e.kind(), clap::error::ErrorKind::ArgumentConflict);
+        // Either alone parses; without both the admin PIN is asked, as before.
+        let cli = parse(&[
+            "keyroostctl",
+            "openpgp",
+            "pin",
+            "unblock",
+            "--reset-code",
+            "stdin",
+            "--new-pin",
+            "stdin",
+        ])
+        .unwrap();
+        let Some(Cmd::Openpgp {
+            cmd:
+                OpenpgpCmd::Pin {
+                    cmd:
+                        OpenpgpPinCmd::Unblock {
+                            admin_pin,
+                            reset_code,
+                            new_pin,
+                            ..
+                        },
+                },
+        }) = cli.command
+        else {
+            panic!("expected openpgp pin unblock");
+        };
+        assert_eq!(admin_pin, None);
+        assert_eq!(reset_code, Some(SecretSource::Stdin));
+        assert_eq!(new_pin, Some(SecretSource::Stdin));
+    }
+
+    /// `pin unblock --reset-code stdin --new-pin stdin`: the reset code is
+    /// line 1 and the new user PIN line 2; without `--reset-code` the pair
+    /// is the admin PIN and the new user PIN, as before.
+    #[test]
+    fn unblock_reads_the_reset_code_or_the_admin_pin_first() {
+        use crate::secrets::fake::FakeIo;
+        for (first_flag, first_spec) in
+            [("--reset-code", "reset-code"), ("--admin-pin", "admin-pin")]
+        {
+            let cli = parse(&[
+                "keyroostctl",
+                "openpgp",
+                "pin",
+                "unblock",
+                first_flag,
+                "stdin",
+                "--new-pin",
+                "stdin",
+            ])
+            .unwrap();
+            let Some(Cmd::Openpgp { cmd }) = cli.command.as_ref() else {
+                panic!("expected openpgp");
+            };
+            let pair = pgp_secret_pair(cmd).unwrap();
+            assert_eq!(
+                [pair.first.0.flag, pair.second.spec.flag],
+                [first_spec, "new-pin"]
+            );
+            let mut sec = Secrets::new(FakeIo::piped(&["12345678\n", "654321\n"]));
+            let (first, new) = pair.read_text(&mut sec).unwrap();
+            assert_eq!([first.as_str(), new.as_str()], ["12345678", "654321"]);
+        }
+        // Typed at a terminal: the reset code once, the new user PIN twice.
+        let cli = parse(&[
+            "keyroostctl",
+            "openpgp",
+            "pin",
+            "unblock",
+            "--reset-code",
+            "stdin",
+        ])
+        .unwrap();
+        let Some(Cmd::Openpgp { cmd }) = cli.command.as_ref() else {
+            panic!("expected openpgp");
+        };
+        let mut sec = Secrets::new(FakeIo::terminal().typing(&["12345678", "654321", "654321"]));
+        pgp_secret_pair(cmd).unwrap().read_text(&mut sec).unwrap();
+        assert_eq!(
+            sec.io.prompts,
+            [
+                "Reset code: ",
+                "New user PIN (PW1): ",
+                "Repeat new user PIN (PW1): "
+            ]
+        );
+    }
+
+    /// `reset-code set` with neither source asks the admin PIN once and
+    /// the new reset code twice; piped, line 1 is the admin PIN.
+    #[test]
+    fn reset_code_set_asks_the_new_code_twice() {
+        use crate::secrets::fake::FakeIo;
+        let cmd = OpenpgpCmd::ResetCode {
+            cmd: OpenpgpResetCodeCmd::Set {
+                admin_pin: None,
+                reset_code: None,
+                reader: None,
+            },
+        };
+        let mut sec =
+            Secrets::new(FakeIo::terminal().typing(&["12345678", "abcdefgh", "abcdefgh"]));
+        let (admin, code) = pgp_secret_pair(&cmd).unwrap().read_text(&mut sec).unwrap();
+        assert_eq!([admin.as_str(), code.as_str()], ["12345678", "abcdefgh"]);
+        assert_eq!(
+            sec.io.prompts,
+            [
+                "Admin PIN (PW3): ",
+                "New reset code: ",
+                "Repeat new reset code: "
+            ]
+        );
+        let mut sec =
+            Secrets::new(FakeIo::terminal().typing(&["12345678", "abcdefgh", "abcdefgX"]));
+        assert_eq!(
+            pgp_secret_pair(&cmd)
+                .unwrap()
+                .read_text(&mut sec)
+                .err()
+                .unwrap(),
+            "the two new reset code entries did not match; nothing was changed"
+        );
+        let piped = OpenpgpCmd::ResetCode {
+            cmd: OpenpgpResetCodeCmd::Set {
+                admin_pin: Some(SecretSource::Stdin),
+                reset_code: Some(SecretSource::Stdin),
+                reader: None,
+            },
+        };
+        let mut sec = Secrets::new(FakeIo::piped(&["12345678\n", "abcdefgh\n"]));
+        let (admin, code) = pgp_secret_pair(&piped)
+            .unwrap()
+            .read_text(&mut sec)
+            .unwrap();
+        assert_eq!([admin.as_str(), code.as_str()], ["12345678", "abcdefgh"]);
+        assert!(sec.io.prompts.is_empty());
+        // `clear` reads one secret, the admin PIN: no pair.
+        let clear = OpenpgpCmd::ResetCode {
+            cmd: OpenpgpResetCodeCmd::Clear {
+                yes: true,
+                admin_pin: None,
+                reader: None,
+            },
+        };
+        assert!(pgp_secret_pair(&clear).is_none());
+    }
+
+    #[test]
+    fn info_reset_code_line() {
+        assert_eq!(reset_code_text(3), "set (3 retries left)");
+        assert_eq!(
+            reset_code_text(0),
+            "none, or blocked after too many wrong tries"
+        );
+        assert_eq!(
+            format!("Reset code:     {}", reset_code_text(3)),
+            "Reset code:     set (3 retries left)"
+        );
+    }
+
+    #[test]
+    fn reset_code_cli_words() {
+        use keyroost_transport::TransportError as E;
+        let text = |e: E| reset_code_cli_error(e).to_string();
+        assert_eq!(
+            text(E::OpenPgpResetCodeRejected {
+                tries_remaining: Some(2)
+            }),
+            "Wrong reset code (2 tries left)."
+        );
+        assert_eq!(
+            text(E::OpenPgpResetCodeRejected {
+                tries_remaining: None
+            }),
+            "Wrong reset code."
+        );
+        assert_eq!(
+            text(E::OpenPgpResetCodeRejected {
+                tries_remaining: Some(0)
+            }),
+            "Wrong reset code. It's now blocked after too many wrong tries; unblock with the \
+             admin PIN instead (`keyroostctl openpgp pin unblock`)."
+        );
+        assert_eq!(
+            text(E::OpenPgpNoResetCode),
+            "This card has no reset code, or it's blocked after too many wrong tries. Unblock \
+             with the admin PIN instead (`keyroostctl openpgp pin unblock`)."
+        );
+        assert_eq!(
+            text(E::OpenPgpResetCodeClearRefused { sw: 0x6A80 }),
+            "This card doesn't allow removing its reset code. You can replace it with \
+             `keyroostctl openpgp reset-code set`, or remove it with an OpenPGP factory reset \
+             (`keyroostctl openpgp reset`), which also deletes the keys on the card."
+        );
+        // Anything else reads as the transport says it.
+        let other = E::OpenPgpPinRejected {
+            tries_remaining: Some(2),
+        };
+        let want = other.to_string();
+        assert_eq!(text(other), want);
+        let short = E::OpenPgpPinTooShort {
+            pin: "reset code",
+            min: 8,
+        };
+        let want = short.to_string();
+        assert_eq!(text(short), want);
+    }
+
+    /// `reset-code clear` on a card whose reset-code counter is 0 says so
+    /// and stops: no question, no admin PIN.
+    #[test]
+    fn clear_with_zero_counter_message() {
+        assert_eq!(
+            reset_code_clear_note(0),
+            Some(
+                "This card has no reset code, or it's blocked after too many wrong tries; \
+                 nothing was changed."
+            )
+        );
+        assert_eq!(reset_code_clear_note(1), None);
+        assert_eq!(reset_code_clear_note(3), None);
     }
 
     #[test]
@@ -28272,9 +28832,9 @@ mod cli_tests {
                 "oath password set",
                 "openpgp key import",
                 "openpgp pin change",
-                "openpgp pin unblock",
                 "openpgp kdf enable",
                 "openpgp kdf disable",
+                "openpgp reset-code set",
                 "piv pin change",
                 "piv pin unblock",
                 "piv puk change",
