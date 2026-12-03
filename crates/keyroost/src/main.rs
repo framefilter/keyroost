@@ -2487,8 +2487,8 @@ impl OpenPgpCredKind {
             OpenPgpCredKind::Reset => "Applet reset",
             OpenPgpCredKind::KdfOn => "KDF is now on",
             OpenPgpCredKind::KdfOff => "KDF is now off",
-            OpenPgpCredKind::SetResetCode => RESET_CODE_SET_DONE,
-            OpenPgpCredKind::ClearResetCode => RESET_CODE_REMOVED_DONE,
+            OpenPgpCredKind::SetResetCode => "Reset code set",
+            OpenPgpCredKind::ClearResetCode => "Reset code removed",
         }
     }
     /// True when this flow collects the *admin* PIN (PW3) — i.e. it shows the
@@ -2818,9 +2818,10 @@ fn gui_kdf_error_text(e: &keyroost_transport::KdfSwitchError) -> String {
     }
 }
 
-/// The pane's notice and the set dialog's success line.
+/// The pane's notice after setting the reset code (the dialog's line has
+/// no period, like its siblings: [`OpenPgpCredKind::success`]).
 const RESET_CODE_SET_DONE: &str = "Reset code set.";
-/// The pane's notice and the remove dialog's success line.
+/// The pane's notice after removing the reset code.
 const RESET_CODE_REMOVED_DONE: &str = "Reset code removed.";
 
 /// What the remove dialog asks, above its admin-PIN field (the CLI's
@@ -2832,17 +2833,22 @@ const REMOVE_RESET_CODE_QUESTION: &str =
 const RESET_CODE_UNUSABLE_HOVER: &str =
     "This card has no reset code, or it's blocked after too many wrong tries.";
 
-/// The PINs row's reset-code button for the card's reset-code counter
-/// (`tries_rc`): set one when there is none usable, else change it.
-fn reset_code_button_label(tries_rc: u8) -> &'static str {
-    if tries_rc == 0 {
-        "Set reset code\u{2026}"
-    } else {
-        "Change reset code\u{2026}"
-    }
+/// The hover of the unblock dialog's reset-code choice when it's off: why,
+/// once the card has been read (`known`); before that, or after a failed
+/// read, the counter is unknown and the hover claims nothing.
+fn unblock_reset_code_off_hover(known: bool) -> Option<&'static str> {
+    known.then_some(RESET_CODE_UNUSABLE_HOVER)
 }
 
-/// The set dialog's title: the button's words.
+/// The PINs row's reset-code button for the card's reset-code counter
+/// (`tries_rc`): the set dialog's title ([`reset_code_set_title`]) with an
+/// ellipsis, since it opens that dialog.
+fn reset_code_button_label(tries_rc: u8) -> String {
+    format!("{}\u{2026}", reset_code_set_title(tries_rc))
+}
+
+/// The set dialog's title for the card's reset-code counter (`tries_rc`):
+/// set one when there is none usable, else change it.
 fn reset_code_set_title(tries_rc: u8) -> &'static str {
     if tries_rc == 0 {
         "Set reset code"
@@ -13329,29 +13335,46 @@ impl App {
                 }
             }
             Ok((done, Err(e))) => {
-                app.openpgp_done(done.notice);
-                app.log(
-                    Severity::Err,
-                    format!("OpenPGP: the card couldn't be read again: {e}"),
-                );
-                let note = sentence(format!("the card couldn't be read again: {e}"));
-                app.openpgp.error = Some(note.clone());
+                Self::openpgp_done_unread(app, done.notice, &e);
                 if let Some(m) = app.openpgp.cred_modal.as_mut() {
-                    m.busy = false;
-                    m.result = Some(Ok(()));
                     m.report = done.report;
-                    m.note = Some(note);
                 }
             }
             Err((e, again)) => {
-                if let Some((status, kdf)) = again {
-                    app.openpgp.kdf_check = kdf;
-                    app.openpgp.loaded = true;
-                    app.set_openpgp_status(status);
-                }
+                Self::store_openpgp_reread(app, again);
                 app.openpgp_failed(gui_kdf_error_text(&e));
                 Self::apply_openpgp_cred_result(app);
             }
+        }
+    }
+
+    /// A dialog's change that went through but whose re-read failed: the
+    /// pane's notice and a log line for each, the dialog's success with a
+    /// note that the card couldn't be read again (the pane's status is then
+    /// the old one).
+    fn openpgp_done_unread(app: &mut App, notice: String, e: &TransportError) {
+        app.openpgp_done(notice);
+        app.log(
+            Severity::Err,
+            format!("OpenPGP: the card couldn't be read again: {e}"),
+        );
+        let note = sentence(format!("the card couldn't be read again: {e}"));
+        app.openpgp.error = Some(note.clone());
+        if let Some(m) = app.openpgp.cred_modal.as_mut() {
+            m.busy = false;
+            m.result = Some(Ok(()));
+            m.note = Some(note);
+        }
+    }
+
+    /// Store the card read again after a dialog's job that failed, when
+    /// that read worked: what the failure changed (tries left, the KDF
+    /// check) shows in the pane.
+    fn store_openpgp_reread(app: &mut App, again: Option<OpenPgpReread>) {
+        if let Some((status, kdf)) = again {
+            app.openpgp.kdf_check = kdf;
+            app.openpgp.loaded = true;
+            app.set_openpgp_status(status);
         }
     }
 
@@ -13415,9 +13438,10 @@ impl App {
 
     /// Store a reset-code job's outcome. Every secret the dialogs held is
     /// wiped, whatever it was. A success goes through
-    /// [`Self::apply_openpgp_write`]; a failure shows
-    /// [`gui_reset_code_error_text`], and stores the re-read when there is
-    /// one.
+    /// [`Self::apply_openpgp_write`]; one whose re-read failed still shows
+    /// as a success, with a note ([`Self::openpgp_done_unread`]). A failure
+    /// shows [`gui_reset_code_error_text`], and stores the re-read when
+    /// there is one.
     fn apply_reset_code_op(
         app: &mut App,
         for_device: Option<&DeviceId>,
@@ -13442,13 +13466,13 @@ impl App {
         wipe(&mut app.openpgp.reset_code_repeat);
         wipe(&mut app.openpgp.unblock_new);
         match outcome {
-            Ok(again) => Self::apply_openpgp_write(app, again, notice.to_string(), false, true),
+            Ok(Ok(again)) => {
+                Self::apply_openpgp_write(app, Ok(again), notice.to_string(), false, true);
+            }
+            // Went through: a success with a note, as the KDF switch shows it.
+            Ok(Err(e)) => Self::openpgp_done_unread(app, notice.to_string(), &e),
             Err((e, again)) => {
-                if let Some((status, kdf)) = again {
-                    app.openpgp.kdf_check = kdf;
-                    app.openpgp.loaded = true;
-                    app.set_openpgp_status(status);
-                }
+                Self::store_openpgp_reread(app, again);
                 app.openpgp_failed(gui_reset_code_error_text(&e));
                 Self::apply_openpgp_cred_result(app);
             }
@@ -26800,6 +26824,9 @@ impl App {
                             // moves the choice back to the admin PIN.
                             let tries_rc = self.openpgp.status.as_ref().map_or(0, |s| s.tries_rc);
                             let (_, rc_usable) = unblock_choice(tries_rc);
+                            let off_hover = unblock_reset_code_off_hover(
+                                self.openpgp.loaded && self.openpgp.status.is_some(),
+                            );
                             if !rc_usable {
                                 self.openpgp.unblock_with = UnblockWith::AdminPin;
                             }
@@ -26809,15 +26836,18 @@ impl App {
                                     UnblockWith::AdminPin,
                                     UnblockWith::AdminPin.label(),
                                 );
-                                ui.add_enabled_ui(rc_usable, |ui| {
-                                    ui.radio_value(
-                                        &mut self.openpgp.unblock_with,
-                                        UnblockWith::ResetCode,
-                                        UnblockWith::ResetCode.label(),
-                                    );
-                                })
-                                .response
-                                .on_disabled_hover_text(RESET_CODE_UNUSABLE_HOVER);
+                                let r = ui
+                                    .add_enabled_ui(rc_usable, |ui| {
+                                        ui.radio_value(
+                                            &mut self.openpgp.unblock_with,
+                                            UnblockWith::ResetCode,
+                                            UnblockWith::ResetCode.label(),
+                                        );
+                                    })
+                                    .response;
+                                if let Some(why) = off_hover {
+                                    r.on_disabled_hover_text(why);
+                                }
                             });
                             ui.add_space(4.0);
                             let with = self.openpgp.unblock_with;
@@ -27204,15 +27234,40 @@ impl App {
             });
         });
 
-        // ✕ / Esc dismiss too, but never while the switch runs.
-        if (closed || want_close) && !busy {
+        self.end_openpgp_modal_frame(
+            closed || want_close,
+            want_submit && matches!(view, KdfDialogView::Form { .. }),
+            busy,
+            |app| app.switch_openpgp_kdf(target),
+        );
+    }
+
+    /// The end of an OpenPGP dialog's frame (the KDF and reset-code
+    /// dialogs): ✕ / Esc / Cancel (`close`) closes it, but never while its
+    /// job runs (`busy`); a submit (`submit`: clicked, with the form ready)
+    /// starts the job with [`Self::begin_openpgp_modal_job`].
+    fn end_openpgp_modal_frame(
+        &mut self,
+        close: bool,
+        submit: bool,
+        busy: bool,
+        run: impl FnOnce(&mut Self),
+    ) {
+        if close && !busy {
             self.openpgp_cred_modal_close();
             return;
         }
-        if !want_submit || busy || !matches!(view, KdfDialogView::Form { .. }) {
-            return;
+        if submit && !busy {
+            self.begin_openpgp_modal_job(run);
         }
-        // Bound to the device it opened for (KEY-013).
+    }
+
+    /// Start an OpenPGP dialog's job (`run`, which spawns it). A dialog
+    /// bound to another key than the one now selected (KEY-013) closes
+    /// instead. Refused while another job runs, so the dialog stays ready
+    /// for the next try. The dialog shows its spinner, the pane's error is
+    /// cleared, and a job that didn't queue (no card selected) unsticks it.
+    fn begin_openpgp_modal_job(&mut self, run: impl FnOnce(&mut Self)) {
         if !completion_still_valid(
             self.openpgp
                 .cred_modal
@@ -27231,8 +27286,7 @@ impl App {
             m.result = None;
         }
         self.openpgp.error = None;
-        self.switch_openpgp_kdf(target);
-        // Not queued (no card selected): unstick the dialog.
+        run(self);
         if !self.busy() {
             if let Some(m) = self.openpgp.cred_modal.as_mut() {
                 m.busy = false;
@@ -27337,44 +27391,13 @@ impl App {
             });
         });
 
-        // ✕ / Esc dismiss too, but never while the job runs.
-        if (closed || want_close) && !busy {
-            self.openpgp_cred_modal_close();
-            return;
-        }
-        if !want_submit || busy || !ready {
-            return;
-        }
-        // Bound to the device it opened for (KEY-013).
-        if !completion_still_valid(
-            self.openpgp
-                .cred_modal
-                .as_ref()
-                .and_then(|m| m.device.as_ref()),
-            self.selected_device.as_ref(),
-        ) {
-            self.openpgp_cred_modal_close();
-            return;
-        }
-        if self.refuse_if_busy() {
-            return;
-        }
-        if let Some(m) = self.openpgp.cred_modal.as_mut() {
-            m.busy = true;
-            m.result = None;
-        }
-        self.openpgp.error = None;
-        if set {
-            self.set_openpgp_reset_code();
-        } else {
-            self.clear_openpgp_reset_code();
-        }
-        // Not queued (no card selected): unstick the dialog.
-        if !self.busy() {
-            if let Some(m) = self.openpgp.cred_modal.as_mut() {
-                m.busy = false;
+        self.end_openpgp_modal_frame(closed || want_close, want_submit && ready, busy, |app| {
+            if set {
+                app.set_openpgp_reset_code();
+            } else {
+                app.clear_openpgp_reset_code();
             }
-        }
+        });
     }
 
     /// Close the OpenPGP credential modal, wiping every PIN field it could have
@@ -28399,7 +28422,7 @@ impl App {
                         }
                         ui.add_space(6.0);
                     }
-                    if theme::button(ui, p, BtnKind::Default, reset_code_button_label(tries_rc))
+                    if theme::button(ui, p, BtnKind::Default, &reset_code_button_label(tries_rc))
                         .clicked()
                     {
                         open_modal = Some(OpenPgpCredKind::SetResetCode);
@@ -38116,6 +38139,13 @@ mod tests {
             RESET_CODE_UNUSABLE_HOVER,
             "This card has no reset code, or it's blocked after too many wrong tries."
         );
+        // The hover makes that claim only once the card has been read; before
+        // that (or after a failed read) the choice is off with no claim.
+        assert_eq!(
+            unblock_reset_code_off_hover(true),
+            Some(RESET_CODE_UNUSABLE_HOVER)
+        );
+        assert_eq!(unblock_reset_code_off_hover(false), None);
         // Opening the dialog takes the card's choice.
         let mut app = App::default();
         app.openpgp.unblock_with = UnblockWith::AdminPin;
@@ -38204,7 +38234,7 @@ mod tests {
             [
                 "Set reset code",
                 "Setting reset code\u{2026}",
-                "Reset code set."
+                "Reset code set"
             ]
         );
         assert_eq!(
@@ -38218,9 +38248,13 @@ mod tests {
                 "Remove reset code",
                 "Remove reset code",
                 "Removing reset code\u{2026}",
-                "Reset code removed."
+                "Reset code removed"
             ]
         );
+        // The dialog's \u{2713} line has no period, like its siblings; the
+        // pane's notice keeps one.
+        assert_eq!(RESET_CODE_SET_DONE, "Reset code set.");
+        assert_eq!(RESET_CODE_REMOVED_DONE, "Reset code removed.");
         assert_eq!(
             REMOVE_RESET_CODE_QUESTION,
             "Remove this card's reset code? The user PIN can then only be unblocked with the \
@@ -38322,13 +38356,19 @@ mod tests {
             Ok(Err(TransportError::OathCredentialTooLong)),
         );
         assert!(wiped(&app));
-        assert!(app
-            .openpgp
-            .error
+        // It reads as a success, with a note, as the KDF switch does.
+        let m = app.openpgp.cred_modal.as_ref().unwrap();
+        assert!(!m.busy);
+        assert_eq!(m.result, Some(Ok(())));
+        assert!(m
+            .note
             .as_deref()
-            .is_some_and(|e| e.starts_with("Reset code set, but the card couldn't be read again")));
+            .is_some_and(|n| n.starts_with("The card couldn't be read again: ")));
+        assert_eq!(app.openpgp.notice.as_deref(), Some(RESET_CODE_SET_DONE));
+        assert!(app.log.iter().any(|l| l.text == "Reset code set"));
 
-        // Another key selected meanwhile: the pane is left alone.
+        // Another key selected meanwhile: the pane and the dialog are left
+        // alone, and the Activity log says what happened on which key.
         let mut app = App {
             selected_device: Some("serial:BBB".into()),
             ..Default::default()
@@ -38341,6 +38381,58 @@ mod tests {
             Err((TransportError::OpenPgpNoResetCode, None)),
         );
         assert!(app.openpgp.error.is_none());
+        let m = app.openpgp.cred_modal.as_ref().unwrap();
+        assert!(m.busy);
+        assert_eq!(m.result, None);
+        assert!(m.note.is_none());
+        assert_eq!(app.openpgp.admin_pin, "12345678");
+        assert!(
+            app.log.iter().any(|l| l.text
+                == "a key: removing the reset code failed after another key was selected: \
+                    This card has no reset code, or it's blocked after too many wrong tries. \
+                    Unblock with the admin PIN instead."),
+            "{:?}",
+            app.log.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// The shared start of an OpenPGP dialog's job: a dialog bound to
+    /// another key closes without running; else the job runs with the
+    /// pane's error cleared, and a job that didn't queue (no card)
+    /// unsticks the dialog.
+    #[test]
+    fn begin_openpgp_modal_job_binds_to_the_device() {
+        let a: DeviceId = "serial:AAA".into();
+        let mut app = App {
+            selected_device: Some("serial:BBB".into()),
+            ..Default::default()
+        };
+        app.openpgp.cred_modal = Some(OpenPgpCredModal::new(
+            OpenPgpCredKind::SetResetCode,
+            Some(a.clone()),
+        ));
+        let mut ran = false;
+        app.begin_openpgp_modal_job(|_| ran = true);
+        assert!(!ran);
+        assert!(app.openpgp.cred_modal.is_none());
+
+        let mut app = App {
+            selected_device: Some(a.clone()),
+            ..Default::default()
+        };
+        let mut m = OpenPgpCredModal::new(OpenPgpCredKind::SetResetCode, Some(a));
+        m.result = Some(Err("old".into()));
+        app.openpgp.cred_modal = Some(m);
+        app.openpgp.error = Some("old".into());
+        let mut saw_busy = false;
+        app.begin_openpgp_modal_job(|app| {
+            saw_busy = app.openpgp.cred_modal.as_ref().is_some_and(|m| m.busy);
+        });
+        assert!(saw_busy);
+        assert!(app.openpgp.error.is_none());
+        let m = app.openpgp.cred_modal.as_ref().unwrap();
+        assert!(!m.busy);
+        assert_eq!(m.result, None);
     }
 
     /// A switch that didn't go through, in the app's words: the transport's
