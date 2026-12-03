@@ -114,6 +114,7 @@ pub trait KdfJournal {
 }
 
 /// An earlier switch on this card, from its recovery record.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KdfPending {
     /// No record.
@@ -148,6 +149,28 @@ pub enum KdfRefusal {
     /// An earlier change to this target isn't finished; the opposite
     /// change waits until it is.
     OtherChangeUnfinished(KdfTarget),
+    /// An earlier change to `target` isn't finished, and fewer admin PIN
+    /// tries are left than [`KDF_MIN_ADMIN_TRIES`] (0: blocked). The card
+    /// is where the recovery record left it (`state`): the admin PIN may
+    /// be in the old form or the default, so a PIN command that hashes it
+    /// per the card's new setting could spend the last tries.
+    FinishAdminTriesLow {
+        /// The unfinished change.
+        target: KdfTarget,
+        /// Where the earlier run left the card.
+        state: KdfCardState,
+        /// Admin PIN tries left.
+        tries: u8,
+    },
+    /// An earlier change to `target` isn't finished, the user PIN is
+    /// blocked, and finishing needs it (the card's PIN behavior isn't
+    /// known yet). The card is at `state`.
+    FinishUserPinBlocked {
+        /// The unfinished change.
+        target: KdfTarget,
+        /// Where the earlier run left the card.
+        state: KdfCardState,
+    },
 }
 
 impl std::fmt::Display for KdfRefusal {
@@ -189,6 +212,36 @@ impl std::fmt::Display for KdfRefusal {
                 "an earlier change turning KDF {w} didn't finish; turn KDF {w} again to \
                  finish it; nothing was changed",
                 w = t.word()
+            ),
+            KdfRefusal::FinishAdminTriesLow {
+                target,
+                state,
+                tries: 0,
+            } => write!(
+                f,
+                "an earlier change turning KDF {} didn't finish, and the admin PIN is blocked, \
+                 so keyroost can't finish it. {}",
+                target.word(),
+                state.sentence(*target)
+            ),
+            KdfRefusal::FinishAdminTriesLow {
+                target,
+                state,
+                tries,
+            } => write!(
+                f,
+                "an earlier change turning KDF {} didn't finish, and the admin PIN has {tries} \
+                 {} left; finishing it needs at least {KDF_MIN_ADMIN_TRIES}. {}",
+                target.word(),
+                if *tries == 1 { "try" } else { "tries" },
+                state.sentence(*target)
+            ),
+            KdfRefusal::FinishUserPinBlocked { target, state } => write!(
+                f,
+                "an earlier change turning KDF {} didn't finish, and the user PIN is blocked, so \
+                 keyroost can't finish it. {}",
+                target.word(),
+                state.sentence(*target)
             ),
         }
     }
@@ -252,13 +305,25 @@ impl KdfSwitchCheck {
         })
     }
 
+    /// Where an earlier, unfinished change left the card, from its
+    /// recovery record: `None` when there is none to finish.
+    #[must_use]
+    pub fn finish_state(&self) -> Option<KdfCardState> {
+        match &self.pending {
+            KdfPending::Finish(rec) => Some(recorded_state(rec)),
+            _ => None,
+        }
+    }
+
     /// Why switching to `target` is refused before any PIN is asked, or
     /// `None` when it may go ahead. Checked in this order: support, a
     /// recognized setting, an unfinished opposite change, already in that
     /// state, keys on a YubiKey, admin tries, a blocked user PIN. Finishing
     /// an earlier change writes no setting, so the state and the keys
     /// don't count for it; it needs the user PIN only while the card's PIN
-    /// behavior is still unknown.
+    /// behavior is still unknown. Its refusals for the tries say where the
+    /// card is ([`KdfRefusal::FinishAdminTriesLow`],
+    /// [`KdfRefusal::FinishUserPinBlocked`]), never "nothing was changed".
     #[must_use]
     pub fn refusal(&self, target: KdfTarget) -> Option<KdfRefusal> {
         let state = match &self.kdf {
@@ -281,14 +346,23 @@ impl KdfSwitchCheck {
                 return Some(KdfRefusal::KeysOnYubiKey);
             }
         }
-        if self.tries_pw3 < KDF_MIN_ADMIN_TRIES {
-            return Some(KdfRefusal::AdminTriesLow(self.tries_pw3));
-        }
+        let admin_low = self.tries_pw3 < KDF_MIN_ADMIN_TRIES;
         let probe_needed = finishing.is_none_or(|rec| rec.pins.is_none());
-        if self.tries_pw1 == 0 && probe_needed {
-            return Some(KdfRefusal::UserPinBlocked);
+        let user_blocked = self.tries_pw1 == 0 && probe_needed;
+        match finishing {
+            Some(rec) if admin_low => Some(KdfRefusal::FinishAdminTriesLow {
+                target,
+                state: recorded_state(rec),
+                tries: self.tries_pw3,
+            }),
+            Some(rec) if user_blocked => Some(KdfRefusal::FinishUserPinBlocked {
+                target,
+                state: recorded_state(rec),
+            }),
+            _ if admin_low => Some(KdfRefusal::AdminTriesLow(self.tries_pw3)),
+            _ if user_blocked => Some(KdfRefusal::UserPinBlocked),
+            _ => None,
         }
-        None
     }
 
     /// What the change does, shown before the PINs are asked for: for a
@@ -299,8 +373,8 @@ impl KdfSwitchCheck {
     pub fn confirmation(&self, target: KdfTarget) -> String {
         match &self.pending {
             KdfPending::Finish(rec) if rec.target == target => {
-                "keyroost will finish the earlier change and set your PINs \
-                                      to the ones you type now."
+                "keyroost will finish the earlier change and set your PINs to the ones you type \
+                 now."
                     .to_string()
             }
             _ => target.confirmation(),
@@ -369,8 +443,9 @@ pub enum KdfStep {
     /// run finishing an earlier change.
     SetUserPin,
     /// Setting the admin PIN (CHANGE REFERENCE DATA), including the admin
-    /// PIN sent first in the form the card holds it in, on a run finishing
-    /// a change that set the user PIN.
+    /// PIN sent first in the form the record says the card holds it in,
+    /// and then as typed in the new form, on a run finishing a change that
+    /// set the user PIN.
     SetAdminPin,
     /// Removing the reset code, on a card that kept its PINs.
     ClearResetCode,
@@ -432,6 +507,11 @@ pub enum KdfCardState {
     /// Both PINs are set (and on a card that kept its PINs, the reset
     /// code cleared), but the setting couldn't be read back.
     NotReadBack,
+    /// The user PIN is set, and the card refused the admin PIN both in
+    /// the form the record says it holds and in the new form (or had too
+    /// few tries left to try the second): an earlier run may have set it
+    /// without the record saying so, so its form is unknown.
+    AdminFormUnknown,
 }
 
 impl KdfCardState {
@@ -480,6 +560,10 @@ impl KdfCardState {
             KdfCardState::NotReadBack => format!(
                 "Your PINs are set, but keyroost couldn't read the KDF setting back to confirm \
                  it is now {t}."
+            ),
+            KdfCardState::AdminFormUnknown => format!(
+                "KDF is now {t} and your user PIN is set; keyroost couldn't tell which form the \
+                 admin PIN is in."
             ),
         }
     }
@@ -784,7 +868,12 @@ const DEFAULT_ADMIN_PIN: &[u8] = b"12345678";
 /// so a refusal leaving tries (or a `6982` with no count) is a typo: the
 /// run stops where the record left the card, with the PIN-rejected
 /// cause. A blocked admin PIN, or none left, is
-/// [`KdfCardState::Unexpected`]: the check needed two.
+/// [`KdfCardState::Unexpected`]: the check needed two. On a record with
+/// the user PIN set and the admin PIN not, an earlier CHANGE REFERENCE
+/// DATA may have run unrecorded, so a typo answer there gets one more
+/// `VERIFY 83` in the new form, and step 7 is skipped when it verifies
+/// (see `check_admin_either_form`); else the run stops at
+/// [`KdfCardState::AdminFormUnknown`].
 ///
 /// The record's progress is saved after each step the card takes (best
 /// effort). A run stops at the first failure and sends nothing after it
@@ -928,25 +1017,28 @@ fn run_switch(
     }
 
     // 7. A finish run that already set the user PIN has no admin rights
-    // yet; with both PINs set, it checks the admin PIN in the new form
-    // (step 8 needs the rights, and the PINs are the ones typed).
+    // yet, and the admin PIN's form is unknown (see
+    // `check_admin_either_form`); with both PINs set, it checks the admin
+    // PIN in the new form (step 8 needs the rights, and the PINs are the
+    // ones typed).
     if !rec.admin_pin_set {
         let user_set = recorded_state(&rec);
-        if !admin_verified {
-            check_admin(tx, &admin_held).map_err(|e| {
-                first_check(pins == PinBehavior::Kept, KdfStep::SetAdminPin, user_set, e)
-            })?;
-        }
-        let crd = Zeroizing::new(pgp::change_reference_data(
-            pgp::PW3_ADMIN,
-            &admin_held,
-            &new.derive(admin, admin_pin),
-        ));
-        let (_, sw) =
-            tx(&crd).map_err(|e| stop(KdfStep::SetAdminPin, KdfCardState::NoAnswer, e))?;
-        if sw != pgp::SW_OK {
-            let cause = pin_answer_error("openpgp change pin", sw);
-            return Err(refused_or(KdfStep::SetAdminPin, user_set, cause));
+        let typed_new = new.derive(admin, admin_pin);
+        let already_set = !admin_verified
+            && check_admin_either_form(tx, check.tries_pw3, &admin_held, &typed_new, user_set)
+                .map_err(|(state, cause)| stop(KdfStep::SetAdminPin, state, cause))?;
+        if !already_set {
+            let crd = Zeroizing::new(pgp::change_reference_data(
+                pgp::PW3_ADMIN,
+                &admin_held,
+                &typed_new,
+            ));
+            let (_, sw) =
+                tx(&crd).map_err(|e| stop(KdfStep::SetAdminPin, KdfCardState::NoAnswer, e))?;
+            if sw != pgp::SW_OK {
+                let cause = pin_answer_error("openpgp change pin", sw);
+                return Err(refused_or(KdfStep::SetAdminPin, user_set, cause));
+            }
         }
         rec.admin_pin_set = true;
         save_progress(journal, &rec);
@@ -1071,6 +1163,48 @@ fn check_admin(tx: &mut Tx, pin: &[u8]) -> Result<(), (TransportError, bool)> {
     let typo =
         sw == SW_SECURITY_NOT_SATISFIED || crate::sw_tries_remaining(sw).is_some_and(|n| n > 0);
     Err((pin_answer_error("openpgp verify", sw), typo))
+}
+
+/// Step 7's admin PIN check on a finish run whose record has the user PIN
+/// set and the admin PIN not. CHANGE REFERENCE DATA may have run anyway
+/// (its answer, or the save after it, lost), so the card holds the admin
+/// PIN either as the record says (`held`) or as typed in the new form
+/// (`typed_new`). `held` goes first. A typo answer to it (see
+/// [`check_admin`]) that leaves at least [`KDF_MIN_ADMIN_TRIES`] tries
+/// gets one `VERIFY 83` with `typed_new`; a `6982` with no count is taken
+/// to have spent one of `tries_pw3`, the count the check read. `Ok(false)`:
+/// the card holds `held`. `Ok(true)`: it holds `typed_new`, so the admin
+/// PIN is set already. Else the stop's state and cause: both refused as
+/// typos, or too few tries for the second, is
+/// [`KdfCardState::AdminFormUnknown`]; an answer to the first that isn't
+/// about the PIN leaves the card at `user_set`.
+fn check_admin_either_form(
+    tx: &mut Tx,
+    tries_pw3: u8,
+    held: &[u8],
+    typed_new: &[u8],
+    user_set: KdfCardState,
+) -> Result<bool, (KdfCardState, TransportError)> {
+    let unknown = KdfCardState::AdminFormUnknown;
+    let cause = match check_admin(tx, held) {
+        Ok(()) => return Ok(false),
+        Err((cause, true)) => cause,
+        Err((cause, false)) => return Err((unless_pin_refused(&cause, user_set), cause)),
+    };
+    let left = match cause {
+        TransportError::OpenPgpPinRejected {
+            tries_remaining: Some(n),
+        } => n,
+        _ => tries_pw3.saturating_sub(1),
+    };
+    if left < KDF_MIN_ADMIN_TRIES {
+        return Err((unknown, cause));
+    }
+    match check_admin(tx, typed_new) {
+        Ok(()) => Ok(true),
+        Err((cause, true)) => Err((unknown, cause)),
+        Err((cause, false)) => Err((unless_pin_refused(&cause, unknown), cause)),
+    }
 }
 
 /// Where the card is, by the last step a recovery record marks as done:

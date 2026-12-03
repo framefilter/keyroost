@@ -962,12 +962,17 @@ fn check_sorts_out_an_earlier_unfinished_change() {
     assert_eq!(journal.cleared, 0);
 
     // The finish still probes (no PIN kind recorded), so a blocked user
-    // PIN is refused; once the kind is recorded, no probe is needed.
+    // PIN is refused, saying the change is unfinished and where the card
+    // is; once the kind is recorded, no probe is needed.
     card.tries_pw1 = 0;
     let check = check_on(&mut card, &mut journal);
+    assert_eq!(check.finish_state(), Some(KdfCardState::NotSetBack));
     assert_eq!(
         check.refusal(KdfTarget::On),
-        Some(KdfRefusal::UserPinBlocked)
+        Some(KdfRefusal::FinishUserPinBlocked {
+            target: KdfTarget::On,
+            state: KdfCardState::NotSetBack,
+        })
     );
     let kept = KdfJournalRecord {
         pins: Some(PinBehavior::Kept),
@@ -981,7 +986,11 @@ fn check_sorts_out_an_earlier_unfinished_change() {
     let check = check_on(&mut card, &mut journal);
     assert_eq!(
         check.refusal(KdfTarget::On),
-        Some(KdfRefusal::AdminTriesLow(1))
+        Some(KdfRefusal::FinishAdminTriesLow {
+            target: KdfTarget::On,
+            state: KdfCardState::NotSetBack,
+            tries: 1,
+        })
     );
 
     // A YubiKey that got keys after the write can still be finished:
@@ -1021,6 +1030,92 @@ fn check_sorts_out_an_earlier_unfinished_change() {
     };
     let check = check_on(&mut card, &mut MemJournal::holding(other));
     assert_eq!(check.pending, KdfPending::None);
+}
+
+#[test]
+fn finish_refusals_say_the_change_is_unfinished_and_where_the_card_is() {
+    use KdfCardState as S;
+    // On a card an earlier change left unfinished, a refusal for the
+    // tries never says "nothing was changed": it says the change is
+    // unfinished and where the record left the card. Mid-change the card
+    // holds the admin PIN in the old form or as the default, so a PIN
+    // command hashing it per the new setting could spend the last tries.
+    let (mut card, rec) = interrupted(true, (Some(PinBehavior::Reset), true, false));
+    let mut journal = MemJournal::holding(rec.clone());
+    let user_set = S::UserPinSet {
+        admin_default: true,
+    };
+    card.tries_pw3 = 1;
+    let check = check_on(&mut card, &mut journal);
+    assert_eq!(check.finish_state(), Some(user_set));
+    let low = check.refusal(KdfTarget::On).unwrap();
+    assert_eq!(
+        low,
+        KdfRefusal::FinishAdminTriesLow {
+            target: KdfTarget::On,
+            state: user_set,
+            tries: 1,
+        }
+    );
+    assert_eq!(
+        low.to_string(),
+        "an earlier change turning KDF on didn't finish, and the admin PIN has 1 try left; \
+         finishing it needs at least 2. KDF is now on and your user PIN is set; the admin PIN \
+         is still the default 12345678."
+    );
+    card.tries_pw3 = 0;
+    let blocked = check_on(&mut card, &mut journal)
+        .refusal(KdfTarget::On)
+        .unwrap();
+    assert_eq!(
+        blocked.to_string(),
+        "an earlier change turning KDF on didn't finish, and the admin PIN is blocked, so \
+         keyroost can't finish it. KDF is now on and your user PIN is set; the admin PIN is \
+         still the default 12345678."
+    );
+    // A blocked user PIN, while the probe is still needed; turning off.
+    let mut card = ModelCard {
+        tries_pw1: 0,
+        ..ModelCard::nitrokey()
+    };
+    let rec = KdfJournalRecord {
+        aid: card.aid(),
+        target: KdfTarget::Off,
+        old: spec_do(),
+        new: pgp::KDF_OFF_VALUE.to_vec(),
+        pins: None,
+        user_pin_set: false,
+        admin_pin_set: false,
+    };
+    let check = check_on(&mut card, &mut MemJournal::holding(rec));
+    assert_eq!(check.finish_state(), Some(S::NotSetBack));
+    let user = check.refusal(KdfTarget::Off).unwrap();
+    assert_eq!(
+        user,
+        KdfRefusal::FinishUserPinBlocked {
+            target: KdfTarget::Off,
+            state: S::NotSetBack,
+        }
+    );
+    assert_eq!(
+        user.to_string(),
+        "an earlier change turning KDF off didn't finish, and the user PIN is blocked, so \
+         keyroost can't finish it. KDF is now off, but keyroost hasn't set your PINs back yet."
+    );
+    for r in [low, blocked, user] {
+        assert!(!r.to_string().contains("nothing was changed"), "{r}");
+    }
+    // No record: no finish state, and the plain refusals.
+    let mut card = ModelCard {
+        tries_pw3: 1,
+        ..ModelCard::nitrokey()
+    };
+    let check = check_on(&mut card, &mut MemJournal::default());
+    assert_eq!(check.finish_state(), None);
+    assert_eq!(
+        check.refusal(KdfTarget::On),
+        Some(KdfRefusal::AdminTriesLow(1))
+    );
 }
 
 #[test]
@@ -2278,12 +2373,24 @@ fn faulting(
     hit: impl Fn(&[u8]) -> bool,
     fault: Fault,
 ) -> impl FnMut(&mut ModelCard, &[u8]) -> Result<(Vec<u8>, u16), TransportError> {
-    let mut armed = true;
+    faulting_nth(hit, 1, fault)
+}
+
+/// [`faulting`], on the `nth` APDU (from 1) that `hit` matches.
+fn faulting_nth(
+    hit: impl Fn(&[u8]) -> bool,
+    nth: usize,
+    fault: Fault,
+) -> impl FnMut(&mut ModelCard, &[u8]) -> Result<(Vec<u8>, u16), TransportError> {
+    let mut seen = 0;
     move |card, apdu| {
-        if !(armed && hit(apdu)) {
+        if hit(apdu) {
+            seen += 1;
+        }
+        if !(seen == nth && hit(apdu)) {
             return Ok(card.answer(apdu));
         }
-        armed = false;
+        seen += 1;
         match fault {
             Fault::Status(sw) => Ok((vec![], sw)),
             Fault::NotSent => Err(card_gone()),
@@ -2519,6 +2626,53 @@ fn each_stop_after_the_write_says_where_the_card_is() {
         assert_eq!(journal.cleared, 0, "row {i}");
         assert_eq!(card.admin_failures, 0, "row {i}");
         assert!(state.can_finish(), "row {i}");
+    }
+
+    // A card that drops admin rights on the write answers the first RESET
+    // RETRY COUNTER 6982, takes the admin PIN again in the form the probe
+    // implies, and the retry gets no answer: whether the card ran it is
+    // unknown.
+    for (i, (reset_kind, fault)) in [
+        (true, Fault::AnswerLost),
+        (true, Fault::NotSent),
+        (false, Fault::AnswerLost),
+        (false, Fault::NotSent),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (mut card, kind, implied) = if reset_kind {
+            (ModelCard::token2(), PinBehavior::Reset, hexbytes(SPEC_88))
+        } else {
+            (ModelCard::nitrokey(), PinBehavior::Kept, ADMIN.to_vec())
+        };
+        card.drops_admin_on_write = true;
+        let mut journal = MemJournal::default();
+        let run = run_on_through(&mut card, &mut journal, &mut faulting_nth(rrc, 2, fault));
+        assert_eq!(
+            stopped_at(&run),
+            (KdfStep::SetUserPin, S::NoAnswer),
+            "retry row {i}"
+        );
+        let n = run.sent.len();
+        assert_eq!(
+            run.sent[n - 3..],
+            [
+                rrc_apdu(&hexbytes(U)),
+                verify_apdu(0x83, &implied),
+                rrc_apdu(&hexbytes(U)),
+            ],
+            "retry row {i}"
+        );
+        assert_eq!(run.sws[n - 3..n - 1], [0x6982, OK], "retry row {i}");
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((Some(kind), false, false)),
+            "retry row {i}"
+        );
+        assert_eq!(journal.cleared, 0, "retry row {i}");
+        assert_eq!(card.admin_failures, 0, "retry row {i}");
+        assert!(S::NoAnswer.can_finish(), "retry row {i}");
     }
 }
 
@@ -3142,7 +3296,7 @@ fn a_mistyped_admin_pin_on_a_finish_run_says_where_the_record_left_the_card() {
     let reset = Some(PinBehavior::Reset);
     // The card kind, the record's progress, the VERIFY sent, where the
     // card is, and the record's progress after (the probe's is saved).
-    let cases: [(bool, Progress, Vec<u8>, S, Progress); 5] = [
+    let cases: [(bool, Progress, Vec<u8>, S, Progress); 4] = [
         (
             false,
             (None, false, false),
@@ -3157,15 +3311,8 @@ fn a_mistyped_admin_pin_on_a_finish_run_says_where_the_record_left_the_card() {
             S::PinsOldForm,
             (kept, false, false),
         ),
-        (
-            false,
-            (kept, true, false),
-            verify_apdu(0x83, wrong),
-            S::UserPinSet {
-                admin_default: false,
-            },
-            (kept, true, false),
-        ),
+        // (kept, true, false): the admin PIN's form is unknown there, see
+        // `finishing_when_the_admin_pins_form_is_unknown`.
         (
             false,
             (kept, true, true),
@@ -3226,15 +3373,11 @@ fn a_refused_default_admin_pin_on_a_finish_run_is_unexpected() {
     // PIN is set sends the default, not a typed PIN: a refusal means the
     // card holds PINs a known kind wouldn't. One admin try, then stop.
     let reset = Some(PinBehavior::Reset);
-    for (i, point) in [
-        (None, false, false),
-        (reset, false, false),
-        // The record lost its "admin PIN set" flag: the card already
-        // holds the new admin PIN.
-        (reset, true, false),
-    ]
-    .into_iter()
-    .enumerate()
+    // (reset, true, false) isn't one: the record may have lost its "admin
+    // PIN set" flag, see `finishing_when_the_admin_pins_form_is_unknown`.
+    for (i, point) in [(None, false, false), (reset, false, false)]
+        .into_iter()
+        .enumerate()
     {
         let (mut card, rec) = interrupted(true, point);
         card.pw3 = hexbytes(A);
@@ -3369,14 +3512,10 @@ fn the_first_admin_check_on_a_finish_run_tells_a_typo_from_a_blocked_pin() {
         (false, (kept, true, true), 0x6983, S::Unexpected),
         (false, (kept, false, false), 0x63C0, S::Unexpected),
         (false, (kept, false, false), 0x6982, S::PinsOldForm),
-        (
-            false,
-            (kept, true, false),
-            0x6982,
-            S::UserPinSet {
-                admin_default: false,
-            },
-        ),
+        // With the user PIN set, the admin PIN's form is unknown: a typo
+        // there gets one more VERIFY, in the new form, which the card
+        // (still holding the old one) refuses.
+        (false, (kept, true, false), 0x6982, S::AdminFormUnknown),
         (false, (kept, true, true), 0x6982, S::ResetCodeLeft),
         (true, (reset, true, true), 0x6982, S::NotReadBack),
     ];
@@ -3396,7 +3535,12 @@ fn the_first_admin_check_on_a_finish_run_tells_a_typo_from_a_blocked_pin() {
             "row {i}"
         );
         assert!(v83(run.sent.last().unwrap()), "row {i}");
-        assert_eq!(run.sent.len(), 1, "row {i}");
+        let sends = if expected == S::AdminFormUnknown {
+            2
+        } else {
+            1
+        };
+        assert_eq!(run.sent.len(), sends, "row {i}");
         assert_eq!(
             flags(&mut journal, &card),
             Some((rec.pins, rec.user_pin_set, rec.admin_pin_set)),
@@ -3404,4 +3548,149 @@ fn the_first_admin_check_on_a_finish_run_tells_a_typo_from_a_blocked_pin() {
         );
         assert_eq!(journal.cleared, 0, "row {i}");
     }
+}
+
+#[test]
+fn finishing_when_the_admin_pins_form_is_unknown() {
+    use KdfCardState as S;
+    // A record with the user PIN set and the admin PIN not: CHANGE
+    // REFERENCE DATA may have run anyway (its answer, or the save after
+    // it, lost). The expected form goes first; a typo answer with at
+    // least 2 tries left gets one VERIFY of the typed PIN in the new
+    // form. Verified: the admin PIN is set, so no CHANGE REFERENCE DATA.
+    // Refused, or too few tries for it: stop, without claiming a form.
+    let kdf = pgp::parse_kdf(&spec_do()).unwrap();
+    let wrong = b"11111111".as_slice();
+    let wrong_new = kdf.derive(pgp::PinRole::Admin, wrong).to_vec();
+    let (spec_88, a) = (hexbytes(SPEC_88), hexbytes(A));
+    let v83 = |pin: &[u8]| verify_apdu(0x83, pin);
+    for reset_kind in [false, true] {
+        let kind = if reset_kind {
+            PinBehavior::Reset
+        } else {
+            PinBehavior::Kept
+        };
+        // What the card is sent first: the admin PIN as the record says
+        // the card holds it.
+        let (expected_form, wrong_expected) = if reset_kind {
+            (spec_88.clone(), spec_88.clone())
+        } else {
+            (ADMIN.to_vec(), wrong.to_vec())
+        };
+
+        // (i) CHANGE REFERENCE DATA ran earlier: the new form verifies.
+        let (mut card, rec) = interrupted(reset_kind, (Some(kind), true, false));
+        card.pw3 = a.clone();
+        let (run, journal) = finish(&mut card, rec.clone());
+        let mut tail = vec![hexbytes(READ_F9)];
+        if !reset_kind {
+            tail.insert(0, hexbytes(CLEAR_RESET_CODE));
+        }
+        assert_eq!(
+            run.sent,
+            [vec![v83(&expected_form), v83(&a)], tail.clone()].concat(),
+            "{kind:?} (i)"
+        );
+        assert_eq!(
+            run.sws,
+            [vec![0x63C2, OK], vec![OK; tail.len()]].concat(),
+            "{kind:?} (i)"
+        );
+        assert!(!run
+            .sent
+            .iter()
+            .any(|x| x.starts_with(&hexbytes("00240083"))));
+        let done = run.result.unwrap();
+        assert_eq!(
+            (done.pins, done.finished_earlier_change),
+            (kind, true),
+            "{kind:?} (i)"
+        );
+        assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &a), "{kind:?} (i)");
+        assert_eq!(card.rc, None, "{kind:?} (i)");
+        assert_eq!(card.admin_failures, 1, "{kind:?} (i)");
+        assert_eq!(
+            journal.history,
+            progress(&rec, kind)[3..].to_vec(),
+            "{kind:?} (i)"
+        );
+        assert!(journal.records.is_empty(), "{kind:?} (i)");
+
+        // (ii) A genuine typo with 3 tries: two VERIFYs, then stop.
+        let (mut card, rec) = interrupted(reset_kind, (Some(kind), true, false));
+        if reset_kind {
+            // The earlier run set the admin PIN; the one typed now is wrong.
+            card.pw3 = a.clone();
+        }
+        let (run, mut journal) =
+            finish_through(&mut card, rec.clone(), (USER, wrong), &mut |card, apdu| {
+                Ok(card.answer(apdu))
+            });
+        assert_eq!(
+            stopped_at(&run),
+            (KdfStep::SetAdminPin, S::AdminFormUnknown),
+            "{kind:?} (ii)"
+        );
+        assert_eq!(
+            run.sent,
+            [v83(&wrong_expected), v83(&wrong_new)],
+            "{kind:?} (ii)"
+        );
+        assert_eq!(run.sws, [0x63C2, 0x63C1], "{kind:?} (ii)");
+        assert!(matches!(
+            cause_of(&run),
+            TransportError::OpenPgpPinRejected {
+                tries_remaining: Some(1)
+            }
+        ));
+        assert_eq!(card.admin_failures, 2, "{kind:?} (ii)");
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((Some(kind), true, false)),
+            "{kind:?} (ii)"
+        );
+        assert_eq!(journal.cleared, 0, "{kind:?} (ii)");
+        let message = run.result.unwrap_err().to_string();
+        assert!(
+            message.ends_with(
+                "KDF is now on and your user PIN is set; keyroost couldn't tell which form the \
+                 admin PIN is in."
+            ),
+            "{message}"
+        );
+
+        // (iii) The same typo with 2 tries at the start: the first refusal
+        // leaves 1, too few for a second VERIFY.
+        let (mut card, rec) = interrupted(reset_kind, (Some(kind), true, false));
+        if reset_kind {
+            card.pw3 = a.clone();
+        }
+        card.tries_pw3 = 2;
+        let (run, mut journal) =
+            finish_through(&mut card, rec.clone(), (USER, wrong), &mut |card, apdu| {
+                Ok(card.answer(apdu))
+            });
+        assert_eq!(
+            stopped_at(&run),
+            (KdfStep::SetAdminPin, S::AdminFormUnknown),
+            "{kind:?} (iii)"
+        );
+        assert_eq!(run.sent, [v83(&wrong_expected)], "{kind:?} (iii)");
+        assert_eq!(run.sws, [0x63C1], "{kind:?} (iii)");
+        assert_eq!(card.admin_failures, 1, "{kind:?} (iii)");
+        assert_eq!(
+            flags(&mut journal, &card),
+            Some((Some(kind), true, false)),
+            "{kind:?} (iii)"
+        );
+    }
+
+    // The new state: the card changed, the record stays, and running the
+    // same command again goes on from it.
+    assert!(S::AdminFormUnknown.changed() && S::AdminFormUnknown.can_finish());
+    assert_eq!(
+        S::AdminFormUnknown.sentence(KdfTarget::Off),
+        "KDF is now off and your user PIN is set; keyroost couldn't tell which form the admin \
+         PIN is in."
+    );
 }
