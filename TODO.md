@@ -311,19 +311,35 @@ plan's two-key manual steps were never executed):
   linking for the PC/SC path (and the dlopen item above changes that calculus).
   Think it through before committing.
 
-- **Turning an OpenPGP card's KDF setting on or off** from keyroost, in the
-  CLI and the app together. Since [#276](https://github.com/framefilter/keyroost/issues/276)
-  keyroost honors the setting (`gpg --card-edit` → `kdf-setup`) but doesn't
-  change it. Changing it resets the PINs, and how differs by card: GnuPG
-  leaves that to YubiKey and Gnuk cards, which reset their PINs themselves
-  when the setting is written; on other cards it runs its own sequence from
-  the host first (CHANGE REFERENCE DATA 83 → VERIFY 83 → RESET RETRY COUNTER
-  81 → clear the resetting code D3 → PUT DATA F9). An interruption partway
-  leaves the PINs and the setting out of step, so the order and the way back
-  need hardware evidence per vendor before anything is built. A YubiKey
-  refuses the change while keys are on the card. Needs "off" as well as "on",
-  and wording that says plainly the PINs go back to their defaults (user
-  123456, admin 12345678).
+- **Reset code for OpenPGP cards** — set a reset code (needs the admin PIN),
+  unlock a blocked user PIN with it, and remove it where the card allows (the
+  Nitrokey 3 accepts an empty PUT DATA D3; the YubiKey 5.7 refused it, 6A80),
+  in the CLI and the app's PINs row. Comparable: `gpg --card-edit` → `passwd`
+  → "set the Reset Code"; `ykman openpgp access set-reset-code` /
+  `unblock-pin --reset-code`. Once it exists, the KDF switch's "you can set a
+  new one" line can point at it.
+
+- **What keys can do that keyroost doesn't show yet** — a discussion item. Go
+  applet by applet (FIDO2, OATH, OpenPGP, PIV, Token2 OTP, Feitian OTP,
+  CanoKey, Molto2) through the spec and each vendor's own docs and tools,
+  list the card features keyroost doesn't expose, and sort them by how much a
+  normal user would miss them. Prompted by the OpenPGP reset code: the KDF
+  switch has to tell users their reset code stops working, but keyroost had
+  no way to show, set or use one, so users couldn't know they had one.
+
+- **Post-quantum cryptography (PQC): what to mark, and a Learn page** — a
+  discussion item. (1) Decide how keyroost marks each key algorithm it offers
+  (RSA, the ECC curves, Ed25519/X25519, the symmetric ones) against
+  post-quantum guidance: approved for PQC, acceptable for now or as a
+  transition step, or on the way out. Start from NIST's published PQC
+  standards (FIPS 203, 204 and 205) and NIST's transition guidance (IR 8547),
+  and check what the keys keyroost supports can actually do today. (2) A
+  short blurb on the Learn site: what PQC is, what it means for someone using
+  a hardware security key, and what (if anything) they should do. The topic
+  gets a lot of mainstream attention, so the wording must be calm and plain
+  for non-technical readers: say what is established, cite sources, and don't
+  repeat unverified claims about how fast current cryptography is being
+  broken.
 
 - **The app side of `fido credential compare`** — after v0.17. The CLI
   command from [#287](https://github.com/framefilter/keyroost/pull/287)

@@ -569,7 +569,7 @@ keyroostctl fido pin status --json</code></pre>
       <tr><td><code>keyroostctl feitian reset</code></td><td>Reset the Feitian OTP applet, then list its three slots to check they are empty. The key asks for a touch. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>
     </table></div>
     <h3 id="ref-openpgp">openpgp</h3>
-    <p class="kr-muted">Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, cardholder details, and reset</p>
+    <p class="kr-muted">Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, the KDF setting, cardholder details, and reset</p>
     <div class="kr-table-wrap"><table class="kr-table">
       <tr><th>Command</th><th>What it does</th></tr>
       <tr><td><code>keyroostctl openpgp info</code></td><td>Show card status: AID/serial, key algorithms and fingerprints, PIN retry counters, the signature counter, and the cardholder name/URL. No PIN or touch required</td></tr>
@@ -577,6 +577,9 @@ keyroostctl fido pin status --json</code></pre>
       <tr><td><code>keyroostctl openpgp pin verify</code></td><td>Check a PIN without changing anything (the user PIN, or the admin PIN with --admin)</td></tr>
       <tr><td><code>keyroostctl openpgp pin change</code></td><td>Change the user PIN, or the admin PIN with --admin</td></tr>
       <tr><td><code>keyroostctl openpgp pin unblock</code></td><td>Set a new user PIN using the admin PIN (after too many wrong user PINs)</td></tr>
+      <tr><td><code>keyroostctl openpgp kdf</code></td><td>Turn the card&#x27;s KDF setting on or off</td></tr>
+      <tr><td><code>keyroostctl openpgp kdf enable</code></td><td>Turn KDF on, keeping your PINs (experimental on card families keyroost hasn&#x27;t tested)</td></tr>
+      <tr><td><code>keyroostctl openpgp kdf disable</code></td><td>Turn KDF off, keeping your PINs (experimental on card families keyroost hasn&#x27;t tested)</td></tr>
       <tr><td><code>keyroostctl openpgp key</code></td><td>Generate, import or show the card&#x27;s keys, change when they expire, and list the algorithms it supports</td></tr>
       <tr><td><code>keyroostctl openpgp key generate</code></td><td>Generate a fresh key pair in a slot, replacing any key already there. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>
       <tr><td><code>keyroostctl openpgp key import</code></td><td>Put a new key set, a backup or an RSA key file onto the card, replacing the keys already there. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>

@@ -178,7 +178,12 @@ mod token2prog;
 pub use token2prog::Token2ProgSession;
 
 mod openpgp;
-pub use openpgp::{ImportKey, KeyImport, OpenPgpKdf, OpenPgpSession, OpenPgpStatus};
+pub use openpgp::{
+    ImportKey, KdfCardState, KdfJournal, KdfJournalRecord, KdfPending, KdfRefusal, KdfStep,
+    KdfSwitchCheck, KdfSwitchDone, KdfSwitchError, KdfTarget, KeyImport, OpenPgpKdf,
+    OpenPgpSession, OpenPgpStatus, PinBehavior, KDF_MIN_ADMIN_TRIES, KDF_RESET_CODE_GONE,
+    KDF_RESET_CODE_NOTE,
+};
 
 mod gzip;
 
@@ -296,6 +301,14 @@ pub enum TransportError {
     /// (the card can't check a hashed one). `pin` is "user PIN", "admin
     /// PIN" or "reset code". Nothing was sent.
     OpenPgpPinTooShort { pin: &'static str, min: usize },
+    /// A PIN longer than the card takes as typed (`C4`'s maximum, format
+    /// bit cleared). `pin` is "user PIN" or "admin PIN". Nothing was sent.
+    OpenPgpPinTooLong { pin: &'static str, max: usize },
+    /// The recovery record of a KDF change couldn't be saved, so the
+    /// setting wasn't written.
+    OpenPgpKdfRecordNotSaved(std::io::Error),
+    /// The KDF setting read back after a change isn't the one written.
+    OpenPgpKdfReadBackDiffers,
     /// A PIV applet response could not be parsed.
     PivParse(keyroost_piv::ParseError),
     /// No PIV applet is present on the selected card (`SW 6A82` on SELECT).
@@ -671,6 +684,15 @@ impl fmt::Display for TransportError {
             TransportError::OpenPgpPinTooShort { pin, min } => {
                 write!(f, "OpenPGP {pin} must be at least {min} characters")
             }
+            TransportError::OpenPgpPinTooLong { pin, max } => {
+                write!(f, "OpenPGP {pin} must be at most {max} characters")
+            }
+            TransportError::OpenPgpKdfRecordNotSaved(e) => {
+                write!(f, "couldn't save the KDF recovery file ({e})")
+            }
+            TransportError::OpenPgpKdfReadBackDiffers => {
+                write!(f, "the KDF setting read back isn't the one written")
+            }
             TransportError::PivParse(e) => write!(f, "PIV response parse error: {}", e),
             TransportError::NoPivApplet => write!(f, "no PIV applet on this card"),
             TransportError::PivManagementAuthFailed => {
@@ -1044,6 +1066,7 @@ impl std::error::Error for TransportError {
             TransportError::OpenPgpParse(e) => Some(e),
             TransportError::OpenPgpSlotMismatch(e) => Some(e),
             TransportError::OpenPgpKdfUnrecognized(e) => Some(e),
+            TransportError::OpenPgpKdfRecordNotSaved(e) => Some(e),
             TransportError::OpenPgpKeySetPartial { cause, .. } => Some(cause.as_ref()),
             TransportError::PivParse(e) => Some(e),
             TransportError::PivResetUnverifiedFailed(e)

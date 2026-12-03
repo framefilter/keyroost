@@ -53,6 +53,56 @@ pub fn get_kdf() -> Vec<u8> {
     crate::get_data(TAG_KDF)
 }
 
+/// The iteration count keyroost writes when it turns KDF on: 7,864,320 bytes
+/// hashed per PIN (`0x00780000`), the count GnuPG's `kdf-setup` writes.
+pub const KDF_WRITE_COUNT: u32 = 0x0078_0000;
+
+/// Length of each salt in the "on" value.
+pub const KDF_SALT_LEN: usize = 8;
+
+/// The "off" value: algorithm `00`, PINs sent as typed.
+pub const KDF_OFF_VALUE: [u8; 3] = [0x81, 0x01, 0x00];
+
+/// The "on" value (SHA-256, iterated and salted S2K) with `count` bytes
+/// hashed per PIN, in GnuPG's 110-byte form; the only form GnuPG and Gnuk
+/// accept; salts come from the caller (this layer has no RNG). `87` and `88`
+/// are the derived default PINs "123456" (user salt) and "12345678" (admin
+/// salt). A `count` the parser would refuse is refused here.
+///
+/// # Errors
+///
+/// [`KdfError::Count`] for a count of 0 or above [`KDF_MAX_COUNT`].
+pub fn kdf_on_value(
+    count: u32,
+    salt_user: &[u8; KDF_SALT_LEN],
+    salt_reset: &[u8; KDF_SALT_LEN],
+    salt_admin: &[u8; KDF_SALT_LEN],
+) -> Result<Vec<u8>, KdfError> {
+    if count == 0 || count > KDF_MAX_COUNT {
+        return Err(KdfError::Count(count));
+    }
+    let user = iter_salted_s2k(KdfHash::Sha256, count, salt_user, b"123456");
+    let admin = iter_salted_s2k(KdfHash::Sha256, count, salt_admin, b"12345678");
+    let mut v = vec![0x81, 0x01, 0x03, 0x82, 0x01, 0x08, 0x83, 0x04];
+    v.extend_from_slice(&count.to_be_bytes());
+    for (tag, salt) in [(0x84, salt_user), (0x85, salt_reset), (0x86, salt_admin)] {
+        v.extend_from_slice(&[tag, KDF_SALT_LEN as u8]);
+        v.extend_from_slice(salt);
+    }
+    v.extend_from_slice(&[0x87, 0x20]);
+    v.extend_from_slice(&user);
+    v.extend_from_slice(&[0x88, 0x20]);
+    v.extend_from_slice(&admin);
+    Ok(v)
+}
+
+/// `PUT DATA 00F9` — write the KDF setting: `00 DA 00 F9 Lc value`. Needs
+/// the admin PIN verified.
+#[must_use]
+pub fn put_kdf(value: &[u8]) -> Vec<u8> {
+    crate::put_data(TAG_KDF, value)
+}
+
 /// The hash a KDF setting names (`82`).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -415,6 +465,75 @@ fn iter_salted_s2k(hash: KdfHash, count: u32, salt: &[u8], pin: &[u8]) -> Zeroiz
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SALT_RESET: [u8; KDF_SALT_LEN] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
+
+    #[test]
+    fn encoder_reproduces_the_spec_example() {
+        let v = kdf_on_value(0x0001_86A0, b"01234567", &SALT_RESET, b"ABCDEFGH").unwrap();
+        assert_eq!(v.len(), 110);
+        assert_eq!(v, spec_do());
+        let kdf = parse_kdf(&v).unwrap();
+        assert_eq!(
+            kdf.derive(PinRole::User, b"123456").as_slice(),
+            hexbytes(SPEC_87)
+        );
+        assert_eq!(
+            kdf.derive(PinRole::Admin, b"12345678").as_slice(),
+            hexbytes(SPEC_88)
+        );
+    }
+
+    #[test]
+    fn encoder_writes_gnupgs_layout_at_the_write_count() {
+        let v = kdf_on_value(KDF_WRITE_COUNT, b"01234567", &SALT_RESET, b"ABCDEFGH").unwrap();
+        assert_eq!(v.len(), 110);
+        assert_eq!(
+            v[0..14],
+            [0x81, 0x01, 0x03, 0x82, 0x01, 0x08, 0x83, 0x04, 0x00, 0x78, 0x00, 0x00, 0x84, 0x08]
+        );
+        assert_eq!(&v[14..22], b"01234567");
+        assert_eq!(v[22..24], [0x85, 0x08]);
+        assert_eq!(v[24..32], SALT_RESET);
+        assert_eq!(v[32..34], [0x86, 0x08]);
+        assert_eq!(&v[34..42], b"ABCDEFGH");
+        assert_eq!(v[42..44], [0x87, 0x20]);
+        assert_eq!(
+            v[44..76],
+            hexbytes("B455869956D3D63DCED26B1BCFE6267DE60DDC5E35DD671D4E2476411CF3AA3A")[..]
+        );
+        assert_eq!(v[76..78], [0x88, 0x20]);
+        assert_eq!(
+            v[78..110],
+            hexbytes("BBF1FC10075F2C12DFA208B19D683D07CD252F3327DBA4452932EE5CC20480B0")[..]
+        );
+        let kdf = parse_kdf(&v).unwrap();
+        assert_eq!(params(&kdf).count(), 7_864_320);
+    }
+
+    #[test]
+    fn encoder_refuses_counts_the_parser_would() {
+        assert_eq!(
+            kdf_on_value(0, b"01234567", &SALT_RESET, b"ABCDEFGH"),
+            Err(KdfError::Count(0))
+        );
+        assert_eq!(
+            kdf_on_value(KDF_MAX_COUNT + 1, b"01234567", &SALT_RESET, b"ABCDEFGH"),
+            Err(KdfError::Count(65_011_713))
+        );
+    }
+
+    #[test]
+    fn off_value_and_put_kdf_apdus() {
+        assert_eq!(parse_kdf(&KDF_OFF_VALUE), Ok(Kdf::Off));
+        assert_eq!(
+            put_kdf(&KDF_OFF_VALUE),
+            [0x00, 0xDA, 0x00, 0xF9, 0x03, 0x81, 0x01, 0x00]
+        );
+        let apdu = put_kdf(&spec_do());
+        assert_eq!(apdu[..5], [0x00, 0xDA, 0x00, 0xF9, 0x6E]);
+        assert_eq!(apdu.len(), 115);
+    }
 
     fn hexbytes(s: &str) -> Vec<u8> {
         let clean: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();

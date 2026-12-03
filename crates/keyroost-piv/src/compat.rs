@@ -1564,11 +1564,10 @@ const YUBIKEY_APPLET_VERDICTS: &[ExtensionVerdicts] = &[
             verdict: Verdict::KnownSupported,
         }],
     },
-    // `PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::{TripleDes,Aes128,
-    // Aes192,Aes256})` joins this row: every YubiKey firmware generation
-    // observed accepts all four as the management key's algorithm too, same
-    // universal `[]` `Verdict::KnownSupported` as RESET/SET PIN RETRIES/SET
-    // MANAGEMENT KEY.
+    // `PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::TripleDes)` joins
+    // this row: every YubiKey firmware generation takes a 3DES management key,
+    // same universal `[]` `Verdict::KnownSupported` as RESET/SET PIN
+    // RETRIES/SET MANAGEMENT KEY.
     ExtensionVerdicts {
         extensions: &[
             PivExtension::Reset,
@@ -1579,14 +1578,34 @@ const YUBIKEY_APPLET_VERDICTS: &[ExtensionVerdicts] = &[
             PivExtension::SlotKeyAlgorithm(KeyAlg::EccP256),
             PivExtension::SlotKeyAlgorithm(KeyAlg::EccP384),
             PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::TripleDes),
-            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes128),
-            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes192),
-            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes256),
         ],
         verdicts: &[VersionVerdict {
             version: &[],
             verdict: Verdict::KnownSupported,
         }],
+    },
+    // AES management keys: "YubiKey firmware 5.4 and up also support AES-128
+    // (algorithm 08), AES-192 (algorithm 0A) and AES-256 (algorithm 0C) keys
+    // for PIV management"
+    // (<https://developers.yubico.com/PIV/Introduction/YubiKey_and_PIV.html>).
+    // A YubiKey 4 or NEO, and a YubiKey 5 before 5.4, takes 3DES only. Same
+    // two-tier shape as the Attest row.
+    ExtensionVerdicts {
+        extensions: &[
+            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes128),
+            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes192),
+            PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Aes256),
+        ],
+        verdicts: &[
+            VersionVerdict {
+                version: &[],
+                verdict: Verdict::KnownUnsupported,
+            },
+            VersionVerdict {
+                version: &[5, 4],
+                verdict: Verdict::KnownSupported,
+            },
+        ],
     },
     // `PivExtension::ManagementKeyAlgorithm(MgmtAlgChoice::Delete)` joins
     // this row: no standard PIV equivalent, since YubiKey's management key
@@ -5361,6 +5380,42 @@ mod tests {
         ] {
             assert!(suffix.ends_with('.'), "{suffix:?}");
             assert!(!suffix.is_empty());
+        }
+    }
+
+    // --- YubiKey: AES management keys from firmware 5.4 -----------------
+
+    /// Yubico documents AES management keys as "YubiKey firmware 5.4 and up"
+    /// (<https://developers.yubico.com/PIV/Introduction/YubiKey_and_PIV.html>),
+    /// so a YubiKey 4 or NEO, and a YubiKey 5 before 5.4, takes 3DES only.
+    #[test]
+    fn yubikey_aes_management_keys_need_firmware_5_4() {
+        let gate = |alg, v: &[u8]| {
+            resolve(
+                PivExtension::ManagementKeyAlgorithm(alg),
+                AppletFingerprint::YubiKey,
+                Some(v),
+                None,
+            )
+        };
+        for alg in [
+            MgmtAlgChoice::Aes128,
+            MgmtAlgChoice::Aes192,
+            MgmtAlgChoice::Aes256,
+        ] {
+            for old in [&[1u8, 0, 4][..], &[4, 3, 7], &[5, 2, 7], &[5, 3, 4]] {
+                assert_eq!(gate(alg, old), FeatureGate::Unsupported, "{alg:?} {old:?}");
+            }
+            for new in [&[5u8, 4][..], &[5, 4, 3], &[5, 7, 4]] {
+                assert_eq!(gate(alg, new), FeatureGate::Supported, "{alg:?} {new:?}");
+            }
+        }
+        for v in [&[4u8, 3, 7][..], &[5, 7, 4]] {
+            assert_eq!(
+                gate(MgmtAlgChoice::TripleDes, v),
+                FeatureGate::Supported,
+                "{v:?}"
+            );
         }
     }
 
