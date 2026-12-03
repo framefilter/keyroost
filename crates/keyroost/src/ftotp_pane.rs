@@ -785,17 +785,6 @@ impl App {
                 app.help_dot(ui, p, "feitian");
             },
             |app, ui| {
-                if theme::button(ui, p, BtnKind::Primary, "+ Add account").clicked() {
-                    // FtotpAddDialog has a Drop impl (wipes the typed seed),
-                    // so `..Default` struct-update isn't allowed.
-                    let mut dlg = FtotpAddDialog::default();
-                    dlg.open = true;
-                    app.ftotp.add = dlg;
-                    // A reopened form starts masked, whatever a reveal
-                    // toggle was left at.
-                    app.secret_reveal.insert("ftotp-add-secret", false);
-                }
-                ui.add_space(6.0);
                 if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked() {
                     if let Some(id) = app.selected_device.clone() {
                         app.import_pick_file(crate::import_flow::Origin::View(
@@ -805,6 +794,17 @@ impl App {
                             },
                         ));
                     }
+                }
+                ui.add_space(6.0);
+                if theme::button(ui, p, BtnKind::Primary, "+ Add account").clicked() {
+                    // FtotpAddDialog has a Drop impl (wipes the typed seed),
+                    // so `..Default` struct-update isn't allowed.
+                    let mut dlg = FtotpAddDialog::default();
+                    dlg.open = true;
+                    app.ftotp.add = dlg;
+                    // A reopened form starts masked, whatever a reveal
+                    // toggle was left at.
+                    app.secret_reveal.insert("ftotp-add-secret", false);
                 }
             },
         );

@@ -20061,12 +20061,13 @@ impl App {
     }
 
     /// A settings row: `left` (a label, its help dot, any markers) and
-    /// `right` (the row's buttons and inputs, added right to left as in a
-    /// `Layout::right_to_left` row) on one line when both fit. When they
-    /// don't, `right` moves to a right-aligned line of its own under `left`
-    /// and wraps there, so no control is hidden or drawn over another. Both
-    /// groups are first laid out invisibly to measure them; nothing in that
-    /// pass can be clicked.
+    /// `right` (the row's buttons and inputs, added in reading order, left to
+    /// right) on one line when both fit, the group flush to the right edge and
+    /// the label centered on the buttons' height. When they don't, `right`
+    /// moves to a line of its own under `left`, left-aligned, and wraps there
+    /// in the same reading order, so no control is hidden or drawn over
+    /// another. Both groups are first laid out invisibly to measure them;
+    /// nothing in that pass can be clicked.
     fn adaptive_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -20075,15 +20076,12 @@ impl App {
     ) {
         let room = ui.available_rect_before_wrap();
         let mut measure =
-            |app: &mut Self,
-             salt: &str,
-             layout: egui::Layout,
-             add: &mut dyn FnMut(&mut Self, &mut egui::Ui)| {
+            |app: &mut Self, salt: &str, add: &mut dyn FnMut(&mut Self, &mut egui::Ui)| {
                 let mut m = ui.new_child(
                     egui::UiBuilder::new()
                         .id_salt(("adaptive-row-measure", salt))
                         .max_rect(room)
-                        .layout(layout)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center))
                         .invisible()
                         .sizing_pass(),
                 );
@@ -20091,26 +20089,17 @@ impl App {
                 add(app, &mut m);
                 m.min_rect().width()
             };
-        let left_w = measure(
-            self,
-            "left",
-            egui::Layout::left_to_right(egui::Align::Center),
-            &mut left,
-        );
-        let right_w = measure(
-            self,
-            "right",
-            egui::Layout::right_to_left(egui::Align::Center),
-            &mut right,
-        );
+        let left_w = measure(self, "left", &mut left);
+        let right_w = measure(self, "right", &mut right);
         let gap = 12.0 + 2.0 * ui.spacing().item_spacing.x;
         if left_w + gap + right_w <= room.width() {
             ui.horizontal(|ui| {
+                ui.set_min_height(theme::BUTTON_HEIGHT);
                 left(self, ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    right(self, ui);
-                });
+                let spacing = ui.spacing().item_spacing.x;
+                ui.add_space((room.width() - left_w - right_w - spacing).max(0.0));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                right(self, ui);
             });
         } else {
             ui.horizontal(|ui| left(self, ui));
@@ -20120,8 +20109,8 @@ impl App {
             // (wrapping grows it): a bare `with_layout` here would take the
             // whole remaining height and center the group in it.
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                egui::vec2(ui.available_width(), theme::BUTTON_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     right(self, ui);
@@ -21100,45 +21089,25 @@ impl App {
                 theme::pill(ui, "live", p.ok, p.ok_soft());
             },
             |app, ui| {
-                // Window control at the outer right in both states: an icon-only
-                // affordance (detach glyph / its mirror) rather than a verb in
-                // the row of text actions. The hit box is a full button-height
-                // 32px tall so `Align::Center` lines the 18px glyph up with the
-                // adjacent buttons and the "APDU trace" checkbox — a bare 18px
-                // rect, allocated first in this row, centres against the row
-                // before the buttons have grown it and ends up sitting high.
-                let (wrect, wresp) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::click());
-                if detached {
-                    paint_reattach_icon(ui, wrect.center(), p.txt2);
-                    if wresp
-                        .on_hover_text("Dock back into the main window")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.log_detached = false;
-                    }
-                } else {
-                    paint_detach_icon(ui, wrect.center(), p.txt2);
-                    if wresp
-                        .on_hover_text("Open in a separate window")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.log_detached = true;
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Ghost, "Collapse").clicked() {
-                        app.log_open = false;
-                    }
+                // Reading order, left to right; the window control sits at the outer
+                // right in both states.
+                // Runtime toggle for the worker thread's APDU capture
+                // (see `Worker::spawn`) — no CLI flag, no restart:
+                // flip it, and the very next device operation's trace
+                // shows up under its log entry.
+                let mut trace_on = app.apdu_trace.load(std::sync::atomic::Ordering::Relaxed);
+                if ui
+                    .checkbox(&mut trace_on, "APDU trace")
+                    .on_hover_text(
+                        "Record the exact traffic with the key under each entry. \
+                         While it's on, every read and refresh gets an entry too.",
+                    )
+                    .changed()
+                {
+                    app.apdu_trace
+                        .store(trace_on, std::sync::atomic::Ordering::Relaxed);
                 }
-                ui.add_space(4.0);
-                if theme::button(ui, p, BtnKind::Ghost, "Clear").clicked() {
-                    // Drop every entry (and its APDU trace); the next device
-                    // operation starts the log fresh.
-                    app.log.clear();
-                }
-                ui.add_space(4.0);
+                ui.add_space(10.0);
                 if theme::button(ui, p, BtnKind::Ghost, "Copy").clicked() {
                     // Traces ride along, indented under the entry they
                     // belong to — the point of the APDU trace is
@@ -21165,22 +21134,43 @@ impl App {
                     // code; a pending auto-clear would clobber it.
                     app.clipboard_clear_at = None;
                 }
-                ui.add_space(10.0);
-                // Runtime toggle for the worker thread's APDU capture
-                // (see `Worker::spawn`) — no CLI flag, no restart:
-                // flip it, and the very next device operation's trace
-                // shows up under its log entry.
-                let mut trace_on = app.apdu_trace.load(std::sync::atomic::Ordering::Relaxed);
-                if ui
-                    .checkbox(&mut trace_on, "APDU trace")
-                    .on_hover_text(
-                        "Record the exact traffic with the key under each entry. \
-                         While it's on, every read and refresh gets an entry too.",
-                    )
-                    .changed()
-                {
-                    app.apdu_trace
-                        .store(trace_on, std::sync::atomic::Ordering::Relaxed);
+                ui.add_space(4.0);
+                if theme::button(ui, p, BtnKind::Ghost, "Clear").clicked() {
+                    // Drop every entry (and its APDU trace); the next device
+                    // operation starts the log fresh.
+                    app.log.clear();
+                }
+                ui.add_space(4.0);
+                if !detached {
+                    if theme::button(ui, p, BtnKind::Ghost, "Collapse").clicked() {
+                        app.log_open = false;
+                    }
+                    ui.add_space(6.0);
+                }
+                // An icon-only affordance (detach glyph / its mirror) rather than a verb in
+                // the row of text actions. The hit box is a full button-height
+                // 32px tall so `Align::Center` lines the 18px glyph up with the
+                // adjacent buttons and the "APDU trace" checkbox.
+                let (wrect, wresp) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::click());
+                if detached {
+                    paint_reattach_icon(ui, wrect.center(), p.txt2);
+                    if wresp
+                        .on_hover_text("Dock back into the main window")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.log_detached = false;
+                    }
+                } else {
+                    paint_detach_icon(ui, wrect.center(), p.txt2);
+                    if wresp
+                        .on_hover_text("Open in a separate window")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.log_detached = true;
+                    }
                 }
             },
         );
@@ -22690,6 +22680,15 @@ impl App {
                         // nothing to offer.
                         PinSupport::Unknown | PinSupport::Unsupported => return,
                     };
+                    // Lock the whole session here, where the lock/unlock state
+                    // lives — locking ends access to passkeys, fingerprints and
+                    // settings alike, so it doesn't belong inside one panel.
+                    if app.security_keys.session.is_some() {
+                        if theme::button(ui, p, BtnKind::Ghost, "Lock").clicked() {
+                            app.lock_session();
+                        }
+                        ui.add_space(6.0);
+                    }
                     if theme::button(ui, p, kind, label).clicked() {
                         let open = !app.security_keys.change_pin.open;
                         // Replacing the dialog drops the old one, whose Drop
@@ -22697,15 +22696,6 @@ impl App {
                         app.security_keys.change_pin = ChangePinDialog::default();
                         app.security_keys.change_pin.open = open;
                         app.security_keys.error = None;
-                    }
-                    // Lock the whole session here, where the lock/unlock state
-                    // lives — locking ends access to passkeys, fingerprints and
-                    // settings alike, so it doesn't belong inside one panel.
-                    if app.security_keys.session.is_some() {
-                        ui.add_space(6.0);
-                        if theme::button(ui, p, BtnKind::Ghost, "Lock").clicked() {
-                            app.lock_session();
-                        }
                     }
                 },
             );
@@ -24012,14 +24002,6 @@ impl App {
                 app.help_dot(ui, p, "large_blobs");
             },
             |app, ui| {
-                let add_label = if app.security_keys.lb_show_add {
-                    "Close"
-                } else {
-                    "Add"
-                };
-                if theme::button(ui, p, BtnKind::Ghost, add_label).clicked() {
-                    app.security_keys.lb_show_add = !app.security_keys.lb_show_add;
-                }
                 // "Clear all storage" wipes every entry — the only way to erase
                 // plaintext notes a FIDO reset leaves behind. Show it only when
                 // there is something to clear and the session is unlocked (the
@@ -24033,7 +24015,6 @@ impl App {
                     .unwrap_or(0);
                 let unlocked = app.security_keys.session.is_some();
                 if entry_count > 0 && unlocked {
-                    ui.add_space(8.0);
                     if theme::button(ui, p, BtnKind::Danger, "Clear all storage").clicked() {
                         app.security_keys.lb_confirm_clear = true;
                         app.security_keys.lb_keep_name = app
@@ -24042,6 +24023,15 @@ impl App {
                             .as_ref()
                             .is_some_and(device::keep_name_default);
                     }
+                    ui.add_space(8.0);
+                }
+                let add_label = if app.security_keys.lb_show_add {
+                    "Close"
+                } else {
+                    "Add"
+                };
+                if theme::button(ui, p, BtnKind::Ghost, add_label).clicked() {
+                    app.security_keys.lb_show_add = !app.security_keys.lb_show_add;
                 }
             },
         );
@@ -24214,27 +24204,6 @@ impl App {
                         );
                     },
                     |app, ui| {
-                        if theme::button(ui, p, BtnKind::Danger, "Delete").clicked() {
-                            delete_request = Some(idx);
-                        }
-                        let is_open = selected == Some(idx);
-                        let toggle = if is_open { "Hide bytes" } else { "View bytes" };
-                        if theme::button(ui, p, BtnKind::Ghost, toggle).clicked() {
-                            app.security_keys.lb_selected =
-                                if is_open { None } else { Some(idx) };
-                        }
-                        // The key's name is changed with Rename, never here.
-                        if matches!(classification, EntryKind::KeyName(_)) {
-                            theme::button_disabled(ui, p, "Edit")
-                                .on_hover_text("Change it with Rename");
-                        }
-                        // Edit only applies to keyroost's own notes.
-                        if note_text.is_some()
-                            && editing != Some(idx)
-                            && theme::button(ui, p, BtnKind::Ghost, "Edit").clicked()
-                        {
-                            start_edit = Some((idx, note_text.clone().unwrap_or_default()));
-                        }
                         // Export is read-only, so it's always available
                         // regardless of session lock state.
                         if theme::button(ui, p, BtnKind::Ghost, "Export\u{2026}").clicked() {
@@ -24245,6 +24214,27 @@ impl App {
                                 &[("All files", &["*"])],
                                 Some(&default_name),
                             );
+                        }
+                        // Edit only applies to keyroost's own notes.
+                        if note_text.is_some()
+                            && editing != Some(idx)
+                            && theme::button(ui, p, BtnKind::Ghost, "Edit").clicked()
+                        {
+                            start_edit = Some((idx, note_text.clone().unwrap_or_default()));
+                        }
+                        // The key's name is changed with Rename, never here.
+                        if matches!(classification, EntryKind::KeyName(_)) {
+                            theme::button_disabled(ui, p, "Edit")
+                                .on_hover_text("Change it with Rename");
+                        }
+                        let is_open = selected == Some(idx);
+                        let toggle = if is_open { "Hide bytes" } else { "View bytes" };
+                        if theme::button(ui, p, BtnKind::Ghost, toggle).clicked() {
+                            app.security_keys.lb_selected =
+                                if is_open { None } else { Some(idx) };
+                        }
+                        if theme::button(ui, p, BtnKind::Danger, "Delete").clicked() {
+                            delete_request = Some(idx);
                         }
                     },
                 );
@@ -28366,12 +28356,12 @@ impl App {
                     app.help_dot(ui, p, "pgp-card-details");
                 },
                 |_, ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Set URL\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::SetUrl);
-                    }
-                    ui.add_space(6.0);
                     if theme::button(ui, p, BtnKind::Default, "Set name\u{2026}").clicked() {
                         open_modal = Some(OpenPgpCredKind::SetName);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Set URL\u{2026}").clicked() {
+                        open_modal = Some(OpenPgpCredKind::SetUrl);
                     }
                 },
             );
@@ -28427,31 +28417,25 @@ impl App {
                     app.help_dot(ui, p, "pin");
                 },
                 |_, ui| {
-                    // Laid out right to left: the KDF button (and its
-                    // Experimental pill) comes last. Sized to the pair, so a
-                    // row that wraps moves them to the next line together.
-                    let pair = egui::vec2(
-                        kdf_pair_width(ui, kdf_label, kdf_untested),
-                        theme::BUTTON_HEIGHT,
-                    );
-                    let rtl = egui::Layout::right_to_left(egui::Align::Center);
-                    ui.allocate_ui_with_layout(pair, rtl, |ui| {
-                        if let Some(target) = kdf_offered {
-                            if kdf_untested {
-                                theme::pill(ui, "Experimental", p.warn, p.warn_soft())
-                                    .on_hover_text(KDF_UNTESTED_HOVER);
-                                ui.add_space(KDF_PILL_GAP);
-                            }
-                            if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
-                                open_modal = Some(OpenPgpCredKind::kdf(target));
-                            }
-                        } else {
-                            let r = theme::button_disabled(ui, p, kdf_label);
-                            if let Some(why) = kdf_off_reason {
-                                r.on_hover_text(why);
-                            }
-                        }
-                    });
+                    if theme::button(ui, p, BtnKind::Default, "Change user PIN\u{2026}").clicked() {
+                        open_modal = Some(OpenPgpCredKind::ChangeUserPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Change admin PIN\u{2026}").clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::ChangeAdminPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Unblock user PIN\u{2026}").clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::UnblockUserPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, &reset_code_button_label(tries_rc))
+                        .clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::SetResetCode);
+                    }
                     ui.add_space(6.0);
                     if remove_reset_code_shown(tries_rc) {
                         if theme::button(ui, p, BtnKind::Default, "Remove reset code\u{2026}")
@@ -28461,25 +28445,31 @@ impl App {
                         }
                         ui.add_space(6.0);
                     }
-                    if theme::button(ui, p, BtnKind::Default, &reset_code_button_label(tries_rc))
-                        .clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::SetResetCode);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Unblock user PIN\u{2026}").clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::UnblockUserPin);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change admin PIN\u{2026}").clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::ChangeAdminPin);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change user PIN\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::ChangeUserPin);
-                    }
+                    // The KDF button (and its Experimental pill) comes last.
+                    // Sized to the pair, so a row that wraps moves them to
+                    // the next line together.
+                    let pair = egui::vec2(
+                        kdf_pair_width(ui, kdf_label, kdf_untested),
+                        theme::BUTTON_HEIGHT,
+                    );
+                    let ltr = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(pair, ltr, |ui| {
+                        if let Some(target) = kdf_offered {
+                            if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
+                                open_modal = Some(OpenPgpCredKind::kdf(target));
+                            }
+                            if kdf_untested {
+                                ui.add_space(KDF_PILL_GAP);
+                                theme::pill(ui, "Experimental", p.warn, p.warn_soft())
+                                    .on_hover_text(KDF_UNTESTED_HOVER);
+                            }
+                        } else {
+                            let r = theme::button_disabled(ui, p, kdf_label);
+                            if let Some(why) = kdf_off_reason {
+                                r.on_hover_text(why);
+                            }
+                        }
+                    });
                 },
             );
 
@@ -28498,9 +28488,10 @@ impl App {
                     app.help_dot(ui, p, "pgp-backup");
                 },
                 |_, ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Restore a backup\u{2026}").clicked()
+                    if theme::button(ui, p, BtnKind::Default, "Change expiry date\u{2026}")
+                        .clicked()
                     {
-                        open_modal = Some(OpenPgpCredKind::RestoreBackup);
+                        open_modal = Some(OpenPgpCredKind::ChangeExpiry);
                     }
                     ui.add_space(6.0);
                     if theme::button(ui, p, BtnKind::Default, "Create keys with a backup\u{2026}")
@@ -28509,10 +28500,9 @@ impl App {
                         open_modal = Some(OpenPgpCredKind::CreateWithBackup);
                     }
                     ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change expiry date\u{2026}")
-                        .clicked()
+                    if theme::button(ui, p, BtnKind::Default, "Restore a backup\u{2026}").clicked()
                     {
-                        open_modal = Some(OpenPgpCredKind::ChangeExpiry);
+                        open_modal = Some(OpenPgpCredKind::RestoreBackup);
                     }
                 },
             );
@@ -29032,16 +29022,16 @@ impl App {
                         app.help_dot(ui, p, "pin");
                     },
                     |_, ui| {
-                        if theme::button(ui, p, BtnKind::Default, "Unblock PIN\u{2026}").clicked() {
-                            open_unblock = true;
+                        if theme::button(ui, p, BtnKind::Default, "Change PIN\u{2026}").clicked() {
+                            open_change_pin = true;
                         }
                         ui.add_space(6.0);
                         if theme::button(ui, p, BtnKind::Default, "Change PUK\u{2026}").clicked() {
                             open_change_puk = true;
                         }
                         ui.add_space(6.0);
-                        if theme::button(ui, p, BtnKind::Default, "Change PIN\u{2026}").clicked() {
-                            open_change_pin = true;
+                        if theme::button(ui, p, BtnKind::Default, "Unblock PIN\u{2026}").clicked() {
+                            open_unblock = true;
                         }
                     },
                 );
@@ -29073,15 +29063,6 @@ impl App {
                         }
                     },
                     |app, ui| {
-                        if matches!(set_retries_gate, FeatureGate::Unsupported) {
-                            theme::button_disabled(ui, p, "Set retry counts\u{2026}")
-                                .on_hover_text(set_retries_blocked_hint.as_str());
-                        } else if theme::button(ui, p, BtnKind::Default, "Set retry counts\u{2026}")
-                            .clicked()
-                        {
-                            open_set_retries = true;
-                        }
-                        ui.add_space(8.0);
                         let retries_unsupported = matches!(set_retries_gate, FeatureGate::Unsupported);
                         // A disabled `DragValue` still renders whatever number
                         // `app.piv.retries_{pin,puk}` currently holds — the
@@ -29102,28 +29083,6 @@ impl App {
                                 format!("{}", n as u8)
                             }
                         };
-                        ui.add_enabled(
-                            !retries_unsupported,
-                            egui::DragValue::new(&mut app.piv.retries_puk)
-                                .range(1..=15u8)
-                                .custom_formatter(blank_when_unsupported),
-                        );
-                        ui.label(
-                            egui::RichText::new("New PUK tries")
-                                .font(theme::f_reg(13.0))
-                                .color(p.txt2),
-                        )
-                        .on_hover_text(
-                            "The count to set, not the key's current one. Setting it also \
-                             resets the PIN and PUK to their defaults.",
-                        );
-                        ui.add_space(8.0);
-                        ui.add_enabled(
-                            !retries_unsupported,
-                            egui::DragValue::new(&mut app.piv.retries_pin)
-                                .range(1..=15u8)
-                                .custom_formatter(blank_when_unsupported),
-                        );
                         ui.label(
                             egui::RichText::new("New PIN tries")
                                 .font(theme::f_reg(13.0))
@@ -29133,6 +29092,37 @@ impl App {
                             "The count to set, not the key's current one. Setting it also \
                              resets the PIN and PUK to their defaults.",
                         );
+                        ui.add_enabled(
+                            !retries_unsupported,
+                            egui::DragValue::new(&mut app.piv.retries_pin)
+                                .range(1..=15u8)
+                                .custom_formatter(blank_when_unsupported),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("New PUK tries")
+                                .font(theme::f_reg(13.0))
+                                .color(p.txt2),
+                        )
+                        .on_hover_text(
+                            "The count to set, not the key's current one. Setting it also \
+                             resets the PIN and PUK to their defaults.",
+                        );
+                        ui.add_enabled(
+                            !retries_unsupported,
+                            egui::DragValue::new(&mut app.piv.retries_puk)
+                                .range(1..=15u8)
+                                .custom_formatter(blank_when_unsupported),
+                        );
+                        ui.add_space(8.0);
+                        if matches!(set_retries_gate, FeatureGate::Unsupported) {
+                            theme::button_disabled(ui, p, "Set retry counts\u{2026}")
+                                .on_hover_text(set_retries_blocked_hint.as_str());
+                        } else if theme::button(ui, p, BtnKind::Default, "Set retry counts\u{2026}")
+                            .clicked()
+                        {
+                            open_set_retries = true;
+                        }
                     },
                 );
 
@@ -29203,15 +29193,6 @@ impl App {
                         }
                     },
                     |app, ui| {
-                        if matches!(change_mgmt_key_gate, FeatureGate::Unsupported) {
-                            theme::button_disabled(ui, p, "Change management key\u{2026}")
-                                .on_hover_text(change_mgmt_key_blocked_hint.as_str());
-                        } else if theme::button(ui, p, BtnKind::Default, "Change management key\u{2026}")
-                            .clicked()
-                        {
-                            open_change_mgmt = true;
-                        }
-                        ui.add_space(8.0);
                         // `mgmt_key_unsupported` (computed above, alongside
                         // `mgmt_alg_unverified`) is the same `Unsupported`-only
                         // gate the "Change management key…" button above
@@ -29228,6 +29209,15 @@ impl App {
                         })
                         .response
                         .on_disabled_hover_text(change_mgmt_key_blocked_hint.as_str());
+                        ui.add_space(8.0);
+                        if matches!(change_mgmt_key_gate, FeatureGate::Unsupported) {
+                            theme::button_disabled(ui, p, "Change management key\u{2026}")
+                                .on_hover_text(change_mgmt_key_blocked_hint.as_str());
+                        } else if theme::button(ui, p, BtnKind::Default, "Change management key\u{2026}")
+                            .clicked()
+                        {
+                            open_change_mgmt = true;
+                        }
                     },
                 );
 
@@ -29731,11 +29721,11 @@ impl App {
                         }
                     },
                     |app, ui| {
+                        piv_keyalg_combo(ui, "piv-gen-alg", &mut app.piv.gen_alg, keyalg_gate);
+                        ui.add_space(8.0);
                         if theme::button(ui, p, BtnKind::Default, "Generate\u{2026}").clicked() {
                             open_generate = true;
                         }
-                        ui.add_space(8.0);
-                        piv_keyalg_combo(ui, "piv-gen-alg", &mut app.piv.gen_alg, keyalg_gate);
                     },
                 );
                 // Derived from the per-device session cache rather than a
@@ -29837,8 +29827,6 @@ impl App {
                         );
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "piv-certificate");
-                        // right_to_left: add "Self-signed" first so it sits at the
-                        // far right, then "Sign & save CSR" to its left.
                     },
                     |_, ui| {
                         if selected_has_key && sel_key_can_sign {
@@ -30120,10 +30108,14 @@ impl App {
                         );
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "piv-import-export");
-                        // right_to_left: add "Export" first so it sits at the far
-                        // right, then "Import" to its left.
                     },
                     |_, ui| {
+                        if theme::button(ui, p, BtnKind::Default, "Import certificate\u{2026}")
+                            .clicked()
+                        {
+                            open_import = true;
+                        }
+                        ui.add_space(8.0);
                         if selected_has_cert {
                             if theme::button(ui, p, BtnKind::Default, "Export certificate\u{2026}")
                                 .clicked()
@@ -30133,12 +30125,6 @@ impl App {
                         } else {
                             theme::button_disabled(ui, p, "Export certificate\u{2026}")
                                 .on_hover_text(no_slot_cert_hint);
-                        }
-                        ui.add_space(8.0);
-                        if theme::button(ui, p, BtnKind::Default, "Import certificate\u{2026}")
-                            .clicked()
-                        {
-                            open_import = true;
                         }
                     },
                 );
@@ -30223,6 +30209,29 @@ impl App {
                         }
                     },
                     |_, ui| {
+                        // "Delete certificate" is standard PIV, so no firmware gate
+                        // — but like Export it needs a certificate to act on. Same
+                        // cert-presence signal, same optimistic fallback for retired
+                        // slots / pre-first-read. "Delete key" only gets the
+                        // equivalent empty-slot treatment when this device actually
+                        // confirms slot occupancy
+                        // (`PivExtension::GetSlotKeyStatus`, checked inside the
+                        // match below via `slot_confirmed_empty`) — everywhere
+                        // else it stays enabled whenever DELETE KEY itself is:
+                        // without a confirmed signal, key presence is simply
+                        // unknown, and a stale key is still worth an attempt to
+                        // erase.
+                        if selected_has_cert {
+                            if theme::button(ui, p, BtnKind::Default, "Delete certificate\u{2026}")
+                                .clicked()
+                            {
+                                open_delete_cert = true;
+                            }
+                        } else {
+                            theme::button_disabled(ui, p, "Delete certificate\u{2026}")
+                                .on_hover_text(no_del_cert_hint);
+                        }
+                        ui.add_space(6.0);
                         match delete_key_gate {
                             // Unsupported blocks outright, regardless of slot
                             // content — an operation the device can't run at all
@@ -30254,29 +30263,6 @@ impl App {
                                     open_delete_key = true;
                                 }
                             }
-                        }
-                        ui.add_space(6.0);
-                        // "Delete certificate" is standard PIV, so no firmware gate
-                        // — but like Export it needs a certificate to act on. Same
-                        // cert-presence signal, same optimistic fallback for retired
-                        // slots / pre-first-read. "Delete key" only gets the
-                        // equivalent empty-slot treatment when this device actually
-                        // confirms slot occupancy
-                        // (`PivExtension::GetSlotKeyStatus`, checked inside the
-                        // match above via `slot_confirmed_empty`) — everywhere
-                        // else it stays enabled whenever DELETE KEY itself is:
-                        // without a confirmed signal, key presence is simply
-                        // unknown, and a stale key is still worth an attempt to
-                        // erase.
-                        if selected_has_cert {
-                            if theme::button(ui, p, BtnKind::Default, "Delete certificate\u{2026}")
-                                .clicked()
-                            {
-                                open_delete_cert = true;
-                            }
-                        } else {
-                            theme::button_disabled(ui, p, "Delete certificate\u{2026}")
-                                .on_hover_text(no_del_cert_hint);
                         }
                     },
                 );
@@ -31802,6 +31788,82 @@ fn slot_summary(attrs: &[u8], fpr: &[u8; 20], key_present: Option<bool>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run `adaptive_row` with buttons "A", "B", "C" (added in reading order)
+    /// in a panel `width` wide. Returns the panel's right edge and each
+    /// button's rect from the frame that was drawn.
+    fn adaptive_row_rects(width: f32) -> (f32, Vec<(String, egui::Rect)>) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        let mut right_edge = 0.0;
+        let mut rects: Vec<(String, egui::Rect)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let output_rects = std::cell::RefCell::new(Vec::new());
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        right_edge = ui.max_rect().right();
+                        app.adaptive_row(
+                            ui,
+                            |_, ui| {
+                                ui.label("Row title");
+                            },
+                            |_, ui| {
+                                for (i, label) in ["A", "B", "C"].into_iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    let r = theme::button(ui, &palette, BtnKind::Default, label);
+                                    output_rects.borrow_mut().push((label.to_owned(), r.rect));
+                                }
+                            },
+                        );
+                    });
+            });
+            // The last three buttons recorded are the drawn ones (the
+            // measuring pass runs the closure first).
+            let all = output_rects.into_inner();
+            rects = all[all.len() - 3..].to_vec();
+        }
+        (right_edge, rects)
+    }
+
+    #[test]
+    fn adaptive_row_wraps_in_reading_order() {
+        let (_, r) = adaptive_row_rects(100.0);
+        let (a, b, c) = (r[0].1, r[1].1, r[2].1);
+        assert_eq!(r[0].0, "A");
+        // Reading order: top to bottom, then left to right.
+        let before = |x: egui::Rect, y: egui::Rect| {
+            x.min.y < y.min.y - 1.0 || ((x.min.y - y.min.y).abs() <= 1.0 && x.max.x <= y.min.x)
+        };
+        assert!(before(a, b), "A before B: {a:?} {b:?}");
+        assert!(before(b, c), "B before C: {b:?} {c:?}");
+        assert!(c.min.y > a.min.y + 1.0, "the group wrapped: {a:?} {c:?}");
+    }
+
+    #[test]
+    fn adaptive_row_keeps_one_line_right_aligned_in_order() {
+        let (edge, r) = adaptive_row_rects(800.0);
+        let (a, b, c) = (r[0].1, r[1].1, r[2].1);
+        assert!((a.min.y - c.min.y).abs() < 1.0, "one line: {a:?} {c:?}");
+        assert!(a.max.x <= b.min.x && b.max.x <= c.min.x, "A, B, C in order");
+        assert!(
+            (c.max.x - edge).abs() < 1.0,
+            "flush right: {} vs {edge}",
+            c.max.x
+        );
+    }
 
     /// A drag across a selectable label, as separate frames: press at the
     /// left end, move to the right end, release. Returns every output

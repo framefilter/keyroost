@@ -1586,10 +1586,42 @@ impl App {
                 app.help_dot(ui, p, "otp");
             },
             |app, ui| {
+                // Primary actions, then the overflow menu at the far right.
+                // "+ Add entry" is dropped entirely on a key that told us it has
+                // no on-device OTP function — there is nothing to add it to.
+                // Refresh stays, so the read can be retried.
+                if app.otp.totp_supported != Some(false)
+                    && theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked()
+                {
+                    if let Some(id) = app.selected_device.clone() {
+                        app.import_pick_file(crate::import_flow::Origin::View(
+                            crate::import_flow::DestKey {
+                                device: id,
+                                store: crate::import_flow::StoreKind::Token2Otp,
+                            },
+                        ));
+                    }
+                }
+                ui.add_space(6.0);
+                if app.otp.totp_supported != Some(false)
+                    && theme::button(ui, p, BtnKind::Primary, "+ Add entry").clicked()
+                {
+                    // OtpAddDialog has a Drop impl (wipes the typed seed), so
+                    // `..Default` struct-update isn't allowed; build via default()
+                    // then flip `open`.
+                    let mut dlg = OtpAddDialog::default();
+                    dlg.open = true;
+                    app.otp.add = dlg;
+                    // A reopened dialog must default to masked, regardless of a
+                    // reveal toggle left set from a prior entry.
+                    app.secret_reveal.insert("otp-add-secret", false);
+                }
+                ui.add_space(6.0);
+
                 // Secondary actions live in an overflow menu so the header row
                 // doesn't crowd: HID-HOTP configure, the interface toggle, and the
-                // transport selector. Rendered first so that, in this
-                // right-to-left layout, it sits at the far right edge. Actions are
+                // transport selector. Rendered last so it sits at the far right
+                // edge, after the primary actions. Actions are
                 // accumulated as locals and applied after the menu closure to keep
                 // `self` borrows simple.
                 let mut open_touch = false;
@@ -1777,39 +1809,6 @@ impl App {
                 }
                 if let Some(enable) = fp_toggle {
                     app.set_otp_fp_protection(enable);
-                }
-
-                // Primary actions, to the left of the overflow menu (added after
-                // it so they sit left of it in this right-to-left layout).
-                // "+ Add entry" is dropped entirely on a key that told us it has
-                // no on-device OTP function — there is nothing to add it to.
-                // Refresh stays, so the read can be retried.
-                ui.add_space(6.0);
-                if app.otp.totp_supported != Some(false)
-                    && theme::button(ui, p, BtnKind::Primary, "+ Add entry").clicked()
-                {
-                    // OtpAddDialog has a Drop impl (wipes the typed seed), so
-                    // `..Default` struct-update isn't allowed; build via default()
-                    // then flip `open`.
-                    let mut dlg = OtpAddDialog::default();
-                    dlg.open = true;
-                    app.otp.add = dlg;
-                    // A reopened dialog must default to masked, regardless of a
-                    // reveal toggle left set from a prior entry.
-                    app.secret_reveal.insert("otp-add-secret", false);
-                }
-                ui.add_space(6.0);
-                if app.otp.totp_supported != Some(false)
-                    && theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked()
-                {
-                    if let Some(id) = app.selected_device.clone() {
-                        app.import_pick_file(crate::import_flow::Origin::View(
-                            crate::import_flow::DestKey {
-                                device: id,
-                                store: crate::import_flow::StoreKind::Token2Otp,
-                            },
-                        ));
-                    }
                 }
             },
         );
