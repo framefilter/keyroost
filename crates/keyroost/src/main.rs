@@ -229,7 +229,6 @@ impl egui::plugin::Plugin for NoPrimarySelection {
     }
 }
 
-/// Remove this pass's primary-selection commands (see [`NoPrimarySelection`]).
 /// Side margin the readable column keeps on a narrow pane, in points.
 const READABLE_SIDE_MARGIN: f32 = 26.0;
 /// Widest the readable content may be, in points.
@@ -263,6 +262,7 @@ fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -
         .inner
 }
 
+/// Remove this pass's primary-selection commands (see [`NoPrimarySelection`]).
 fn drop_primary_selection(ctx: &egui::Context) {
     ctx.output_mut(|o| {
         o.commands
@@ -31840,7 +31840,7 @@ mod tests {
         // Identical to the old margin math while the pane is under ~972 wide
         // and fixed beyond it.
         let old = |w: f32| w - 2.0 * (((w - 920.0) * 0.5).max(26.0)).round();
-        for w in [700.0_f32, 900.0, 972.0, 1100.0, 1200.0] {
+        for w in [700.0_f32, 900.0, 972.0, 1100.0, 1200.0, 1460.0, 1600.0] {
             let new = readable_column_width(w) - 2.0 * READABLE_SIDE_MARGIN;
             assert!((old(w) - new).abs() <= 1.0, "{w}: {} vs {new}", old(w));
         }
