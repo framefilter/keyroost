@@ -46,8 +46,8 @@ impl KdfTarget {
     #[must_use]
     pub fn confirmation(self) -> String {
         format!(
-            "Turning KDF {} changes how your PINs are sent to this card. Keys on the card stay. \
-             Any reset code is removed. Your PINs stay the same.",
+            "Turning KDF {} changes how your PINs are sent to this card. Your PINs stay the \
+             same, and the keys on the card stay. Any reset code is removed.",
             self.word()
         )
     }

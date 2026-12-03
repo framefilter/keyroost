@@ -1057,13 +1057,13 @@ fn confirmation_words() {
     assert_eq!(KdfTarget::Off.word(), "off");
     assert_eq!(
         KdfTarget::On.confirmation(),
-        "Turning KDF on changes how your PINs are sent to this card. Keys on the card \
-         stay. Any reset code is removed. Your PINs stay the same."
+        "Turning KDF on changes how your PINs are sent to this card. Your PINs stay the \
+         same, and the keys on the card stay. Any reset code is removed."
     );
     assert_eq!(
         KdfTarget::Off.confirmation(),
-        "Turning KDF off changes how your PINs are sent to this card. Keys on the card \
-         stay. Any reset code is removed. Your PINs stay the same."
+        "Turning KDF off changes how your PINs are sent to this card. Your PINs stay the \
+         same, and the keys on the card stay. Any reset code is removed."
     );
     // The reset code is "removed" wherever the user reads about it.
     assert_eq!(
