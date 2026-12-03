@@ -1805,13 +1805,13 @@ enum OpenpgpKdfCmd {
     ///
     /// KDF means the computer hashes the PIN before sending it, so the card
     /// never receives or stores the PIN as typed. Keys on the card stay. If
-    /// the card has a reset code (an optional code that unlocks a blocked
-    /// user PIN), it stops working; set a new one afterward with `openpgp reset-code set`. Needs
-    /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
-    /// to skip). A run that stops partway says
-    /// where it left the card, and running the same command again finishes
-    /// the change; that run sets your PINs to the ones you type, so a
-    /// terminal asks for each twice.
+    /// the card has a reset code (an optional code that unblocks a blocked
+    /// user PIN), it stops working; set a new one afterward with
+    /// `openpgp reset-code set`. Needs the admin PIN (PW3) and the user PIN
+    /// (PW1), and asks first (`--yes` to skip). A run that stops partway
+    /// says where it left the card, and running the same command again
+    /// finishes the change; that run sets your PINs to the ones you type, so
+    /// a terminal asks for each twice.
     Enable {
         /// Confirm without asking (required when not run from a terminal).
         #[arg(long, short = 'y')]
@@ -1832,13 +1832,13 @@ enum OpenpgpKdfCmd {
     /// Turn KDF off, keeping your PINs (experimental on card families keyroost hasn't tested).
     ///
     /// The card then receives the PIN as typed. Keys on the card stay. If
-    /// the card has a reset code (an optional code that unlocks a blocked
-    /// user PIN), it stops working; set a new one afterward with `openpgp reset-code set`. Needs
-    /// the admin PIN (PW3) and the user PIN (PW1), and asks first (`--yes`
-    /// to skip). A run that stops partway says
-    /// where it left the card, and running the same command again finishes
-    /// the change; that run sets your PINs to the ones you type, so a
-    /// terminal asks for each twice.
+    /// the card has a reset code (an optional code that unblocks a blocked
+    /// user PIN), it stops working; set a new one afterward with
+    /// `openpgp reset-code set`. Needs the admin PIN (PW3) and the user PIN
+    /// (PW1), and asks first (`--yes` to skip). A run that stops partway
+    /// says where it left the card, and running the same command again
+    /// finishes the change; that run sets your PINs to the ones you type, so
+    /// a terminal asks for each twice.
     Disable {
         /// Confirm without asking (required when not run from a terminal).
         #[arg(long, short = 'y')]
@@ -11288,6 +11288,11 @@ fn reset_code_text(tries_rc: u8) -> String {
     }
 }
 
+/// The "Reset code" line as `openpgp info` prints it.
+fn reset_code_line(tries_rc: u8) -> String {
+    format!("Reset code:     {}", reset_code_text(tries_rc))
+}
+
 /// What `openpgp reset-code clear` says instead of asking, when the card's
 /// reset-code counter is 0: there is nothing usable to remove, so no admin
 /// PIN is asked and nothing is sent.
@@ -11467,7 +11472,7 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
                 status.tries_rc,
                 status.tries_pw3
             );
-            outln!("Reset code:     {}", reset_code_text(status.tries_rc));
+            outln!("{}", reset_code_line(status.tries_rc));
             outln!("KDF:            {}", kdf_text(status.kdf.as_ref()));
             match status.signature_count {
                 Some(n) => outln!("Signatures:     {}", n),
@@ -11821,6 +11826,7 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
             let mut sec = Secrets::real();
             let pair = pair_of(pgp_secret_pair(cmd))?;
             pair.check(&sec)?;
+            let mut rc_line: Option<String> = None;
             if reset_code.is_some() {
                 let dev = crate::target::select(Need::OpenPgp, reader.as_deref(), None)?;
                 let mut session = open_openpgp_at(&crate::target::reader_of(&dev)?, debug)?;
@@ -11835,6 +11841,9 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
                 session
                     .unblock_with_reset_code(code.as_bytes(), new.as_bytes())
                     .map_err(reset_code_cli_error)?;
+                // The counter is back to full; say so. A failed re-read
+                // adds nothing.
+                rc_line = session.status().ok().map(|s| reset_code_line(s.tries_rc));
             } else {
                 let name = crate::target::reader_for(Need::OpenPgp, reader.as_deref())?;
                 let (admin, new) = pair.read_text(&mut sec)?;
@@ -11846,6 +11855,9 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
                 session.reset_retry_counter(admin.as_bytes(), new.as_bytes())?;
             }
             outln!("User PIN (PW1) unblocked and reset.");
+            if let Some(line) = rc_line {
+                outln!("{line}");
+            }
         }
         OpenpgpCmd::ResetCode { .. } => run_openpgp_reset_code(cmd, debug)?,
         OpenpgpCmd::Kdf { cmd } => run_openpgp_kdf(cmd, debug)?,
@@ -24641,7 +24653,7 @@ mod cli_tests {
                 .unwrap_or_default();
             assert!(
                 long.contains(
-                    "If the card has a reset code (an optional code that unlocks a blocked \
+                    "If the card has a reset code (an optional code that unblocks a blocked \
                      user PIN), it stops working; set a new one afterward with `openpgp \
                      reset-code set`."
                 ),
@@ -25237,10 +25249,7 @@ mod cli_tests {
             reset_code_text(0),
             "none, or blocked after too many wrong tries"
         );
-        assert_eq!(
-            format!("Reset code:     {}", reset_code_text(3)),
-            "Reset code:     set (3 retries left)"
-        );
+        assert_eq!(reset_code_line(3), "Reset code:     set (3 retries left)");
     }
 
     #[test]

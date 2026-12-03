@@ -26867,10 +26867,7 @@ impl App {
                             let off_hover = unblock_reset_code_off_hover(
                                 self.openpgp.loaded && self.openpgp.status.is_some(),
                             );
-                            let choice_before = self.openpgp.unblock_with;
-                            if !rc_usable {
-                                self.openpgp.unblock_with = UnblockWith::AdminPin;
-                            }
+                            let choice_before = self.openpgp_unblock_enforce(rc_usable);
                             ui.horizontal_wrapped(|ui| {
                                 ui.radio_value(
                                     &mut self.openpgp.unblock_with,
@@ -28713,10 +28710,6 @@ impl App {
         }
     }
 
-    /// Open the chosen flow's credential modal, wiping any stale secret
-    /// first so a PIN typed for a previous flow can't ride along. `tries_rc`:
-    /// the card's reset-code counter, which titles the set dialog and picks
-    /// the unblock dialog's starting choice.
     /// The unblock dialog's choice moved off `before`: the last try's error
     /// belonged to the other code, so it goes.
     fn openpgp_unblock_choice_changed(&mut self, before: UnblockWith) {
@@ -28727,6 +28720,20 @@ impl App {
         }
     }
 
+    /// Move the choice back to the admin PIN when the reset code is unusable,
+    /// and return the choice afterward: the baseline for spotting the user's
+    /// own change, so a forced move never clears the last try's error.
+    fn openpgp_unblock_enforce(&mut self, rc_usable: bool) -> UnblockWith {
+        if !rc_usable {
+            self.openpgp.unblock_with = UnblockWith::AdminPin;
+        }
+        self.openpgp.unblock_with
+    }
+
+    /// Open the chosen flow's credential modal, wiping any stale secret
+    /// first so a PIN typed for a previous flow can't ride along. `tries_rc`:
+    /// the card's reset-code counter, which titles the set dialog and picks
+    /// the unblock dialog's starting choice.
     fn open_openpgp_modal(&mut self, kind: OpenPgpCredKind, tries_rc: u8) {
         self.openpgp.wipe_secrets();
         self.openpgp.error = None;
@@ -38266,6 +38273,22 @@ mod tests {
         app.openpgp.unblock_with = UnblockWith::AdminPin;
         app.openpgp_unblock_choice_changed(UnblockWith::ResetCode);
         assert_eq!(app.openpgp.cred_modal.as_ref().unwrap().result, None);
+    }
+
+    /// A reset code that ran out while the dialog was open moves the choice
+    /// to the admin PIN without clearing the last try's error.
+    #[test]
+    fn unblock_forced_choice_keeps_the_error() {
+        let mut app = App::default();
+        app.open_openpgp_modal(OpenPgpCredKind::UnblockUserPin, 3);
+        let msg = Some(Err("Wrong reset code. It's now blocked".to_string()));
+        app.openpgp.cred_modal.as_mut().unwrap().result = msg.clone();
+        assert_eq!(app.openpgp.unblock_with, UnblockWith::ResetCode);
+        let (_, rc_usable) = unblock_choice(0);
+        let before = app.openpgp_unblock_enforce(rc_usable);
+        app.openpgp_unblock_choice_changed(before);
+        assert_eq!(app.openpgp.unblock_with, UnblockWith::AdminPin);
+        assert_eq!(app.openpgp.cred_modal.as_ref().unwrap().result, msg);
     }
 
     /// The status line's reset-code words, as designed: the count (singular

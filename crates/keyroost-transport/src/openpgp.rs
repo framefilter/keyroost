@@ -1775,7 +1775,8 @@ fn clear_reset_code_with(tx: &mut Tx, kdf: &pgp::Kdf, admin: &[u8]) -> Result<()
 /// with the setting off, both values must fit the card's maxima.
 ///
 /// A `6A80` answer is [`TransportError::OpenPgpResetCodeRefused`]: the card
-/// refused the code outright and counted no try.
+/// refused the code outright and counted no try (a re-read of `C4` that
+/// shows the counter dropped makes it a wrong code instead).
 ///
 /// A wrong code is [`TransportError::OpenPgpResetCodeRejected`] with the
 /// tries left: from `63Cx`, or, for a card that answers `6982`/`6983`
@@ -1811,7 +1812,13 @@ fn unblock_with_reset_code_with(
         });
     }
     if sw == SW_INCORRECT_PARAMETERS {
-        return Err(TransportError::OpenPgpResetCodeRefused { sw });
+        // Refused outright, unless the re-read shows a try was counted.
+        return match read_pw_status(tx).map(|s| s.tries_rc) {
+            Ok(n) if n < before => Err(TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(n),
+            }),
+            _ => Err(TransportError::OpenPgpResetCodeRefused { sw }),
+        };
     }
     if sw == SW_SECURITY_NOT_SATISFIED || sw == SW_AUTH_BLOCKED {
         match read_pw_status(tx).map(|s| s.tries_rc) {
@@ -2836,16 +2843,34 @@ mod tests {
 
     #[test]
     fn unblock_with_reset_code_maps_6a80_to_refused() {
-        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6A80)]);
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6A80), pw_status(3)]);
         assert!(matches!(
             unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
             Err(TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 })
         ));
-        assert_eq!(card.sent.len(), 2);
+        assert_eq!(card.sent.len(), 3);
+        // A failed re-read keeps the refusal.
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6A80), (vec![], 0x6F00)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 })
+        ));
         assert_eq!(
             TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 }.to_string(),
             "the card refused this reset code without counting a try"
         );
+    }
+
+    #[test]
+    fn unblock_with_reset_code_6a80_that_cost_a_try_is_a_wrong_code() {
+        let mut card = ScriptedCard::new(vec![pw_status(1), (vec![], 0x6A80), pw_status(0)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(0)
+            })
+        ));
+        assert_eq!(card.sent[2], pgp::get_pw_status());
     }
 
     #[test]

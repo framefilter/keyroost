@@ -6,5 +6,5 @@
   `openpgp info` shows whether the card has one. A reset code needs at least
   8 characters. A YubiKey doesn't allow removing one (replace it, or an
   OpenPGP factory reset removes it along with the keys); a Nitrokey 3 does.
-  Turning KDF on or off ends a reset code, and keyroost now says so and
-  points at the new command. ([#NNN])
+  Turning KDF on or off ends a reset code, and keyroost's KDF messages now
+  say where to set a new one. ([#NNN])
