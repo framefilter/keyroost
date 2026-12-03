@@ -11327,6 +11327,11 @@ fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::e
              (`keyroostctl openpgp reset`), which also deletes the keys on the card."
                 .to_string()
         }
+        E::OpenPgpResetCodeRefused { .. } => "The card refused this reset code without counting a \
+             try. If KDF was turned on or off after the code was set, the code no longer works: \
+             unblock with the admin PIN instead (`keyroostctl openpgp pin unblock`), then set a \
+             new reset code (`keyroostctl openpgp reset-code set`)."
+            .to_string(),
         other => return other.into(),
     };
     text.into()
@@ -25277,6 +25282,13 @@ mod cli_tests {
             "This card doesn't allow removing its reset code. You can replace it with \
              `keyroostctl openpgp reset-code set`, or remove it with an OpenPGP factory reset \
              (`keyroostctl openpgp reset`), which also deletes the keys on the card."
+        );
+        assert_eq!(
+            text(E::OpenPgpResetCodeRefused { sw: 0x6A80 }),
+            "The card refused this reset code without counting a try. If KDF was turned on or \
+             off after the code was set, the code no longer works: unblock with the admin PIN \
+             instead (`keyroostctl openpgp pin unblock`), then set a new reset code \
+             (`keyroostctl openpgp reset-code set`)."
         );
         // Anything else reads as the transport says it.
         let other = E::OpenPgpPinRejected {

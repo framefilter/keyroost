@@ -27,6 +27,9 @@ pub use kdf_switch::{
 /// `SW 6A82`: selected file/application not found — i.e. no OpenPGP applet.
 const SW_FILE_NOT_FOUND: u16 = 0x6A82;
 
+/// `SW 6A80`: incorrect parameters in the command data field.
+const SW_INCORRECT_PARAMETERS: u16 = 0x6A80;
+
 /// `SW 6A88`: referenced data (the data object) not found.
 const SW_DATA_NOT_FOUND: u16 = 0x6A88;
 
@@ -1771,6 +1774,9 @@ fn clear_reset_code_with(tx: &mut Tx, kdf: &pgp::Kdf, admin: &[u8]) -> Result<()
 /// ([`TransportError::OpenPgpNoResetCode`]: no code, or a blocked one), and
 /// with the setting off, both values must fit the card's maxima.
 ///
+/// A `6A80` answer is [`TransportError::OpenPgpResetCodeRefused`]: the card
+/// refused the code outright and counted no try.
+///
 /// A wrong code is [`TransportError::OpenPgpResetCodeRejected`] with the
 /// tries left: from `63Cx`, or, for a card that answers `6982`/`6983`
 /// without a count, from a re-read of `C4`. A `6982`/`6983` whose re-read
@@ -1803,6 +1809,9 @@ fn unblock_with_reset_code_with(
         return Err(TransportError::OpenPgpResetCodeRejected {
             tries_remaining: Some(n),
         });
+    }
+    if sw == SW_INCORRECT_PARAMETERS {
+        return Err(TransportError::OpenPgpResetCodeRefused { sw });
     }
     if sw == SW_SECURITY_NOT_SATISFIED || sw == SW_AUTH_BLOCKED {
         match read_pw_status(tx).map(|s| s.tries_rc) {
@@ -2826,6 +2835,20 @@ mod tests {
     }
 
     #[test]
+    fn unblock_with_reset_code_maps_6a80_to_refused() {
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6A80)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 })
+        ));
+        assert_eq!(card.sent.len(), 2);
+        assert_eq!(
+            TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 }.to_string(),
+            "the card refused this reset code without counting a try"
+        );
+    }
+
+    #[test]
     fn unblock_with_reset_code_refuses_short_values_before_sending() {
         for kdf in [pgp::Kdf::Off, spec_kdf_parsed()] {
             let mut card = ScriptedCard::new(vec![]);
@@ -2915,7 +2938,7 @@ mod tests {
         // The count came with the answer: no re-read.
         assert_eq!(card.sent.len(), 2);
         // Anything else is a labeled APDU error.
-        let mut card = ScriptedCard::new(vec![pw_status(2), (vec![], 0x6A80)]);
+        let mut card = ScriptedCard::new(vec![pw_status(2), (vec![], 0x6F00)]);
         assert!(matches!(
             unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
             Err(TransportError::Apdu {

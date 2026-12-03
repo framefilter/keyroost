@@ -2981,6 +2981,12 @@ fn gui_reset_code_error_text(e: &TransportError) -> String {
              card."
                 .to_string()
         }
+        TransportError::OpenPgpResetCodeRefused { .. } => {
+            "The card refused this reset code without counting a try. If KDF was turned on or \
+             off after the code was set, the code no longer works: unblock with the admin PIN \
+             instead, then set a new reset code."
+                .to_string()
+        }
         other => sentence(other),
     }
 }
@@ -38259,6 +38265,14 @@ mod tests {
             }),
             "This card doesn't allow removing its reset code. You can set a new one instead, or \
              remove it with an OpenPGP factory reset, which also deletes the keys on the card."
+        );
+        assert_eq!(
+            super::gui_reset_code_error_text(&TransportError::OpenPgpResetCodeRefused {
+                sw: 0x6A80
+            }),
+            "The card refused this reset code without counting a try. If KDF was turned on or \
+             off after the code was set, the code no longer works: unblock with the admin PIN \
+             instead, then set a new reset code."
         );
         // Anything else: the transport's words as a sentence.
         assert_eq!(
