@@ -311,14 +311,6 @@ plan's two-key manual steps were never executed):
   linking for the PC/SC path (and the dlopen item above changes that calculus).
   Think it through before committing.
 
-- **Reset code for OpenPGP cards** — set a reset code (needs the admin PIN),
-  unlock a blocked user PIN with it, and remove it where the card allows (the
-  Nitrokey 3 accepts an empty PUT DATA D3; the YubiKey 5.7 refused it, 6A80),
-  in the CLI and the app's PINs row. Comparable: `gpg --card-edit` → `passwd`
-  → "set the Reset Code"; `ykman openpgp access set-reset-code` /
-  `unblock-pin --reset-code`. Once it exists, the KDF switch's "you can set a
-  new one" line can point at it.
-
 - **What keys can do that keyroost doesn't show yet** — a discussion item. Go
   applet by applet (FIDO2, OATH, OpenPGP, PIV, Token2 OTP, Feitian OTP,
   CanoKey, Molto2) through the spec and each vendor's own docs and tools,

@@ -457,6 +457,14 @@ const LITERAL_CASES: &[&[&str]] = &[
     &["openpgp", "name", "set", "x", "--admin-pin", "S3CRETVALUE"],
     &[
         "openpgp",
+        "reset-code",
+        "set",
+        "--reset-code",
+        "S3CRETVALUE",
+    ],
+    &["openpgp", "pin", "unblock", "--reset-code=S3CRETVALUE"],
+    &[
+        "openpgp",
         "key",
         "import",
         "--in",

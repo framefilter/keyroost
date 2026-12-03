@@ -576,7 +576,10 @@ keyroostctl fido pin status --json</code></pre>
       <tr><td><code>keyroostctl openpgp pin</code></td><td>Check, change or unblock the user PIN (PW1) or the admin PIN (PW3)</td></tr>
       <tr><td><code>keyroostctl openpgp pin verify</code></td><td>Check a PIN without changing anything (the user PIN, or the admin PIN with --admin)</td></tr>
       <tr><td><code>keyroostctl openpgp pin change</code></td><td>Change the user PIN, or the admin PIN with --admin</td></tr>
-      <tr><td><code>keyroostctl openpgp pin unblock</code></td><td>Set a new user PIN using the admin PIN (after too many wrong user PINs)</td></tr>
+      <tr><td><code>keyroostctl openpgp pin unblock</code></td><td>Set a new user PIN using the admin PIN, or the reset code with --reset-code (after too many wrong user PINs)</td></tr>
+      <tr><td><code>keyroostctl openpgp reset-code</code></td><td>Set or clear the reset code (an optional code that unblocks a blocked user PIN)</td></tr>
+      <tr><td><code>keyroostctl openpgp reset-code set</code></td><td>Set the reset code, replacing any the card has (needs the admin PIN)</td></tr>
+      <tr><td><code>keyroostctl openpgp reset-code clear</code></td><td>Remove the reset code (needs the admin PIN). Asks first (<code>--yes</code> to skip)</td></tr>
       <tr><td><code>keyroostctl openpgp kdf</code></td><td>Turn the card&#x27;s KDF setting on or off</td></tr>
       <tr><td><code>keyroostctl openpgp kdf enable</code></td><td>Turn KDF on, keeping your PINs (experimental on card families keyroost hasn&#x27;t tested)</td></tr>
       <tr><td><code>keyroostctl openpgp kdf disable</code></td><td>Turn KDF off, keeping your PINs (experimental on card families keyroost hasn&#x27;t tested)</td></tr>

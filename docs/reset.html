@@ -85,8 +85,9 @@
         reset below is the way back. You'll need
         each service's setup secret/QR again.
         <a href="oath.html">OATH →</a></li>
-      <li><strong>OpenPGP</strong> — destroys the on-card sign/encrypt/auth keys and resets
-        PINs. Anything encrypted to the card's encryption key becomes undecryptable.
+      <li><strong>OpenPGP</strong> — destroys the on-card sign/encrypt/auth keys, resets
+        PINs and removes any reset code. Anything encrypted to the card's encryption key
+        becomes undecryptable.
         <a href="openpgp.html">OpenPGP →</a></li>
       <li><strong>PIV</strong> — clears slots, certificates, PIN/PUK, and management key.
         PIV's reset is a vendor extension, so a whole-device reset first checks what keyroost

@@ -297,12 +297,30 @@ pub enum TransportError {
     /// The card's KDF setting (`F9`) is one keyroost doesn't recognize, so
     /// it can't tell how the card wants PINs hashed. No PIN was sent.
     OpenPgpKdfUnrecognized(keyroost_openpgp::KdfError),
-    /// With the card's KDF setting on, a PIN shorter than the spec allows
-    /// (the card can't check a hashed one). `pin` is "user PIN", "admin
-    /// PIN" or "reset code". Nothing was sent.
+    /// A PIN shorter than the spec allows. Checked on the host when the
+    /// card's KDF setting is on (the card can't check a hashed one), and
+    /// always for a reset code and for the new user PIN set with one. `pin`
+    /// is "user PIN", "admin PIN" or "reset code". Nothing was sent.
     OpenPgpPinTooShort { pin: &'static str, min: usize },
-    /// A PIN longer than the card takes as typed (`C4`'s maximum, format
-    /// bit cleared). `pin` is "user PIN" or "admin PIN". Nothing was sent.
+    /// The card refused the reset code when unblocking the user PIN with
+    /// it. `tries_remaining` is the reset code's count, from the card's
+    /// answer (`63Cx`) or a re-read of the PW status (`C4`); `None` when
+    /// neither gave one.
+    OpenPgpResetCodeRejected { tries_remaining: Option<u8> },
+    /// The card's reset-code counter is 0: it has no reset code, or the
+    /// code is blocked after too many wrong tries. The two read the same
+    /// on the card.
+    OpenPgpNoResetCode,
+    /// The admin PIN verified, but the card refused to remove its reset
+    /// code (empty `PUT DATA D3`) with status word `sw`.
+    OpenPgpResetCodeClearRefused { sw: u16 },
+    /// The card answered the reset-code unblock with status word `sw`
+    /// (`6A80`) without counting a try: it refuses this code outright (a
+    /// YubiKey invalidates its reset code when KDF is turned on or off).
+    OpenPgpResetCodeRefused { sw: u16 },
+    /// A PIN longer than the card takes as typed (`C4`'s maximum, PW1's
+    /// format bit cleared). `pin` is "user PIN", "admin PIN" or "reset
+    /// code". No PIN was sent.
     OpenPgpPinTooLong { pin: &'static str, max: usize },
     /// The recovery record of a KDF change couldn't be saved, so the
     /// setting wasn't written.
@@ -683,6 +701,25 @@ impl fmt::Display for TransportError {
             ),
             TransportError::OpenPgpPinTooShort { pin, min } => {
                 write!(f, "OpenPGP {pin} must be at least {min} characters")
+            }
+            TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(1),
+            } => write!(f, "wrong reset code (1 try left)"),
+            TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(n),
+            } => write!(f, "wrong reset code ({n} tries left)"),
+            TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: None,
+            } => write!(f, "wrong reset code"),
+            TransportError::OpenPgpNoResetCode => write!(
+                f,
+                "this card has no reset code, or it's blocked after too many wrong tries"
+            ),
+            TransportError::OpenPgpResetCodeClearRefused { .. } => {
+                write!(f, "this card doesn't allow removing its reset code")
+            }
+            TransportError::OpenPgpResetCodeRefused { .. } => {
+                write!(f, "the card refused this reset code without counting a try")
             }
             TransportError::OpenPgpPinTooLong { pin, max } => {
                 write!(f, "OpenPGP {pin} must be at most {max} characters")

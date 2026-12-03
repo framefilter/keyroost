@@ -282,6 +282,11 @@ pub(crate) const SECRET_FLAGS: &[SecretFlag] = &[
         default_ok: false,
     },
     SecretFlag {
+        long: "reset-code",
+        what: "the reset code",
+        default_ok: false,
+    },
+    SecretFlag {
         long: "mgmt-key",
         what: "the management key",
         default_ok: true,

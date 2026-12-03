@@ -80,7 +80,10 @@ a short, vendor-neutral tour of what FIDO2, OATH, OpenPGP, and PIV actually do.
   cardholder name / URL; change the user / admin PIN and unblock a locked PIN;
   factory-reset the applet. On a card with the KDF setting on, keyroost sends
   PINs hashed as the setting asks, and `openpgp kdf enable` / `disable` turn
-  the setting on or off, keeping the PINs.
+  the setting on or off, keeping the PINs. Set, change or remove a reset code
+  (an optional code that unblocks a blocked user PIN without the admin PIN),
+  and unblock with it, from `openpgp reset-code` and `openpgp pin unblock
+  --reset-code`, and the OpenPGP tab.
 - **PIV (SP 800-73-4)** — full management: status (detected applet,
   applet/firmware version, serial, PIN retries, which slots hold a certificate
   or a key, including any retired slots 82–95 in use), on-card key generation (RSA, ECC P-256/384/521, Ed25519,

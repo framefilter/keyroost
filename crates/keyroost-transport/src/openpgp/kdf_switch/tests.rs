@@ -1163,7 +1163,7 @@ fn finish_run_confirmation() {
     assert_eq!(
         check.confirmation(KdfTarget::On),
         "keyroost will finish the earlier change and set your PINs to the ones you \
-         type now. Your reset code will stop working. You can set a new one afterward."
+         type now. Your reset code will stop working."
     );
     let check = check_on(&mut card, &mut MemJournal::default());
     assert_eq!(
@@ -1190,13 +1190,10 @@ fn confirmation_words() {
     assert_eq!(
         KdfTarget::On.confirmation(true),
         "Turning KDF on changes how your PINs are sent to this card. Your PINs stay the \
-         same, and the keys on the card stay. Your reset code will stop working. You can set \
-         a new one afterward."
+         same, and the keys on the card stay. Your reset code will stop working."
     );
-    assert_eq!(
-        KDF_RESET_CODE_NOTE,
-        "Your reset code will stop working. You can set a new one afterward."
-    );
+    assert_eq!(KDF_RESET_CODE_NOTE, "Your reset code will stop working.");
+    assert_eq!(KDF_RESET_CODE_GONE, "Your reset code no longer works.");
     // The step's words, in an error text: the step keyroost takes.
     assert_eq!(
         KdfStep::ClearResetCode.to_string(),
@@ -1523,7 +1520,10 @@ fn kept_kind_turns_on_and_clears_the_reset_code() {
     assert!(done.has_reset_code);
     assert!(done
         .to_string()
-        .ends_with(" Your reset code no longer works; you can set a new one."));
+        .ends_with(" Your reset code no longer works."));
+    assert!(done
+        .message(Some("`x`"))
+        .ends_with(" Your reset code no longer works; set a new one with `x`."));
     assert_eq!(card.rc, None);
     assert_eq!((&card.pw1, &card.pw3), (&hexbytes(U), &hexbytes(A)));
     assert_eq!((card.tries_pw1, card.tries_pw3), (3, 3));
@@ -2257,13 +2257,22 @@ fn done_message() {
     // The reset code only when the card had one.
     assert_eq!(
         done(false, true).to_string(),
-        "KDF is now on. Your PINs are the same. Your reset code no longer works; you can set a \
-         new one."
+        "KDF is now on. Your PINs are the same. Your reset code no longer works."
+    );
+    assert_eq!(
+        done(false, true).message(Some("\"Set reset code\"")),
+        "KDF is now on. Your PINs are the same. Your reset code no longer works; set a new one \
+         with \"Set reset code\"."
+    );
+    // No reset code: no pointer, with or without one offered.
+    assert_eq!(
+        done(false, false).message(Some("\"x\"")),
+        done(false, false).to_string()
     );
     assert_eq!(
         done(true, true).to_string(),
         "KDF is now off. keyroost finished the earlier change; your PINs are the ones you \
-         just typed. Your reset code no longer works; you can set a new one."
+         just typed. Your reset code no longer works."
     );
 }
 

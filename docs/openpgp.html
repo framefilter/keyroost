@@ -244,11 +244,27 @@ keyroostctl openpgp key generate --slot sign --algorithm ed25519 --yes --admin-p
       <code>pin verify</code> act on the user PIN, or the admin PIN with <code>--admin</code>;
       <code>name set</code>, <code>url set</code>, <code>key generate</code> and <code>key
       import</code> take the admin PIN as <code>--admin-pin</code>, and <code>pin
-      unblock</code> takes <code>--admin-pin</code> and <code>--new-pin</code>.</p>
+      unblock</code> takes <code>--admin-pin</code> (or <code>--reset-code</code> instead)
+      and <code>--new-pin</code>.</p>
     <p class="kr-muted">The card byte layer is a pure-Rust, in-tree implementation of the
       OpenPGP Card spec (APDU + BER-TLV); the host-side key generation, backup reading and
       writing, and key-file parsing use a small set of vetted cryptographic libraries. Local
       signature verification is not offered.</p>
+    <h3>Reset code</h3>
+    <p>A <strong>reset code</strong> is an optional code that unblocks a blocked user PIN
+      without the admin PIN. It helps when someone else, such as IT, keeps the admin PIN.
+      In the OpenPGP tab, the PINs row has <strong>Set reset code&hellip;</strong> (it reads
+      <strong>Change reset code&hellip;</strong> once one is set) and <strong>Remove reset
+      code&hellip;</strong>; both ask for the admin PIN, and a reset code needs at least 8
+      characters. To unblock a PIN with it, choose <strong>With the reset code</strong> in the
+      Unblock dialog.</p>
+<pre><code>keyroostctl openpgp reset-code set --device my-yubikey
+keyroostctl openpgp reset-code clear --device my-yubikey
+keyroostctl openpgp pin unblock --reset-code env:RESET_CODE --device my-yubikey</code></pre>
+    <p class="kr-muted">Some cards don't allow removing a reset code. A YubiKey refuses, but you
+      can replace it with a new one; an OpenPGP factory reset removes it too, along with the
+      keys. A Nitrokey 3 removes it. Turning KDF on or off ends a reset code, so set a new one
+      afterward. <code>openpgp info</code> shows whether the card has one.</p>
   </section>
 
   <section class="kr-section kr-res-section">

@@ -70,12 +70,13 @@ impl KdfTarget {
 
 /// Said before a change on a card with a reset code: after any change of
 /// the KDF setting, the old reset code no longer works (a card that keeps
-/// it still counts its tries), while one set afterward does.
-pub const KDF_RESET_CODE_NOTE: &str =
-    "Your reset code will stop working. You can set a new one afterward.";
+/// it still counts its tries), while one set afterward does. Each front
+/// end appends where to set a new one.
+pub const KDF_RESET_CODE_NOTE: &str = "Your reset code will stop working.";
 
-/// Said after a change on a card that had a reset code.
-pub const KDF_RESET_CODE_GONE: &str = "Your reset code no longer works; you can set a new one.";
+/// Said after a change on a card that had a reset code; each front end
+/// can say where to set a new one ([`KdfSwitchDone::message`]).
+pub const KDF_RESET_CODE_GONE: &str = "Your reset code no longer works.";
 
 /// `text`, followed by [`KDF_RESET_CODE_NOTE`] when `has_reset_code`.
 fn with_reset_code_note(mut text: String, has_reset_code: bool) -> String {
@@ -432,22 +433,42 @@ pub struct KdfSwitchDone {
     pub has_reset_code: bool,
 }
 
-impl std::fmt::Display for KdfSwitchDone {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl KdfSwitchDone {
+    /// The result in words. On a card that had a reset code, `set_new`
+    /// (where the front end sets a new one: a command or a button) turns
+    /// the last sentence into "Your reset code no longer works; set a new
+    /// one with `set_new`." With `None`, or on a card without a reset
+    /// code, the same as the [`Display`](std::fmt::Display) text.
+    #[must_use]
+    pub fn message(&self, set_new: Option<&str>) -> String {
         let t = self.target.word();
-        if self.finished_earlier_change {
-            write!(
-                f,
+        let mut text = if self.finished_earlier_change {
+            format!(
                 "KDF is now {t}. keyroost finished the earlier change; your PINs are the ones \
                  you just typed."
-            )?;
+            )
         } else {
-            write!(f, "KDF is now {t}. Your PINs are the same.")?;
-        }
+            format!("KDF is now {t}. Your PINs are the same.")
+        };
         if self.has_reset_code {
-            write!(f, " {KDF_RESET_CODE_GONE}")?;
+            text.push(' ');
+            match set_new {
+                Some(how) => {
+                    text.push_str(KDF_RESET_CODE_GONE.trim_end_matches('.'));
+                    text.push_str("; set a new one with ");
+                    text.push_str(how);
+                    text.push('.');
+                }
+                None => text.push_str(KDF_RESET_CODE_GONE),
+            }
         }
-        Ok(())
+        text
+    }
+}
+
+impl std::fmt::Display for KdfSwitchDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message(None))
     }
 }
 
