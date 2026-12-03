@@ -3190,7 +3190,8 @@ impl App {
             );
             ui.add_space(8.0);
             let label = |ui: &mut egui::Ui, text: &str| {
-                ui.add_sized(
+                crate::fixed_label(
+                    ui,
                     [LABEL_W, 24.0],
                     egui::Label::new(
                         egui::RichText::new(text)
@@ -3627,7 +3628,8 @@ impl App {
             ui.add_space(8.0);
             let secret_row = |ui: &mut egui::Ui, label: &str, text: &mut String| {
                 ui.horizontal(|ui| {
-                    ui.add_sized(
+                    crate::fixed_label(
+                        ui,
                         [LABEL_W, 24.0],
                         egui::Label::new(
                             egui::RichText::new(label)
@@ -4352,7 +4354,7 @@ impl App {
             let Some(incoming) = d.incoming.as_ref() else {
                 // Not opened yet: the passphrase and Open backup.
                 ui.horizontal(|ui| {
-                    ui.add_sized([LABEL_W, 24.0], label("Passphrase"));
+                    crate::fixed_label(ui, [LABEL_W, 24.0], label("Passphrase"));
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut d.passphrase)
                             .id(egui::Id::unique(IMPORT_PASSPHRASE_ID))
@@ -4398,7 +4400,7 @@ impl App {
                 ImportTarget::New => new_label.to_owned(),
             };
             ui.horizontal(|ui| {
-                ui.add_sized([LABEL_W, 24.0], label("Into vault"));
+                crate::fixed_label(ui, [LABEL_W, 24.0], label("Into vault"));
                 egui::ComboBox::from_id_salt("vault-import-target")
                     .selected_text(selected_text)
                     .show_ui(ui, |ui| {
@@ -4895,7 +4897,8 @@ fn opened_entry(ui: &mut egui::Ui, p: &Palette, e: &Entry, showing: bool) -> Ope
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let field = |ui: &mut egui::Ui, label: &str| {
-                ui.add_sized(
+                crate::fixed_label(
+                    ui,
                     [80.0, 20.0],
                     egui::Label::new(
                         egui::RichText::new(label)

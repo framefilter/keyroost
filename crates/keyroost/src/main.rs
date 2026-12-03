@@ -262,6 +262,27 @@ fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -
         .inner
 }
 
+/// Width of the muted label column on the device-metadata card, shared by the
+/// one-per-line rows and the two-column grid so their labels line up.
+const MDS_LABEL_W: f32 = 138.0;
+
+/// A label in a box of exactly `size`, text left-aligned and centered
+/// vertically. `Ui::add_sized` centers the text horizontally, which leaves a
+/// column of labels with ragged left edges; this keeps the box the same and
+/// changes only where the text sits in it. The label keeps its wrap mode.
+fn fixed_label(ui: &mut egui::Ui, size: [f32; 2], label: egui::Label) -> egui::Response {
+    let size = egui::vec2(size[0], size[1]);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(size);
+            ui.add(label)
+        },
+    )
+    .inner
+}
+
 /// Remove this pass's primary-selection commands (see [`NoPrimarySelection`]).
 fn drop_primary_selection(ctx: &egui::Context) {
     ctx.output_mut(|o| {
@@ -10610,7 +10631,8 @@ impl App {
                     // Entry form (also the path while busy / after an error so the
                     // user can retry without losing the dialog).
                     ui.horizontal(|ui| {
-                        ui.add_sized(
+                        fixed_label(
+                            ui,
                             [96.0, 22.0],
                             egui::Label::new(
                                 egui::RichText::new("Name")
@@ -10646,7 +10668,8 @@ impl App {
                         });
                     }
                     ui.horizontal(|ui| {
-                        ui.add_sized(
+                        fixed_label(
+                            ui,
                             [96.0, 22.0],
                             egui::Label::new(
                                 egui::RichText::new("Type")
@@ -17820,7 +17843,8 @@ fn move_key_eligible_destinations(
 
 fn pin_field(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [96.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17852,7 +17876,8 @@ fn secret_field(
     w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17949,7 +17974,8 @@ fn piv_pin_field(
     label_w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17976,7 +18002,8 @@ fn piv_secret_field(
     w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -18195,8 +18222,9 @@ fn key_usage_summary(
 /// label on the left, the value on the right. Wraps long values.
 fn mds_kv(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [150.0, 16.0],
+        fixed_label(
+            ui,
+            [MDS_LABEL_W, 16.0],
             egui::Label::new(
                 egui::RichText::new(key)
                     .font(theme::f_reg(12.0))
@@ -18217,11 +18245,12 @@ fn mds_kv(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
 /// is muted and fixed-width; the value sits immediately to its right so the pair
 /// reads as a unit rather than drifting apart.
 fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
-    let label_w = 138.0_f32.min(w * 0.5);
+    let label_w = MDS_LABEL_W.min(w * 0.5);
     ui.allocate_ui(egui::vec2(w, 18.0), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [label_w, 16.0],
                 egui::Label::new(
                     egui::RichText::new(key)
@@ -18254,7 +18283,8 @@ fn text_field(
     w: f32,
 ) -> bool {
     let resp = ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [96.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -25543,7 +25573,8 @@ impl App {
             .map(|c| keyroost_transport::piv_import::entry_labels(c))
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [label_w, 22.0],
                 egui::Label::new(
                     egui::RichText::new("Key")
@@ -25758,7 +25789,8 @@ impl App {
     fn piv_modal_compression_field(&mut self, ui: &mut egui::Ui, p: &Palette, label_w: f32) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [label_w, 22.0],
                 egui::Label::new(
                     egui::RichText::new("Compression")
@@ -26584,7 +26616,8 @@ impl App {
                         PivCredKind::NewChuid => {
                             self.piv_modal_mgmt_field(ui, p, kind);
                             ui.horizontal(|ui| {
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [chuid_label_width(ui.ctx()), 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("GUID")
@@ -26614,7 +26647,8 @@ impl App {
                                 // Same fixed label column the "GUID" row above
                                 // uses, so the years field's left edge lines up
                                 // with the GUID input's.
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [chuid_label_width(ui.ctx()), 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("Valid for")
@@ -26955,7 +26989,8 @@ impl App {
                             let choices =
                                 OpenPgpKeyAlgSel::choices(self.openpgp.supported.as_ref(), crt);
                             ui.horizontal(|ui| {
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [96.0, 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("Algorithm")
@@ -27533,7 +27568,8 @@ impl App {
         let expiry_error = expiry_form_error(&self.openpgp.expiry, today);
 
         let label_w = |ui: &mut egui::Ui, t: &str| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [96.0, 22.0],
                 egui::Label::new(
                     egui::RichText::new(t)
@@ -29914,7 +29950,7 @@ impl App {
                     // Same 96px label column `text_field` uses for the "Name" row
                     // above, so this label lines up with it and the fields below
                     // start at the same x.
-                    ui.add_sized(
+                    fixed_label(ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Valid for")
@@ -29954,7 +29990,7 @@ impl App {
                 ui.horizontal(|ui| {
                     // Same 96px label column as the rows above, so the combo's
                     // left edge lines up with the years field.
-                    ui.add_sized(
+                    fixed_label(ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Key usage")
@@ -30810,7 +30846,7 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_sized(
+                        fixed_label(ui,
                             [104.0, 22.0],
                             egui::Label::new(egui::RichText::new("Customer key").font(theme::f_reg(13.0)).color(p.txt2)),
                         );
@@ -31017,7 +31053,7 @@ impl App {
                             });
                             // Two columns for the short choices, to use the width.
                             let field_label = |ui: &mut egui::Ui, w: f32, text: &str| {
-                                ui.add_sized([w, 22.0], egui::Label::new(egui::RichText::new(text).font(theme::f_reg(13.0)).color(p.txt2)));
+                                fixed_label(ui, [w, 22.0], egui::Label::new(egui::RichText::new(text).font(theme::f_reg(13.0)).color(p.txt2)));
                             };
                             // Two choices per line when they fit, one per line
                             // otherwise (a choice group can't wrap inside itself).
@@ -31788,7 +31824,8 @@ fn sanitize_title(s: &str) -> String {
 /// One labeled editor row in the Molto2 form: fixed-width label + a field.
 fn editor_row(ui: &mut egui::Ui, p: &Palette, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [92.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
