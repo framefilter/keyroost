@@ -317,7 +317,9 @@ Beyond the maintainers, keyroost is grateful for community contributions:
   ([#144](https://github.com/framefilter/keyroost/pull/144)); the Nix
   build's test flags ([#272](https://github.com/framefilter/keyroost/pull/272));
   and the PIV serial of a YubiKey 4 or NEO, read from its OTP applet
-  ([#306](https://github.com/framefilter/keyroost/pull/306)).
+  ([#306](https://github.com/framefilter/keyroost/pull/306)), plus ATR
+  fingerprinting for YubiKey 4 and NEO
+  ([#309](https://github.com/framefilter/keyroost/pull/309)).
 - **[@episource](https://github.com/episource)** — the project's most prolific
   external contributor: Nitrokey 3 PIV support and `piv chuid generate`
   ([#102](https://github.com/framefilter/keyroost/pull/102)), short-APDU
