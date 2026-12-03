@@ -20096,8 +20096,11 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_min_height(theme::BUTTON_HEIGHT);
                 left(self, ui);
-                let spacing = ui.spacing().item_spacing.x;
-                ui.add_space((room.width() - left_w - right_w - spacing).max(0.0));
+                // Start the group where it ends flush with the right edge. Read
+                // from where `left` really ended (a nested row or a trailing
+                // space can make it wider than measured).
+                let start = ui.cursor().left();
+                ui.add_space((room.right() - right_w - start).max(0.0));
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                 right(self, ui);
             });
@@ -20785,6 +20788,7 @@ impl App {
             },
             |app, ui| {
                 if overlay {
+                    ui.add_space(4.0);
                     let (crect, cresp) =
                         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                     paint_sidebar_button(ui, p, crect, &cresp);
@@ -20805,7 +20809,6 @@ impl App {
                     {
                         ev.close = true;
                     }
-                    ui.add_space(4.0);
                 }
             },
         );
@@ -29830,21 +29833,6 @@ impl App {
                     },
                     |_, ui| {
                         if selected_has_key && sel_key_can_sign {
-                            if theme::button(ui, p, BtnKind::Default, "Self-signed \u{2192} slot")
-                                .clicked()
-                            {
-                                open_self_sign = true;
-                            }
-                        } else {
-                            theme::button_disabled(ui, p, "Self-signed \u{2192} slot")
-                                .on_hover_text(if selected_has_key {
-                                    cant_sign_hint
-                                } else {
-                                    no_slot_key_hint
-                                });
-                        }
-                        ui.add_space(8.0);
-                        if selected_has_key && sel_key_can_sign {
                             if theme::button(ui, p, BtnKind::Default, "Sign & save CSR\u{2026}")
                                 .clicked()
                             {
@@ -29858,6 +29846,21 @@ impl App {
                                     no_slot_key_hint
                                 },
                             );
+                        }
+                        ui.add_space(8.0);
+                        if selected_has_key && sel_key_can_sign {
+                            if theme::button(ui, p, BtnKind::Default, "Self-signed \u{2192} slot")
+                                .clicked()
+                            {
+                                open_self_sign = true;
+                            }
+                        } else {
+                            theme::button_disabled(ui, p, "Self-signed \u{2192} slot")
+                                .on_hover_text(if selected_has_key {
+                                    cant_sign_hint
+                                } else {
+                                    no_slot_key_hint
+                                });
                         }
                     },
                 );
@@ -31816,7 +31819,12 @@ mod tests {
                         app.adaptive_row(
                             ui,
                             |_, ui| {
-                                ui.label("Row title");
+                                if width == 801.0 {
+                                    let mut b = String::new();
+                                    text_field(ui, &palette, "From file", &mut b, "h", 240.0);
+                                } else {
+                                    ui.label("Row title");
+                                }
                             },
                             |_, ui| {
                                 for (i, label) in ["A", "B", "C"].into_iter().enumerate() {
@@ -31854,6 +31862,10 @@ mod tests {
 
     #[test]
     fn adaptive_row_keeps_one_line_right_aligned_in_order() {
+        let (e2, r2) = adaptive_row_rects(801.0);
+        // A left side ending in a nested row plus a trailing space (a text
+        // field) must not push the group off the right edge either.
+        assert!((r2[2].1.max.x - e2).abs() < 1.0, "flush right with a field");
         let (edge, r) = adaptive_row_rects(800.0);
         let (a, b, c) = (r[0].1, r[1].1, r[2].1);
         assert!((a.min.y - c.min.y).abs() < 1.0, "one line: {a:?} {c:?}");
