@@ -230,6 +230,39 @@ impl egui::plugin::Plugin for NoPrimarySelection {
 }
 
 /// Remove this pass's primary-selection commands (see [`NoPrimarySelection`]).
+/// Side margin the readable column keeps on a narrow pane, in points.
+const READABLE_SIDE_MARGIN: f32 = 26.0;
+/// Widest the readable content may be, in points.
+const READABLE_CONTENT_W: f32 = 920.0;
+
+/// Width of the readable column (content plus its two side margins) in a pane
+/// `avail` points wide: the whole pane while it is narrow, then fixed.
+fn readable_column_width(avail: f32) -> f32 {
+    avail.min(READABLE_CONTENT_W + 2.0 * READABLE_SIDE_MARGIN)
+}
+
+/// Left offset that centers the readable column in a pane `avail` wide.
+fn readable_column_offset(avail: f32) -> f32 {
+    ((avail - readable_column_width(avail)) * 0.5)
+        .round()
+        .max(0.0)
+}
+
+/// Runs `add` in a column centered in the pane and at most 920 points of
+/// content wide plus the side margins, so every device view shares one width
+/// and one centering at any window size. Computed in f32: `egui::Margin` holds
+/// an i8 and cannot carry a large margin.
+fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let avail = ui.available_width();
+    let full = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(full.left() + readable_column_offset(avail), full.top()),
+        egui::vec2(readable_column_width(avail), full.height()),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add)
+        .inner
+}
+
 fn drop_primary_selection(ctx: &egui::Context) {
     ctx.output_mut(|o| {
         o.commands
@@ -20144,13 +20177,10 @@ impl App {
     fn top_bar(&mut self, root_ui: &mut egui::Ui, p: &Palette) {
         let waiting = self.waiting_for().map(str::to_owned);
         let ctx = root_ui.ctx().clone();
-        // The bar height must track the zoom factor: at a larger text size the
-        // glyph tile, labels and buttons are all scaled up, and a fixed 52px
-        // panel would clip them. Scale the base height by the live zoom so the
-        // bar grows with its contents (clamped so it never collapses below the
-        // base).
-        let zoom = theme::clamp_zoom(ctx.zoom_factor());
-        let bar_h = (52.0 * zoom).max(52.0);
+        // The bar height is a constant 52 points. egui already scales points
+        // by the zoom factor, so at a larger text size the panel grows with
+        // its contents on its own; scaling it again here doubled it.
+        let bar_h = 52.0;
         egui::Panel::top("bar")
             .exact_size(bar_h)
             .frame(panel_frame(p.bar, 16.0, 0.0))
@@ -21247,69 +21277,76 @@ impl App {
             .show(root_ui, |ui| {
                 match self.selected_device().cloned() {
                     None => self.empty_state(ui, p),
-                    Some(dev) if dev.kind == DeviceKind::Token => self.molto_view(ui, p, &dev),
-                    Some(dev) if dev.kind == DeviceKind::ProgToken => self.prog_view(ui, p, &dev),
+                    Some(dev) if dev.kind == DeviceKind::Token => {
+                        readable_column(ui, |ui| self.molto_view(ui, p, &dev))
+                    }
+                    Some(dev) if dev.kind == DeviceKind::ProgToken => {
+                        readable_column(ui, |ui| self.prog_view(ui, p, &dev))
+                    }
                     Some(dev) => {
                         // Cap the content column to a readable width and center it.
                         // At wide window sizes a full-width card flings its label to
                         // the far left and its action to the far right, opening a dead
                         // gap in the middle that makes a row hard to read as one unit.
-                        // A symmetric margin that grows past the base 26px once the
-                        // pane exceeds ~920px keeps every pane (hero, tabs, cards) in
-                        // one centered, legible column instead of stretching edge to
-                        // edge — and removes the lopsided empty space on one side.
-                        let hmargin = (((ui.available_width() - 920.0) * 0.5).max(26.0)).round();
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(hmargin as i8, 16))
-                            .show(ui, |ui| {
-                                self.device_hero(ui, p, &dev);
-                                self.cap_tabs(ui, p, &dev);
-                                // The touch banner sits here, under the key's
-                                // name and tabs, so it covers neither.
-                                self.touch_banner_at = Some(egui::pos2(
-                                    ui.max_rect().center().x,
-                                    ui.cursor().top() + 8.0,
-                                ));
-                                ui.add_space(16.0);
-                                // Hero + tabs stay pinned; the active pane scrolls.
-                                // This is the one place every capability pane gets
-                                // its overflow handling — a card-heavy OpenPGP pane
-                                // or a key holding dozens of passkeys/TOTP codes
-                                // scrolls instead of clipping at the window edge.
-                                // Salted per tab so each pane keeps its own
-                                // scroll position.
-                                //
-                                // Solid (space-reserving) scroll bars are the
-                                // app-wide default set in `theme::Palette::apply`
-                                // — no local override needed here. That default
-                                // is what keeps this bar from floating over the
-                                // cards' right edge (it used to sit on top of
-                                // card borders and the panes' top-right action
-                                // buttons).
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("cap-pane", self.cap_tab as u8))
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        // Text in a side-by-side row wraps at
-                                        // the room left on that row instead of
-                                        // pushing the pane wider than the window
-                                        // (egui's default there is to extend).
-                                        // Labels that set their own mode keep it.
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                        match self.cap_tab {
-                                            CapTab::Overview => self.overview(ui, p, &dev),
-                                            CapTab::Fido2 => self.cap_fido2(ui, p),
-                                            CapTab::Oath => self.cap_oath(ui, p),
-                                            CapTab::Pgp => self.cap_pgp(ui, p),
-                                            CapTab::Piv => self.cap_piv(ui, p),
-                                            CapTab::Otp => self.cap_otp(ui, p),
-                                            CapTab::Ftotp => self.cap_ftotp(ui, p),
-                                            CapTab::Vault => self.cap_vault(ui, p),
-                                        }
-                                        // Breathing room below the last card.
-                                        ui.add_space(18.0);
-                                    });
-                            });
+                        // `readable_column` keeps every pane (hero, tabs, cards) in one
+                        // centered, legible column that stops growing past 920 points.
+                        readable_column(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(
+                                    READABLE_SIDE_MARGIN as i8,
+                                    16,
+                                ))
+                                .show(ui, |ui| {
+                                    self.device_hero(ui, p, &dev);
+                                    self.cap_tabs(ui, p, &dev);
+                                    // The touch banner sits here, under the key's
+                                    // name and tabs, so it covers neither.
+                                    self.touch_banner_at = Some(egui::pos2(
+                                        ui.max_rect().center().x,
+                                        ui.cursor().top() + 8.0,
+                                    ));
+                                    ui.add_space(16.0);
+                                    // Hero + tabs stay pinned; the active pane scrolls.
+                                    // This is the one place every capability pane gets
+                                    // its overflow handling — a card-heavy OpenPGP pane
+                                    // or a key holding dozens of passkeys/TOTP codes
+                                    // scrolls instead of clipping at the window edge.
+                                    // Salted per tab so each pane keeps its own
+                                    // scroll position.
+                                    //
+                                    // Solid (space-reserving) scroll bars are the
+                                    // app-wide default set in `theme::Palette::apply`
+                                    // — no local override needed here. That default
+                                    // is what keeps this bar from floating over the
+                                    // cards' right edge (it used to sit on top of
+                                    // card borders and the panes' top-right action
+                                    // buttons).
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("cap-pane", self.cap_tab as u8))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // Text in a side-by-side row wraps at
+                                            // the room left on that row instead of
+                                            // pushing the pane wider than the window
+                                            // (egui's default there is to extend).
+                                            // Labels that set their own mode keep it.
+                                            ui.style_mut().wrap_mode =
+                                                Some(egui::TextWrapMode::Wrap);
+                                            match self.cap_tab {
+                                                CapTab::Overview => self.overview(ui, p, &dev),
+                                                CapTab::Fido2 => self.cap_fido2(ui, p),
+                                                CapTab::Oath => self.cap_oath(ui, p),
+                                                CapTab::Pgp => self.cap_pgp(ui, p),
+                                                CapTab::Piv => self.cap_piv(ui, p),
+                                                CapTab::Otp => self.cap_otp(ui, p),
+                                                CapTab::Ftotp => self.cap_ftotp(ui, p),
+                                                CapTab::Vault => self.cap_vault(ui, p),
+                                            }
+                                            // Breathing room below the last card.
+                                            ui.add_space(18.0);
+                                        });
+                                });
+                        });
                     }
                 }
             });
@@ -31791,6 +31828,23 @@ fn slot_summary(attrs: &[u8], fpr: &[u8; 20], key_present: Option<bool>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_column_holds_920_and_centers() {
+        for w in [900.0_f32, 972.0, 1400.0, 1600.0, 2400.0] {
+            let col = readable_column_width(w);
+            let off = readable_column_offset(w);
+            assert_eq!(col - 2.0 * READABLE_SIDE_MARGIN, (w - 52.0).min(920.0));
+            assert!((w - col - 2.0 * off).abs() <= 1.0, "centered at {w}");
+        }
+        // Identical to the old margin math while the pane is under ~972 wide
+        // and fixed beyond it.
+        let old = |w: f32| w - 2.0 * (((w - 920.0) * 0.5).max(26.0)).round();
+        for w in [700.0_f32, 900.0, 972.0, 1100.0, 1200.0] {
+            let new = readable_column_width(w) - 2.0 * READABLE_SIDE_MARGIN;
+            assert!((old(w) - new).abs() <= 1.0, "{w}: {} vs {new}", old(w));
+        }
+    }
 
     /// Run `adaptive_row` with buttons "A", "B", "C" (added in reading order)
     /// in a panel `width` wide. Returns the panel's right edge and each
