@@ -18471,6 +18471,34 @@ fn label_text_width(ctx: &egui::Context, text: &str) -> f32 {
     w + 8.0
 }
 
+/// Width of the New CHUID dialog's "New GUID" button (label + the themed
+/// buttons' side padding), so the dialog is sized to hold it on the GUID's row.
+fn chuid_new_guid_button_width(ctx: &egui::Context) -> f32 {
+    let w = ctx
+        .fonts_mut(|f| {
+            f.layout_no_wrap(
+                "New GUID".to_owned(),
+                theme::f_sb(theme::BUTTON_FONT_SIZE),
+                egui::Color32::WHITE,
+            )
+        })
+        .size()
+        .x;
+    w + theme::BUTTON_PAD_X * 2.0
+}
+
+/// The New CHUID dialog's content width: the GUID row (label column, field,
+/// "New GUID" button, with the item spacing between them) on one line.
+fn chuid_dialog_width(ctx: &egui::Context) -> f32 {
+    chuid_label_width(ctx)
+        + 8.0
+        + chuid_guid_field_width(ctx)
+        + 8.0
+        + 6.0
+        + chuid_new_guid_button_width(ctx)
+        + 2.0
+}
+
 /// Label-column width for the New CHUID dialog's rows, and for any other
 /// dialog with a row sharing a column with a "Management key"/PIN row (see
 /// `App::piv_modal_mgmt_field`'s label_w for callers): the rendered width of
@@ -26073,7 +26101,7 @@ impl App {
         // label column + spacing + field + spacing + refresh icon + a
         // little breathing room before the edge.
         let width = if kind == PivCredKind::NewChuid {
-            chuid_label_width(ctx) + 8.0 + chuid_guid_field_width(ctx) + 6.0 + 22.0 + 12.0
+            chuid_dialog_width(ctx)
         } else if kind == PivCredKind::ImportKey {
             // A file label in the entry dropdown is wider than one word.
             380.0
@@ -26412,9 +26440,8 @@ impl App {
                             // "Management key"/"PIN" row above (see its
                             // comment) so this row's field starts at the same
                             // x. The "Generate random key & Copy" link and "Allow
-                            // PIN unlock" checkbox below it are centered
-                            // instead, not lined up under this column — see
-                            // their own comments.
+                            // PIN unlock" checkbox below it are left-aligned
+                            // with the rest of the dialog's content.
                             let label_w = chuid_label_width(ui.ctx());
                             match self.piv.new_mgmt_alg.to_alg() {
                                 Some(alg) => {
@@ -26436,13 +26463,6 @@ impl App {
                                     );
                                     self.secret_reveal.insert("piv-new-mgmt-key", new_key_rev);
                                     ui.add_space(2.0);
-                                    // Centered rather than lined up under the
-                                    // label column like the rows above/below
-                                    // it — this link and the "Allow PIN
-                                    // unlock" checkbox beneath it read as a
-                                    // pair of standalone actions, not a
-                                    // labeled field, so they share the
-                                    // modal's horizontal center instead.
                                     // This card's factory-default key, when
                                     // keyroost knows it and it fits the chosen
                                     // algorithm (`--new-mgmt-key default` in
@@ -26450,7 +26470,7 @@ impl App {
                                     let factory = self
                                         .piv_current_default_mgmt_key()
                                         .filter(|k| k.len() == alg.key_len());
-                                    ui.vertical_centered(|ui| {
+                                    ui.vertical(|ui| {
                                         // Plain accent-colored `Label` +
                                         // `Sense::click()`, not `ui.link()` —
                                         // same pattern as the zoom "Reset"
@@ -26528,12 +26548,9 @@ impl App {
                                         )
                                     });
                                     ui.add_space(4.0);
-                                    // Centered under the link above, not under
-                                    // the field label column — see that row's
-                                    // comment.
                                     if is_hid_crescendo {
                                         self.piv.new_mgmt_allow_pin_unlock = true;
-                                        ui.vertical_centered(|ui| {
+                                        ui.vertical(|ui| {
                                             ui.add_enabled_ui(false, |ui| {
                                                 ui.checkbox(
                                                     &mut self.piv.new_mgmt_allow_pin_unlock,
@@ -26568,71 +26585,35 @@ impl App {
                                             PivExtension::PinManagementAuth.requirement(),
                                             FeatureGate::INCOMPATIBLE_SUFFIX
                                         );
-                                        // `ui.vertical_centered` only centers
-                                        // a row correctly when the row is a
-                                        // single widget claiming its own
-                                        // natural size — `ui.horizontal`
-                                        // always pre-claims the *full*
-                                        // available width up front (so
-                                        // multi-widget centering has nothing
-                                        // left to center), which is exactly
-                                        // why the checkbox-alone branches
-                                        // above and below this one center
-                                        // fine while this one (checkbox +
-                                        // conditional warning icon, two
-                                        // widgets on one line) didn't. Measure
-                                        // the row's actual rendered width and
-                                        // pad it into the middle by hand
-                                        // instead; the padding is one frame
-                                        // stale right after the icon
-                                        // appears/disappears, which is
-                                        // imperceptible for a row that only
-                                        // changes on a device switch.
-                                        let row_w_id =
-                                            egui::Id::unique("piv-allow-pin-unlock-row-width");
-                                        let last_row_w =
-                                            ui.data(|d| d.get_temp::<f32>(row_w_id)).unwrap_or(0.0);
                                         ui.horizontal(|ui| {
-                                            ui.add_space(
-                                                ((ui.available_width() - last_row_w) / 2.0)
-                                                    .max(0.0),
-                                            );
-                                            let row = ui.horizontal(|ui| {
-                                                ui.add_enabled_ui(
-                                                    !matches!(
-                                                        pin_unlock_gate,
-                                                        FeatureGate::Unsupported
-                                                    ),
-                                                    |ui| {
-                                                        ui.checkbox(
-                                                            &mut self.piv.new_mgmt_allow_pin_unlock,
-                                                            "Allow PIN unlock",
-                                                        );
-                                                    },
-                                                )
-                                                .response
-                                                .on_disabled_hover_text(
-                                                    pin_unlock_blocked_hint.as_str(),
-                                                );
-                                                if matches!(
+                                            ui.add_enabled_ui(
+                                                !matches!(
                                                     pin_unlock_gate,
-                                                    FeatureGate::Unverified
-                                                ) {
-                                                    ui.add_space(4.0);
-                                                    theme::warn_marker(ui, p).on_hover_text(
-                                                        format!(
-                                                            "{} {}",
-                                                            PivExtension::PinManagementAuth
-                                                                .requirement(),
-                                                            FeatureGate::UNVERIFIED_SUFFIX
-                                                        )
-                                                        .as_str(),
+                                                    FeatureGate::Unsupported
+                                                ),
+                                                |ui| {
+                                                    ui.checkbox(
+                                                        &mut self.piv.new_mgmt_allow_pin_unlock,
+                                                        "Allow PIN unlock",
                                                     );
-                                                }
-                                            });
-                                            ui.data_mut(|d| {
-                                                d.insert_temp(row_w_id, row.response.rect.width())
-                                            });
+                                                },
+                                            )
+                                            .response
+                                            .on_disabled_hover_text(
+                                                pin_unlock_blocked_hint.as_str(),
+                                            );
+                                            if matches!(pin_unlock_gate, FeatureGate::Unverified) {
+                                                ui.add_space(4.0);
+                                                theme::warn_marker(ui, p).on_hover_text(
+                                                    format!(
+                                                        "{} {}",
+                                                        PivExtension::PinManagementAuth
+                                                            .requirement(),
+                                                        FeatureGate::UNVERIFIED_SUFFIX
+                                                    )
+                                                    .as_str(),
+                                                );
+                                            }
                                         });
                                     }
                                     card_note(
@@ -26777,33 +26758,40 @@ impl App {
                         }
                         PivCredKind::NewChuid => {
                             self.piv_modal_mgmt_field(ui, p, kind);
-                            ui.horizontal(|ui| {
-                                fixed_label(
-                                    ui,
-                                    [chuid_label_width(ui.ctx()), 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("GUID")
-                                            .font(theme::f_reg(13.0))
-                                            .color(p.txt2),
-                                    ),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.piv.chuid_guid)
-                                        .margin(theme::TEXT_EDIT_MARGIN)
-                                        .hint_text("hex, dashes optional")
-                                        .desired_width(chuid_guid_field_width(ui.ctx())),
-                                );
-                                ui.add_space(6.0);
-                                // Not a Refresh (that word is kept for the top
-                                // bar's): a new random value, made on this
-                                // computer without reading the key.
-                                if theme::button(ui, p, BtnKind::Ghost, "New GUID")
-                                    .on_hover_text("Generate a new random GUID")
-                                    .clicked()
-                                {
-                                    self.piv_refresh_chuid_guid();
-                                }
-                            });
+                            // One button-high row, the field and the button
+                            // centered on it, inside the dialog's content width.
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), theme::BUTTON_HEIGHT),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_height(theme::BUTTON_HEIGHT);
+                                    fixed_label(
+                                        ui,
+                                        [chuid_label_width(ui.ctx()), 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("GUID")
+                                                .font(theme::f_reg(13.0))
+                                                .color(p.txt2),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.piv.chuid_guid)
+                                            .margin(theme::TEXT_EDIT_MARGIN)
+                                            .hint_text("hex, dashes optional")
+                                            .desired_width(chuid_guid_field_width(ui.ctx())),
+                                    );
+                                    ui.add_space(6.0);
+                                    // Not a Refresh (that word is kept for the top
+                                    // bar's): a new random value, made on this
+                                    // computer without reading the key.
+                                    if theme::button(ui, p, BtnKind::Ghost, "New GUID")
+                                        .on_hover_text("Generate a new random GUID")
+                                        .clicked()
+                                    {
+                                        self.piv_refresh_chuid_guid();
+                                    }
+                                },
+                            );
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 // Same fixed label column the "GUID" row above
@@ -26818,6 +26806,10 @@ impl App {
                                             .color(p.txt2),
                                     ),
                                 );
+                                // On the dialog's fill the default field
+                                // background vanishes; give the fields the
+                                // same visible box the checkboxes get here.
+                                p.drag_values_on_pop(ui);
                                 piv_valid_for_fields(
                                     ui,
                                     unix_now(),
@@ -43214,6 +43206,58 @@ mod key_usage_tests {
             choice.get(),
             DialogChoice::None,
             "a disabled action does nothing"
+        );
+    }
+
+    /// The New CHUID dialog's "New GUID" button stays inside the dialog's
+    /// content (nothing passes the title row's close X) and sits centered on
+    /// the GUID field's row.
+    #[test]
+    fn new_chuid_guid_row_stays_inside_and_centered() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::NewChuid));
+        // Empty, so the field draws its hint text, which marks where it is.
+        app.piv.chuid_guid.clear();
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = chrome_frame(&ctx, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_piv_cred_modal(&ctx, &p);
+            })
+            .0;
+        }
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .unwrap_or_else(|| panic!("no {needle:?} text drawn"))
+                .1
+        };
+        let button = find("New GUID");
+        let field = find("hex, dashes optional");
+        // The dialog is the Middle-order area that is not the dim.
+        let dim_id = egui::Id::unique(("dialog_dim", "piv_cred"));
+        let area = ctx
+            .memory(|m| {
+                m.layer_ids()
+                    .find(|l| l.order == egui::Order::Middle && l.id != dim_id)
+                    .and_then(|l| m.area_rect(l.id))
+            })
+            .expect("the dialog's area");
+        // The area's frame has 20 points of padding; the title row's close X
+        // ends at the content width.
+        let content_right = area.left() + 20.0 + chuid_dialog_width(&ctx);
+        // The label's text sits inside its 14-point button padding.
+        assert!(
+            button.right() + theme::BUTTON_PAD_X <= content_right + 1.0,
+            "the New GUID button ({button:?}) passes the content edge {content_right}"
+        );
+        assert!(
+            (button.center().y - field.center().y).abs() <= 1.0,
+            "button {button:?} and GUID field text {field:?} are not centered together"
         );
     }
 

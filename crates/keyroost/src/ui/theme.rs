@@ -175,6 +175,16 @@ impl Palette {
         w.hovered.bg_fill = hover;
     }
 
+    /// The same visible fill for `DragValue` fields on a dialog's `pop` fill,
+    /// where their default background (`raised2`) all but disappears. They
+    /// paint with the widgets' `weak_bg_fill`, not the `bg_fill` checkboxes use.
+    pub fn drag_values_on_pop(&self, ui: &mut egui::Ui) {
+        let (fill, hover) = self.checkbox_fills_on_pop();
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = fill;
+        w.hovered.weak_bg_fill = hover;
+    }
+
     /// The idle and hovered fill [`Self::checkboxes_on_pop`] uses.
     fn checkbox_fills_on_pop(&self) -> (Color32, Color32) {
         let dark =
