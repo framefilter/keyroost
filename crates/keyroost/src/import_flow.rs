@@ -1650,12 +1650,14 @@ impl App {
         let mut do_auth = false;
         let mut do_unlock = false;
         let mut picked: Option<DestKey> = None;
-        let shown = egui::Window::new("Import authenticator codes")
-            .open(&mut open)
-            .collapsible(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .default_width(580.0)
-            .show(ctx, |ui| {
+        let mut content_size = None;
+        let closed = Self::modal_window(
+            ctx,
+            p,
+            "import_dialog",
+            "Import authenticator codes",
+            580.0,
+            |ui| {
                 // The file.
                 ui.label(egui::RichText::new(file_line(d)).color(p.txt));
                 if let Some(file) = d.file.as_ref() {
@@ -1957,17 +1959,19 @@ impl App {
                             } else {
                                 "Add codes".to_owned()
                             };
-                            let resp =
-                                ui.add_enabled(view.block.is_none(), egui::Button::new(text));
-                            let resp = match &view.block {
-                                Some(b) => resp.on_disabled_hover_text(b.message()),
-                                None => resp,
-                            };
-                            if resp.clicked() {
-                                do_add = true;
+                            match &view.block {
+                                Some(b) => {
+                                    theme::button_disabled(ui, p, &text).on_hover_text(b.message());
+                                }
+                                None => {
+                                    if theme::button(ui, p, BtnKind::Primary, &text).clicked() {
+                                        do_add = true;
+                                    }
+                                }
                             }
+                            ui.add_space(8.0);
                         }
-                        if ui.button("Close").clicked() {
+                        if theme::button(ui, p, BtnKind::Ghost, "Close").clicked() {
                             close_clicked = true;
                         }
                         if d.report.is_none()
@@ -2006,15 +2010,17 @@ impl App {
                             .color(p.txt3),
                     );
                 }
-            });
+                content_size = Some(ui.min_rect().size());
+            },
+        );
+        close_clicked |= closed;
         // The window sizes itself to last frame's contents, and they grow
         // when the file's entries or the key's preview arrive from a
         // background job. Draw again until the size holds, so the buttons
         // aren't left cut off until the mouse moves.
         // A change under half a point is rounding, not growth: redrawing for
         // it could go on every frame.
-        if let Some(shown) = shown {
-            let size = shown.response.rect.size();
+        if let Some(size) = content_size {
             let moved = d
                 .last_size
                 .is_none_or(|last| (last - size).abs().max_elem() >= 0.5);

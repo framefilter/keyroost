@@ -10767,22 +10767,27 @@ impl App {
             return;
         }
         let mut decision: Option<bool> = None;
-        egui::Window::new("Delete credential?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let p = self.palette();
+        let closed =
+            Self::modal_window(ctx, &p, "oath_delete", "Delete credential?", 300.0, |ui| {
                 ui.label(permanent_delete_question(&name));
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if theme::key_egui_button(ui, "Delete", waiting.as_deref()).clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
+                match theme::dialog_buttons(
+                    ui,
+                    &p,
+                    "Delete",
+                    BtnKind::Danger,
+                    true,
+                    waiting.as_deref(),
+                ) {
+                    theme::DialogChoice::Act => decision = Some(true),
+                    theme::DialogChoice::Cancel => decision = Some(false),
+                    theme::DialogChoice::None => {}
+                }
             });
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 self.oath.confirm_delete = None;
@@ -10844,29 +10849,30 @@ impl App {
         });
         let can_export = ask.vault && self.vault_passkey_can_export(&ask.credential_id);
         let (mut confirm, mut cancel, mut export) = (false, false, false);
-        egui::Window::new("Delete passkey?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(permanent_delete_question(&ask.label));
-                if let Some(w) = &warning {
-                    ui.add_space(4.0);
-                    ui.label(w);
-                }
-                if let Some(n) = &ask.notice {
-                    ui.add_space(4.0);
-                    ui.colored_label(p.warn, n);
-                }
+        let closed = Self::modal_window(ctx, p, "passkey_delete", "Delete passkey?", 300.0, |ui| {
+            ui.label(permanent_delete_question(&ask.label));
+            if let Some(w) = &warning {
+                ui.add_space(4.0);
+                ui.label(w);
+            }
+            if let Some(n) = &ask.notice {
+                ui.add_space(4.0);
+                ui.colored_label(p.warn, n);
+            }
+            ui.add_space(6.0);
+            if can_export {
+                export =
+                    theme::button(ui, p, BtnKind::Default, vault_pane::EXPORT_BUTTON).clicked();
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if can_export {
-                        export = ui.button(vault_pane::EXPORT_BUTTON).clicked();
-                    }
-                    confirm = theme::key_egui_button(ui, "Delete", waiting.as_deref()).clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
+            }
+            match theme::dialog_buttons(ui, p, "Delete", BtnKind::Danger, true, waiting.as_deref())
+            {
+                theme::DialogChoice::Act => confirm = true,
+                theme::DialogChoice::Cancel => cancel = true,
+                theme::DialogChoice::None => {}
+            }
+        });
+        cancel |= closed;
         if export {
             // Backing up first closes the question: nothing is deleted, and
             // Remove asks again once the backup is saved.
@@ -10910,37 +10916,40 @@ impl App {
                 .any(|d| d.id == for_device && d.vendor == keyroost_resolve::canokey::VENDOR);
         let p = self.palette();
         let pin = &mut self.oath.reset_admin_pin;
-        egui::Window::new("Reset OATH applet?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(
-                    "Permanently wipe EVERY authenticator credential on this key \
-                     and clear its password? This cannot be undone.",
-                );
-                if canokey {
-                    ui.add_space(6.0);
-                    ui.label(
-                        "A CanoKey resets its Authenticator through its Admin applet: \
-                         enter the key's CanoKey Admin PIN (123456 until changed). \
-                         Only the Authenticator is reset. Without the Admin PIN the \
-                         one way left is Factory reset on the Overview tab, which \
-                         erases everything on the key.",
-                    );
-                    ui.add_space(4.0);
-                    pin_field(ui, &p, "Admin PIN", pin);
-                }
+        let closed = Self::modal_window(ctx, &p, "oath_reset", "Reset OATH applet?", 300.0, |ui| {
+            ui.label(
+                "Permanently wipe EVERY authenticator credential on this key \
+                 and clear its password? This cannot be undone.",
+            );
+            if canokey {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if theme::key_egui_button(ui, "Reset applet", waiting.as_deref()).clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
+                ui.label(
+                    "A CanoKey resets its Authenticator through its Admin applet: \
+                     enter the key's CanoKey Admin PIN (123456 until changed). \
+                     Only the Authenticator is reset. Without the Admin PIN the \
+                     one way left is Factory reset on the Overview tab, which \
+                     erases everything on the key.",
+                );
+                ui.add_space(4.0);
+                pin_field(ui, &p, "Admin PIN", pin);
+            }
+            ui.add_space(6.0);
+            match theme::dialog_buttons(
+                ui,
+                &p,
+                "Reset applet",
+                BtnKind::Danger,
+                true,
+                waiting.as_deref(),
+            ) {
+                theme::DialogChoice::Act => decision = Some(true),
+                theme::DialogChoice::Cancel => decision = Some(false),
+                theme::DialogChoice::None => {}
+            }
+        });
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 self.oath.confirm_reset = None;
@@ -11178,11 +11187,13 @@ impl App {
             Vec::new()
         };
         let mut decision: Option<bool> = None;
-        egui::Window::new("Factory reset this key?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let closed = Self::modal_window(
+            ctx,
+            p,
+            "factory_reset",
+            "Factory reset this key?",
+            300.0,
+            |ui| {
                 ui.label(summary);
                 if needs_reset_mgmt_auth {
                     ui.add_space(8.0);
@@ -11208,25 +11219,23 @@ impl App {
                 ui.add_space(8.0);
                 let armed =
                     self.factory_reset_confirm_typed.trim() == "reset" && blockers.is_empty();
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(armed, |ui| {
-                        if theme::key_button(
-                            ui,
-                            p,
-                            BtnKind::Danger,
-                            "Yes, wipe this key",
-                            waiting.as_deref(),
-                        )
-                        .clicked()
-                        {
-                            decision = Some(true);
-                        }
-                    });
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
+                match theme::dialog_buttons(
+                    ui,
+                    p,
+                    "Yes, wipe this key",
+                    BtnKind::Danger,
+                    armed,
+                    waiting.as_deref(),
+                ) {
+                    theme::DialogChoice::Act => decision = Some(true),
+                    theme::DialogChoice::Cancel => decision = Some(false),
+                    theme::DialogChoice::None => {}
+                }
+            },
+        );
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 if self.run_factory_reset_gui() {
@@ -11624,7 +11633,7 @@ impl App {
 
     /// Reset confirmation: wiping a key is irreversible, so require the user to
     /// type `reset` before the button activates, then a physical touch.
-    fn render_reset_dialog(&mut self, ctx: &egui::Context) {
+    fn render_reset_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.security_keys.reset.open {
             return;
         }
@@ -11647,7 +11656,6 @@ impl App {
             == Some(true);
         let long_touch = fido_reset_needs_long_touch(self.security_keys.info.as_ref());
 
-        let mut window_open = true;
         let mut arm = false;
         let mut cancel = false;
         // A card in a reader takes the in-place route: power-cycle + immediate
@@ -11667,12 +11675,13 @@ impl App {
         let waiting = self.reset_arm.as_ref().is_some_and(|arm| {
             completion_still_valid(arm.for_device.as_ref(), self.selected_device.as_ref())
         });
-        egui::Window::new("Reset FIDO security key?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut window_open)
-            .show(ctx, |ui| {
+        let closed = Self::modal_window(
+            ctx,
+            p,
+            "fido_reset",
+            "Reset FIDO security key?",
+            300.0,
+            |ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(220, 110, 110),
                     format!("This wipes ALL credentials and the PIN on {label}."),
@@ -11705,7 +11714,7 @@ impl App {
                     ui.label("The reset is sent the instant it reconnects \u{2014} then the");
                     ui.label(fido_reset_touch_line(long_touch));
                     ui.add_space(6.0);
-                    if ui.button("Cancel").clicked() {
+                    if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
                         cancel = true;
                     }
                 } else if canokey_reader {
@@ -11714,7 +11723,7 @@ impl App {
                         CANOKEY_READER_RESET_APP,
                     );
                     ui.add_space(6.0);
-                    if ui.button("Close").clicked() {
+                    if theme::button(ui, p, BtnKind::Default, "Close").clicked() {
                         cancel = true;
                     }
                 } else {
@@ -11752,21 +11761,21 @@ impl App {
                         "Arm reset"
                     };
                     let waiting = self.waiting_for().map(str::to_owned);
-                    ui.horizontal(|ui| {
-                        let go =
-                            ui.add_enabled(ready && waiting.is_none(), egui::Button::new(go_label));
-                        if let Some(w) = &waiting {
-                            go.clone().on_disabled_hover_text(theme::waiting_hover(w));
-                        }
-                        if go.clicked() {
-                            arm = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    match theme::dialog_buttons(
+                        ui,
+                        p,
+                        go_label,
+                        BtnKind::Danger,
+                        ready,
+                        waiting.as_deref(),
+                    ) {
+                        theme::DialogChoice::Act => arm = true,
+                        theme::DialogChoice::Cancel => cancel = true,
+                        theme::DialogChoice::None => {}
+                    }
                 }
-            });
+            },
+        );
         if arm {
             if let Some(reader) = card_reader {
                 // In-place card route: the wipe runs now, on the worker, and
@@ -11794,7 +11803,7 @@ impl App {
             } else {
                 self.arm_fido_reset();
             }
-        } else if cancel || !window_open {
+        } else if cancel || closed {
             // Cancel button, or the window's [x] close.
             self.security_keys.reset = ResetDialog::default();
             self.reset_arm = None;
@@ -13580,8 +13589,10 @@ impl App {
 
     /// The reset confirmation modal for the PIV pane.
     fn render_piv_confirms(&mut self, ctx: &egui::Context) {
+        let p = self.palette();
         if typed_reset_modal(
             ctx,
+            &p,
             "Reset PIV applet?",
             "This wipes ALL PIV keys, certificates, and PINs.",
             &["keyroost blocks the PIN and PUK first where the key needs that."],
@@ -13600,6 +13611,7 @@ impl App {
 /// swallow a confirmed destructive click.
 fn typed_reset_modal(
     ctx: &egui::Context,
+    p: &Palette,
     title: &str,
     warning: &str,
     extra_lines: &[&str],
@@ -13610,43 +13622,34 @@ fn typed_reset_modal(
     };
     let mut do_it = false;
     let mut cancel = false;
-    let mut window_open = true;
     let mut buf = typed;
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut window_open)
-        .show(ctx, |ui| {
-            ui.colored_label(egui::Color32::from_rgb(220, 110, 110), warning);
-            for line in extra_lines {
-                ui.label(*line);
-            }
-            ui.label("This cannot be undone.");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Type \u{201c}reset\u{201d} to confirm:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut buf)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .desired_width(120.0),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let armed = buf.trim() == "reset";
-                if ui.add_enabled(armed, egui::Button::new("Reset")).clicked() {
-                    do_it = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
+    let closed = App::modal_window(ctx, p, "typed_reset", title, 300.0, |ui| {
+        ui.colored_label(p.err, warning);
+        for line in extra_lines {
+            ui.label(*line);
+        }
+        ui.label("This cannot be undone.");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Type \u{201c}reset\u{201d} to confirm:");
+            ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(120.0),
+            );
         });
+        ui.add_space(6.0);
+        let armed = buf.trim() == "reset";
+        match theme::dialog_buttons(ui, p, "Reset", BtnKind::Danger, armed, None) {
+            theme::DialogChoice::Act => do_it = true,
+            theme::DialogChoice::Cancel => cancel = true,
+            theme::DialogChoice::None => {}
+        }
+    });
     if do_it {
         true
     } else {
-        if cancel || !window_open {
+        if cancel || closed {
             *confirm = None;
         } else {
             *confirm = Some(buf);
@@ -19527,7 +19530,7 @@ impl eframe::App for App {
         }
 
         // Modal dialogs (reused from the per-applet logic) + Molto2 import dialogs.
-        self.render_reset_dialog(ctx);
+        self.render_reset_dialog(ctx, &p);
         self.render_advanced_confirm(ctx, &p);
         self.render_enroll_dialog(ctx, &p);
         if let Some(id) = self.render_fp_delete_confirm(ctx, &p) {
@@ -24809,9 +24812,12 @@ impl App {
         body: impl FnOnce(&mut egui::Ui),
     ) -> (bool, Option<egui::Response>) {
         let mut help_resp = None;
-        // Esc closes an open calendar popup first, not the dialog around it.
-        let mut closed =
-            ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ui::date::calendar_showing(ctx);
+        // Esc closes an open calendar popup or the dialog's own help popover
+        // first (the app closes the popover on the same press), not the
+        // dialog around it; a second Esc closes the dialog.
+        let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && !ui::date::calendar_showing(ctx)
+            && help != Some(true);
         // The page behind the dialog is dimmed like behind the help popover,
         // and swallows clicks without closing the dialog. The dim is a
         // Middle-order area shown before the window, so the window (also
@@ -31586,37 +31592,38 @@ impl App {
     /// through the shared import dialog in `import_flow`.
     fn molto_dialogs(&mut self, ctx: &egui::Context) {
         if self.import_dialog.open {
-            let mut open = self.import_dialog.open;
+            let open = self.import_dialog.open;
             let mut should_apply = false;
             let mut cancel_clicked = false;
-            egui::Window::new(format!("Import to slot #{:02}", self.slot))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Paste an otpauth:// URI:");
-                    let uri_box = ui.add(
-                        egui::TextEdit::multiline(&mut self.import_dialog.uri)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .desired_rows(3)
-                            .desired_width(420.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    // The URI carries the seed: like a masked box, its undo
-                    // history is scrubbed once it loses focus, so a wiped
-                    // box can't hand the seed back on Ctrl+Z.
-                    guard_secret_field(ui.ctx(), &uri_box);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Parse & populate fields").clicked() {
-                            should_apply = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
+            let p = self.palette();
+            let title = format!("Import to slot #{:02}", self.slot);
+            cancel_clicked |= Self::modal_window(ctx, &p, "molto_import", &title, 420.0, |ui| {
+                ui.label("Paste an otpauth:// URI:");
+                let uri_box = ui.add(
+                    egui::TextEdit::multiline(&mut self.import_dialog.uri)
+                        .margin(theme::TEXT_EDIT_MARGIN)
+                        .desired_rows(3)
+                        .desired_width(420.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                // The URI carries the seed: like a masked box, its undo
+                // history is scrubbed once it loses focus, so a wiped
+                // box can't hand the seed back on Ctrl+Z.
+                guard_secret_field(ui.ctx(), &uri_box);
+                ui.add_space(4.0);
+                match theme::dialog_buttons(
+                    ui,
+                    &p,
+                    "Parse & populate fields",
+                    BtnKind::Primary,
+                    true,
+                    None,
+                ) {
+                    theme::DialogChoice::Act => should_apply = true,
+                    theme::DialogChoice::Cancel => cancel_clicked = true,
+                    theme::DialogChoice::None => {}
+                }
+            });
             // Apply Cancel and [X] only now, after the window is drawn; either
             // route wipes the pasted URI.
             self.import_dialog.settle_open(open, cancel_clicked);
@@ -42794,11 +42801,8 @@ mod key_usage_tests {
             })
             .0
         };
+        frame(&ctx, Vec::new(), true);
         let texts = frame(&ctx, Vec::new(), true);
-        let texts = {
-            let _ = texts;
-            frame(&ctx, Vec::new(), true)
-        };
         let rect = |name: &str| {
             texts
                 .iter()
@@ -42824,5 +42828,122 @@ mod key_usage_tests {
             DialogChoice::None,
             "a disabled action does nothing"
         );
+    }
+
+    /// The typed-"reset" modal arms its action only on the word "reset".
+    #[test]
+    fn typed_reset_modal_arms_only_on_reset() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut state = Some(String::new());
+        let confirmed = std::cell::Cell::new(false);
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, state: &mut Option<String>| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                if typed_reset_modal(&ctx, &p, "Reset thing?", "Wipes it.", &[], state) {
+                    confirmed.set(true);
+                }
+            })
+            .0
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new(), &mut state);
+        }
+        let texts = frame(&ctx, Vec::new(), &mut state);
+        let reset = texts
+            .iter()
+            .find(|(t, _)| t == "Reset")
+            .map(|(_, r)| *r)
+            .expect("Reset drawn");
+        // "rese": the action stays disabled.
+        state = Some("rese".into());
+        for events in click_events(reset.center()) {
+            frame(&ctx, events, &mut state);
+        }
+        assert!(!confirmed.get(), "armed on 'rese'");
+        assert_eq!(state.as_deref(), Some("rese"), "the typed text is kept");
+        // "reset": a click confirms.
+        state = Some("reset".into());
+        frame(&ctx, Vec::new(), &mut state);
+        for events in click_events(reset.center()) {
+            frame(&ctx, events, &mut state);
+        }
+        assert!(confirmed.get(), "'reset' did not arm the action");
+    }
+
+    /// Esc with the dialog's own help popover open leaves the dialog (the
+    /// popover closes); without it, Esc closes the dialog.
+    #[test]
+    fn esc_closes_only_the_help_popover_when_one_is_open() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let esc = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let run = |help: Option<bool>| {
+            let mut closed = false;
+            chrome_frame(&ctx, esc(), |ui| {
+                let ctx = ui.ctx().clone();
+                closed |= App::modal_window_help(&ctx, &p, "esc_test", "T", 300.0, help, |_| {}).0;
+            });
+            closed
+        };
+        assert!(!run(Some(true)), "Esc closed the dialog under its popover");
+        assert!(run(Some(false)), "Esc did not close the dialog");
+        assert!(run(None), "Esc did not close a dialog without help");
+    }
+
+    /// A dialog opened a few frames after another stacks above it: a click at
+    /// its center reaches it and leaves the first dialog open.
+    #[test]
+    fn a_later_dialog_stacks_above_the_first_and_takes_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let (mut a_closed, mut b_clicked, mut a_clicked) = (false, false, false);
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, with_b: bool| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                a_closed |= App::modal_window(&ctx, &p, "dlg_a", "A", 300.0, |ui| {
+                    ui.add_space(80.0);
+                    if ui.button("A button").clicked() {
+                        a_clicked = true;
+                    }
+                });
+                if with_b {
+                    App::modal_window(&ctx, &p, "dlg_b", "B", 300.0, |ui| {
+                        ui.add_space(20.0);
+                        if ui.button("B button").clicked() {
+                            b_clicked = true;
+                        }
+                    });
+                }
+            })
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new(), false);
+        }
+        for _ in 0..4 {
+            frame(&ctx, Vec::new(), true);
+        }
+        let (texts, _) = frame(&ctx, Vec::new(), true);
+        let b = texts
+            .iter()
+            .find(|(t, _)| t == "B button")
+            .map(|(_, r)| *r)
+            .expect("B button drawn");
+        for events in click_events(b.center()) {
+            frame(&ctx, events, true);
+        }
+        assert!(b_clicked, "the click did not reach dialog B");
+        assert!(!a_clicked && !a_closed, "dialog A took the click");
     }
 }

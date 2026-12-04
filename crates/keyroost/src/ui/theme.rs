@@ -509,16 +509,6 @@ pub fn key_button(
     }
 }
 
-/// [`key_button`] for the plain egui button of the small confirmation
-/// windows: the same disabled state and hover while another job runs.
-pub fn key_egui_button(ui: &mut egui::Ui, label: &str, waiting: Option<&str>) -> Response {
-    let resp = ui.add_enabled(waiting.is_none(), egui::Button::new(label));
-    match waiting {
-        Some(w) => resp.on_disabled_hover_text(waiting_hover(w)),
-        None => resp,
-    }
-}
-
 /// The hover of a key button waiting for `job` to finish.
 pub fn waiting_hover(job: &str) -> String {
     format!("Waiting for: {job}")
@@ -840,8 +830,6 @@ pub fn clamp_zoom(factor: f32) -> f32 {
 }
 
 /// What a dialog's button row reported this frame.
-// Unused until the dialogs move onto the shared row.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogChoice {
     None,
@@ -856,8 +844,6 @@ pub enum DialogChoice {
 /// [`key_button`] when `enabled` (disabled with the "Waiting for" hover while
 /// `waiting` names a running job), else a [`button_disabled`]. Cancel stays
 /// enabled while a job waits.
-// Unused until the dialogs move onto the shared row.
-#[allow(dead_code)]
 pub fn dialog_buttons(
     ui: &mut egui::Ui,
     p: &Palette,
