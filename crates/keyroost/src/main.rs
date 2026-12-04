@@ -24798,6 +24798,38 @@ impl App {
         Self::modal_window_help(ctx, p, id, title, width, None, body).0
     }
 
+    /// Record that dialog `win` is showing this pass and say whether it is the
+    /// topmost one. Dialogs stack in the order they opened (a new window is
+    /// raised above the older ones and their dims), so the newest live entry
+    /// is on top. An entry not drawn in this or the previous frame is gone.
+    fn register_modal(ctx: &egui::Context, win: egui::Id) -> bool {
+        let pass = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let stack =
+                d.get_temp_mut_or_default::<Vec<(egui::Id, u64)>>(egui::Id::unique("modal_stack"));
+            stack.retain(|(_, seen)| seen + 1 >= pass);
+            match stack.iter_mut().find(|(i, _)| *i == win) {
+                Some(e) => e.1 = pass,
+                None => stack.push((win, pass)),
+            }
+            stack.last().is_some_and(|(i, _)| *i == win)
+        })
+    }
+
+    /// A dialog that just closed on Esc stops counting from the next frame
+    /// on (not this one: a dialog drawn later in this frame must not also
+    /// take the same press), so the one beneath is on top for the next press.
+    fn forget_modal(ctx: &egui::Context, win: egui::Id) {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let stack =
+                d.get_temp_mut_or_default::<Vec<(egui::Id, u64)>>(egui::Id::unique("modal_stack"));
+            if let Some(e) = stack.iter_mut().find(|(i, _)| *i == win) {
+                e.1 = frame.saturating_sub(1);
+            }
+        });
+    }
+
     /// [`modal_window`](Self::modal_window) with a help "?" after the title
     /// when `help` is `Some(open)` (`open`: its popover is showing). Returns
     /// whether the dialog was dismissed and the help button's response, for
@@ -24815,9 +24847,16 @@ impl App {
         // Esc closes an open calendar popup or the dialog's own help popover
         // first (the app closes the popover on the same press), not the
         // dialog around it; a second Esc closes the dialog.
+        // Only the topmost dialog acts on Esc, so one press never closes a
+        // stack of dialogs (the import notice over the import dialog).
+        let on_top = Self::register_modal(ctx, egui::Id::unique(id));
         let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && on_top
             && !ui::date::calendar_showing(ctx)
             && help != Some(true);
+        if closed {
+            Self::forget_modal(ctx, egui::Id::unique(id));
+        }
         // The page behind the dialog is dimmed like behind the help popover,
         // and swallows clicks without closing the dialog. The dim is a
         // Middle-order area shown before the window, so the window (also
@@ -42945,5 +42984,55 @@ mod key_usage_tests {
         }
         assert!(b_clicked, "the click did not reach dialog B");
         assert!(!a_clicked && !a_closed, "dialog A took the click");
+    }
+
+    /// One Esc closes only the topmost of two stacked dialogs; a second
+    /// closes the one beneath.
+    #[test]
+    fn esc_closes_only_the_top_of_stacked_dialogs() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let esc = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let (a_open, b_open) = (std::cell::Cell::new(true), std::cell::Cell::new(true));
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, with_b: bool| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                // The later dialog is drawn first, like the import notice.
+                if with_b
+                    && b_open.get()
+                    && App::modal_window(&ctx, &p, "esc_b", "B", 300.0, |_| {})
+                {
+                    b_open.set(false);
+                }
+                if a_open.get() && App::modal_window(&ctx, &p, "esc_a", "A", 300.0, |_| {}) {
+                    a_open.set(false);
+                }
+            });
+        };
+        for _ in 0..6 {
+            frame(&ctx, Vec::new(), false);
+        }
+        for _ in 0..4 {
+            frame(&ctx, Vec::new(), true);
+        }
+        frame(&ctx, esc(), true);
+        assert!(
+            !b_open.get() && a_open.get(),
+            "first Esc: b_open {} a_open {}",
+            b_open.get(),
+            a_open.get()
+        );
+        frame(&ctx, Vec::new(), true);
+        frame(&ctx, esc(), true);
+        assert!(!a_open.get(), "second Esc did not close the first dialog");
     }
 }

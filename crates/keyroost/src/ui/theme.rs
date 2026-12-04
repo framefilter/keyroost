@@ -854,7 +854,9 @@ pub fn dialog_buttons(
 ) -> DialogChoice {
     let mut choice = DialogChoice::None;
     ui.horizontal(|ui| {
-        if enabled {
+        // While a job runs the action is disabled by key_button with its
+        // "Waiting for" hover, whether or not it would otherwise be armed.
+        if enabled || waiting.is_some() {
             if key_button(ui, p, kind, action, waiting).clicked() {
                 choice = DialogChoice::Act;
             }
