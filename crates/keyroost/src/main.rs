@@ -1992,12 +1992,18 @@ struct OpenPgpState {
     /// Change-user-PIN (PW1) old/new entries. Cleared after use.
     user_pin_old: String,
     user_pin_new: String,
+    /// The new user PIN typed a second time (change-user-PIN dialog).
+    user_pin_repeat: String,
     /// Change-admin-PIN (PW3) old/new entries. Cleared after use.
     admin_pin_old: String,
     admin_pin_new: String,
+    /// The new admin PIN typed a second time.
+    admin_pin_repeat: String,
     /// New user PIN for the unblock flow (reset retry counter); authorised by
     /// `admin_pin`. Cleared after use.
     unblock_new: String,
+    /// The unblock dialog's new user PIN typed a second time.
+    unblock_repeat: String,
     /// What turning KDF on or off needs to know about the card, read with
     /// its status (no PIN); `None` until read, or when it couldn't be. Drives
     /// the PINs row's KDF button and its dialog.
@@ -2049,9 +2055,12 @@ impl TypedSecrets for OpenPgpState {
             &mut self.admin_pin,
             &mut self.user_pin_old,
             &mut self.user_pin_new,
+            &mut self.user_pin_repeat,
             &mut self.admin_pin_old,
             &mut self.admin_pin_new,
+            &mut self.admin_pin_repeat,
             &mut self.unblock_new,
+            &mut self.unblock_repeat,
             &mut self.passphrase,
             &mut self.kdf_user_pin,
             &mut self.kdf_admin_repeat,
@@ -2612,17 +2621,46 @@ impl OpenPgpCredModal {
 /// The well-known OpenPGP Card factory-default admin PIN (PW3).
 const OPENPGP_DEFAULT_ADMIN_PIN: &str = "12345678";
 
-/// Inline new==confirm guard for the PIN-change flows, mirroring the op-level
-/// backstop. Returns the error message when the two new entries diverge (and
-/// the confirm field is non-empty). The admin-PIN-gated *writes* have no
-/// new==confirm pair — they're validated by the ops' own client-side guards.
+/// The new-PIN entries of the PIN-change and unblock dialogs: the new value
+/// and its repeat, and the sentence for a mismatch. `None` for a dialog with
+/// no new PIN.
+fn openpgp_new_pin_pair(
+    pgp: &OpenPgpState,
+    kind: OpenPgpCredKind,
+) -> Option<(&str, &str, &'static str)> {
+    match kind {
+        OpenPgpCredKind::ChangeUserPin => Some((
+            &pgp.user_pin_new,
+            &pgp.user_pin_repeat,
+            "The user PINs don't match.",
+        )),
+        OpenPgpCredKind::ChangeAdminPin => Some((
+            &pgp.admin_pin_new,
+            &pgp.admin_pin_repeat,
+            "The admin PINs don't match.",
+        )),
+        OpenPgpCredKind::UnblockUserPin => Some((
+            &pgp.unblock_new,
+            &pgp.unblock_repeat,
+            "The user PINs don't match.",
+        )),
+        _ => None,
+    }
+}
+
+/// Inline new==confirm guard for the PIN-change and unblock flows: the
+/// sentence once the repeat is typed and differs from the new PIN. Nothing
+/// while the repeat is empty (the action is off then, without a sentence).
 fn openpgp_cred_mismatch(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> Option<&'static str> {
-    // The OpenPGP PIN flows ask for old + new with no separate "confirm" field
-    // (the original inline forms had none), so there is no mismatch to report.
-    // The function exists to mirror the PIV modal's shape and to give a single
-    // place to add a confirm guard later without touching the render path.
-    let _ = (pgp, kind);
-    None
+    let (new, repeat, sentence) = openpgp_new_pin_pair(pgp, kind)?;
+    (!repeat.is_empty() && new != repeat).then_some(sentence)
+}
+
+/// A PIN-change or unblock dialog's action can go ahead: its new PIN typed
+/// twice the same. Every other dialog has no such rule here.
+fn openpgp_cred_submit_ok(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
+    openpgp_new_pin_pair(pgp, kind)
+        .is_none_or(|(new, repeat, _)| !repeat.is_empty() && new == repeat)
 }
 
 /// Hover text of the "Experimental" pill beside the KDF button, on a card
@@ -7204,12 +7242,10 @@ impl TypedSecrets for ImportDialog {
 
 impl ImportDialog {
     /// Settle the dialog's open state after its window was drawn this frame.
-    /// `window_open` is the copy egui's `[X]` close wrote to; `cancel_clicked` is the
-    /// in-window Cancel button. A button must never write `open` directly from
-    /// inside the window closure: the write-back of the stale `window_open`
-    /// copy would undo it in the same frame (issue #170).
-    fn settle_open(&mut self, window_open: bool, cancel_clicked: bool) {
-        if self.open && !(window_open && !cancel_clicked) {
+    /// `cancel_clicked` is Cancel, the dialog's close X or Esc. Applied only now,
+    /// never from inside the window closure (issue #170).
+    fn settle_open(&mut self, cancel_clicked: bool) {
+        if self.open && cancel_clicked {
             self.close();
         }
     }
@@ -10767,22 +10803,27 @@ impl App {
             return;
         }
         let mut decision: Option<bool> = None;
-        egui::Window::new("Delete credential?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let p = self.palette();
+        let closed =
+            Self::modal_window(ctx, &p, "oath_delete", "Delete credential?", 300.0, |ui| {
                 ui.label(permanent_delete_question(&name));
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if theme::key_egui_button(ui, "Delete", waiting.as_deref()).clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
+                match theme::dialog_buttons(
+                    ui,
+                    &p,
+                    "Delete",
+                    BtnKind::Danger,
+                    true,
+                    waiting.as_deref(),
+                ) {
+                    theme::DialogChoice::Act => decision = Some(true),
+                    theme::DialogChoice::Cancel => decision = Some(false),
+                    theme::DialogChoice::None => {}
+                }
             });
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 self.oath.confirm_delete = None;
@@ -10844,29 +10885,30 @@ impl App {
         });
         let can_export = ask.vault && self.vault_passkey_can_export(&ask.credential_id);
         let (mut confirm, mut cancel, mut export) = (false, false, false);
-        egui::Window::new("Delete passkey?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(permanent_delete_question(&ask.label));
-                if let Some(w) = &warning {
-                    ui.add_space(4.0);
-                    ui.label(w);
-                }
-                if let Some(n) = &ask.notice {
-                    ui.add_space(4.0);
-                    ui.colored_label(p.warn, n);
-                }
+        let closed = Self::modal_window(ctx, p, "passkey_delete", "Delete passkey?", 300.0, |ui| {
+            ui.label(permanent_delete_question(&ask.label));
+            if let Some(w) = &warning {
+                ui.add_space(4.0);
+                ui.label(w);
+            }
+            if let Some(n) = &ask.notice {
+                ui.add_space(4.0);
+                ui.colored_label(p.warn, n);
+            }
+            ui.add_space(6.0);
+            if can_export {
+                export =
+                    theme::button(ui, p, BtnKind::Default, vault_pane::EXPORT_BUTTON).clicked();
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if can_export {
-                        export = ui.button(vault_pane::EXPORT_BUTTON).clicked();
-                    }
-                    confirm = theme::key_egui_button(ui, "Delete", waiting.as_deref()).clicked();
-                    cancel = ui.button("Cancel").clicked();
-                });
-            });
+            }
+            match theme::dialog_buttons(ui, p, "Delete", BtnKind::Danger, true, waiting.as_deref())
+            {
+                theme::DialogChoice::Act => confirm = true,
+                theme::DialogChoice::Cancel => cancel = true,
+                theme::DialogChoice::None => {}
+            }
+        });
+        cancel |= closed;
         if export {
             // Backing up first closes the question: nothing is deleted, and
             // Remove asks again once the backup is saved.
@@ -10910,37 +10952,40 @@ impl App {
                 .any(|d| d.id == for_device && d.vendor == keyroost_resolve::canokey::VENDOR);
         let p = self.palette();
         let pin = &mut self.oath.reset_admin_pin;
-        egui::Window::new("Reset OATH applet?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(
-                    "Permanently wipe EVERY authenticator credential on this key \
-                     and clear its password? This cannot be undone.",
-                );
-                if canokey {
-                    ui.add_space(6.0);
-                    ui.label(
-                        "A CanoKey resets its Authenticator through its Admin applet: \
-                         enter the key's CanoKey Admin PIN (123456 until changed). \
-                         Only the Authenticator is reset. Without the Admin PIN the \
-                         one way left is Factory reset on the Overview tab, which \
-                         erases everything on the key.",
-                    );
-                    ui.add_space(4.0);
-                    pin_field(ui, &p, "Admin PIN", pin);
-                }
+        let closed = Self::modal_window(ctx, &p, "oath_reset", "Reset OATH applet?", 300.0, |ui| {
+            ui.label(
+                "Permanently wipe EVERY authenticator credential on this key \
+                 and clear its password? This cannot be undone.",
+            );
+            if canokey {
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if theme::key_egui_button(ui, "Reset applet", waiting.as_deref()).clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
+                ui.label(
+                    "A CanoKey resets its Authenticator through its Admin applet: \
+                     enter the key's CanoKey Admin PIN (123456 until changed). \
+                     Only the Authenticator is reset. Without the Admin PIN the \
+                     one way left is Factory reset on the Overview tab, which \
+                     erases everything on the key.",
+                );
+                ui.add_space(4.0);
+                pin_field(ui, &p, "Admin PIN", pin);
+            }
+            ui.add_space(6.0);
+            match theme::dialog_buttons(
+                ui,
+                &p,
+                "Reset applet",
+                BtnKind::Danger,
+                true,
+                waiting.as_deref(),
+            ) {
+                theme::DialogChoice::Act => decision = Some(true),
+                theme::DialogChoice::Cancel => decision = Some(false),
+                theme::DialogChoice::None => {}
+            }
+        });
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 self.oath.confirm_reset = None;
@@ -11137,6 +11182,9 @@ impl App {
             reset_long_running,
         }) = self.factory_reset_confirm.clone()
         else {
+            // However the dialog went away, its management-auth field
+            // reopens hidden.
+            self.secret_reveal.remove("reset-mgmt-auth");
             return;
         };
         if !completion_still_valid(Some(&for_device), self.selected_device.as_ref()) {
@@ -11178,11 +11226,13 @@ impl App {
             Vec::new()
         };
         let mut decision: Option<bool> = None;
-        egui::Window::new("Factory reset this key?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
+        let closed = Self::modal_window(
+            ctx,
+            p,
+            "factory_reset",
+            "Factory reset this key?",
+            300.0,
+            |ui| {
                 ui.label(summary);
                 if needs_reset_mgmt_auth {
                     ui.add_space(8.0);
@@ -11208,25 +11258,23 @@ impl App {
                 ui.add_space(8.0);
                 let armed =
                     self.factory_reset_confirm_typed.trim() == "reset" && blockers.is_empty();
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(armed, |ui| {
-                        if theme::key_button(
-                            ui,
-                            p,
-                            BtnKind::Danger,
-                            "Yes, wipe this key",
-                            waiting.as_deref(),
-                        )
-                        .clicked()
-                        {
-                            decision = Some(true);
-                        }
-                    });
-                    if ui.button("Cancel").clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
+                match theme::dialog_buttons(
+                    ui,
+                    p,
+                    "Yes, wipe this key",
+                    BtnKind::Danger,
+                    armed,
+                    waiting.as_deref(),
+                ) {
+                    theme::DialogChoice::Act => decision = Some(true),
+                    theme::DialogChoice::Cancel => decision = Some(false),
+                    theme::DialogChoice::None => {}
+                }
+            },
+        );
+        if closed {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => {
                 if self.run_factory_reset_gui() {
@@ -11624,7 +11672,7 @@ impl App {
 
     /// Reset confirmation: wiping a key is irreversible, so require the user to
     /// type `reset` before the button activates, then a physical touch.
-    fn render_reset_dialog(&mut self, ctx: &egui::Context) {
+    fn render_reset_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.security_keys.reset.open {
             return;
         }
@@ -11647,7 +11695,6 @@ impl App {
             == Some(true);
         let long_touch = fido_reset_needs_long_touch(self.security_keys.info.as_ref());
 
-        let mut window_open = true;
         let mut arm = false;
         let mut cancel = false;
         // A card in a reader takes the in-place route: power-cycle + immediate
@@ -11667,14 +11714,15 @@ impl App {
         let waiting = self.reset_arm.as_ref().is_some_and(|arm| {
             completion_still_valid(arm.for_device.as_ref(), self.selected_device.as_ref())
         });
-        egui::Window::new("Reset FIDO security key?")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .open(&mut window_open)
-            .show(ctx, |ui| {
+        let closed = Self::modal_window(
+            ctx,
+            p,
+            "fido_reset",
+            "Reset FIDO security key?",
+            300.0,
+            |ui| {
                 ui.colored_label(
-                    egui::Color32::from_rgb(220, 110, 110),
+                    p.err,
                     format!("This wipes ALL credentials and the PIN on {label}."),
                 );
                 ui.label("This cannot be undone.");
@@ -11683,11 +11731,8 @@ impl App {
                     let muted = egui::Color32::from_rgb(150, 150, 150);
                     ui.colored_label(
                         muted,
-                        "Note: a reset does not erase large-blob storage. Open the Storage tab",
-                    );
-                    ui.colored_label(
-                        muted,
-                        "and use \u{201c}Clear all storage\u{201d} to wipe every entry there.",
+                        "Note: a reset does not erase large-blob storage. Open the Storage tab \
+                         and use \u{201c}Clear all storage\u{201d} to wipe every entry there.",
                     );
                 }
                 ui.add_space(6.0);
@@ -11702,10 +11747,12 @@ impl App {
                                 .strong(),
                         );
                     });
-                    ui.label("The reset is sent the instant it reconnects \u{2014} then the");
-                    ui.label(fido_reset_touch_line(long_touch));
+                    ui.label(format!(
+                        "The reset is sent the instant it reconnects \u{2014} then the {}",
+                        fido_reset_touch_line(long_touch)
+                    ));
                     ui.add_space(6.0);
-                    if ui.button("Cancel").clicked() {
+                    if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
                         cancel = true;
                     }
                 } else if canokey_reader {
@@ -11714,18 +11761,22 @@ impl App {
                         CANOKEY_READER_RESET_APP,
                     );
                     ui.add_space(6.0);
-                    if ui.button("Close").clicked() {
+                    if theme::button(ui, p, BtnKind::Default, "Close").clicked() {
                         cancel = true;
                     }
                 } else {
                     if card_reader.is_some() {
-                        ui.label("A key only accepts a reset just after power-up. This one");
-                        ui.label("sits in a card reader, so there is nothing to unplug \u{2014}");
-                        ui.label("the card is power-cycled in place and the wipe sent");
-                        ui.label("immediately. Keep the card on the reader.");
+                        ui.label(
+                            "A key only accepts a reset just after power-up. This one \
+                             sits in a card reader, so there is nothing to unplug \u{2014} \
+                             the card is power-cycled in place and the wipe sent \
+                             immediately. Keep the card on the reader.",
+                        );
                     } else {
-                        ui.label("A key only accepts a reset within ~10 seconds of being");
-                        ui.label("plugged in, so after you confirm you'll re-insert it.");
+                        ui.label(
+                            "A key only accepts a reset within ~10 seconds of being \
+                             plugged in, so after you confirm you'll re-insert it.",
+                        );
                         if !blockers.is_empty() {
                             ui.add_space(6.0);
                             ui.colored_label(
@@ -11752,21 +11803,21 @@ impl App {
                         "Arm reset"
                     };
                     let waiting = self.waiting_for().map(str::to_owned);
-                    ui.horizontal(|ui| {
-                        let go =
-                            ui.add_enabled(ready && waiting.is_none(), egui::Button::new(go_label));
-                        if let Some(w) = &waiting {
-                            go.clone().on_disabled_hover_text(theme::waiting_hover(w));
-                        }
-                        if go.clicked() {
-                            arm = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    match theme::dialog_buttons(
+                        ui,
+                        p,
+                        go_label,
+                        BtnKind::Danger,
+                        ready,
+                        waiting.as_deref(),
+                    ) {
+                        theme::DialogChoice::Act => arm = true,
+                        theme::DialogChoice::Cancel => cancel = true,
+                        theme::DialogChoice::None => {}
+                    }
                 }
-            });
+            },
+        );
         if arm {
             if let Some(reader) = card_reader {
                 // In-place card route: the wipe runs now, on the worker, and
@@ -11794,7 +11845,7 @@ impl App {
             } else {
                 self.arm_fido_reset();
             }
-        } else if cancel || !window_open {
+        } else if cancel || closed {
             // Cancel button, or the window's [x] close.
             self.security_keys.reset = ResetDialog::default();
             self.reset_arm = None;
@@ -13256,9 +13307,29 @@ impl App {
         })
     }
 
+    /// Refuse a new PIN whose repeat differs (the dialog's action is off
+    /// then; this is the backstop if a worker is reached anyway): the
+    /// dialog shows the sentence and takes its busy state back. Returns
+    /// `true` when it refused.
+    fn refuse_openpgp_pin_mismatch(&mut self, kind: OpenPgpCredKind) -> bool {
+        if openpgp_cred_submit_ok(&self.openpgp, kind) {
+            return false;
+        }
+        let sentence =
+            openpgp_cred_mismatch(&self.openpgp, kind).unwrap_or("Type the new PIN a second time.");
+        if let Some(m) = self.openpgp.cred_modal.as_mut() {
+            m.busy = false;
+            m.result = Some(Err(sentence.to_string()));
+        }
+        true
+    }
+
     /// Change the user PIN (PW1) from old to new, then refresh status. No admin
     /// PIN needed — CHANGE REFERENCE DATA carries the old PIN itself.
     fn change_openpgp_user_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::ChangeUserPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13277,6 +13348,7 @@ impl App {
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.user_pin_old);
                 wipe(&mut app.openpgp.user_pin_new);
+                wipe(&mut app.openpgp.user_pin_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13290,6 +13362,9 @@ impl App {
 
     /// Change the admin PIN (PW3) from old to new, then refresh status.
     fn change_openpgp_admin_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::ChangeAdminPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13308,6 +13383,7 @@ impl App {
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.admin_pin_old);
                 wipe(&mut app.openpgp.admin_pin_new);
+                wipe(&mut app.openpgp.admin_pin_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13322,6 +13398,9 @@ impl App {
     /// Unblock the user PIN (PW1): set it to a new value, authorised by the admin
     /// PIN (PW3). Recovers a card whose user PIN is blocked without a reset.
     fn unblock_openpgp_user_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::UnblockUserPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13339,6 +13418,7 @@ impl App {
             })();
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.unblock_new);
+                wipe(&mut app.openpgp.unblock_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13499,6 +13579,9 @@ impl App {
     /// Unblock the user PIN with the reset code in place of the admin PIN,
     /// then read the card again.
     fn unblock_openpgp_with_reset_code(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::UnblockUserPin) {
+            return;
+        }
         let code = zeroize::Zeroizing::new(self.openpgp.reset_code.clone());
         let new = zeroize::Zeroizing::new(self.openpgp.unblock_new.clone());
         self.run_openpgp_reset_code(OpenPgpCredKind::UnblockUserPin, move |s| {
@@ -13564,6 +13647,7 @@ impl App {
         wipe(&mut app.openpgp.reset_code);
         wipe(&mut app.openpgp.reset_code_repeat);
         wipe(&mut app.openpgp.unblock_new);
+        wipe(&mut app.openpgp.unblock_repeat);
         match outcome {
             Ok(Ok(again)) => {
                 Self::apply_openpgp_write(app, Ok(again), notice.to_string(), false, true);
@@ -13580,8 +13664,10 @@ impl App {
 
     /// The reset confirmation modal for the PIV pane.
     fn render_piv_confirms(&mut self, ctx: &egui::Context) {
+        let p = self.palette();
         if typed_reset_modal(
             ctx,
+            &p,
             "Reset PIV applet?",
             "This wipes ALL PIV keys, certificates, and PINs.",
             &["keyroost blocks the PIN and PUK first where the key needs that."],
@@ -13600,6 +13686,7 @@ impl App {
 /// swallow a confirmed destructive click.
 fn typed_reset_modal(
     ctx: &egui::Context,
+    p: &Palette,
     title: &str,
     warning: &str,
     extra_lines: &[&str],
@@ -13610,43 +13697,34 @@ fn typed_reset_modal(
     };
     let mut do_it = false;
     let mut cancel = false;
-    let mut window_open = true;
     let mut buf = typed;
-    egui::Window::new(title)
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-        .open(&mut window_open)
-        .show(ctx, |ui| {
-            ui.colored_label(egui::Color32::from_rgb(220, 110, 110), warning);
-            for line in extra_lines {
-                ui.label(*line);
-            }
-            ui.label("This cannot be undone.");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.label("Type \u{201c}reset\u{201d} to confirm:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut buf)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .desired_width(120.0),
-                );
-            });
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let armed = buf.trim() == "reset";
-                if ui.add_enabled(armed, egui::Button::new("Reset")).clicked() {
-                    do_it = true;
-                }
-                if ui.button("Cancel").clicked() {
-                    cancel = true;
-                }
-            });
+    let closed = App::modal_window(ctx, p, "typed_reset", title, 300.0, |ui| {
+        ui.colored_label(p.err, warning);
+        for line in extra_lines {
+            ui.label(*line);
+        }
+        ui.label("This cannot be undone.");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Type \u{201c}reset\u{201d} to confirm:");
+            ui.add(
+                egui::TextEdit::singleline(&mut buf)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .desired_width(120.0),
+            );
         });
+        ui.add_space(6.0);
+        let armed = buf.trim() == "reset";
+        match theme::dialog_buttons(ui, p, "Reset", BtnKind::Danger, armed, None) {
+            theme::DialogChoice::Act => do_it = true,
+            theme::DialogChoice::Cancel => cancel = true,
+            theme::DialogChoice::None => {}
+        }
+    });
     if do_it {
         true
     } else {
-        if cancel || !window_open {
+        if cancel || closed {
             *confirm = None;
         } else {
             *confirm = Some(buf);
@@ -17844,31 +17922,83 @@ fn move_key_eligible_destinations(
         .collect()
 }
 
+/// A masked PIN row with the in-field show/hide eye. Whether it is shown
+/// lives in egui's temp memory under the field's own id, with the frame it
+/// was last drawn in: a field that was not drawn the frame before (its
+/// dialog was closed) starts hidden again.
 fn pin_field(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String) {
-    ui.horizontal(|ui| {
-        fixed_label(
-            ui,
-            [96.0, 22.0],
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .font(theme::f_reg(13.0))
-                    .color(p.txt2),
-            ),
-        );
-        let resp = ui.add(
-            egui::TextEdit::singleline(buf)
-                .margin(theme::TEXT_EDIT_MARGIN)
-                .password(true)
-                .desired_width(200.0),
-        );
-        guard_secret_field(ui.ctx(), &resp);
-    });
+    pin_field_w(ui, p, label, buf, 96.0);
+}
+
+/// [`pin_field`] with the label column's width given, for dialogs whose
+/// rows share the widest label ([`label_text_width`]).
+fn pin_field_w(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String, label_w: f32) {
+    let _ = pin_field_response(ui, p, label, buf, label_w);
+}
+
+fn pin_field_response(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    buf: &mut String,
+    label_w: f32,
+) -> egui::Response {
+    // The field's own id: the window's ui, its label and its buffer (labels
+    // repeat within a dialog, e.g. "Repeat"). Not its position, which a
+    // conditional row above it can hand to another field.
+    let id = ui.scope_id().with((
+        "pin_field",
+        label,
+        std::ptr::from_ref::<String>(buf) as usize,
+    ));
+    let resp = ui
+        .horizontal(|ui| {
+            fixed_label(
+                ui,
+                [label_w, 22.0],
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(theme::f_reg(13.0))
+                        .color(p.txt2),
+                ),
+            );
+            field_secret_edit(ui, p, buf, "", 200.0, id)
+        })
+        .inner;
     ui.add_space(4.0);
+    resp
+}
+
+/// [`inline_secret_edit_id`] whose eye state belongs to the field `id`, the
+/// way [`pin_field`]'s does: kept in egui's temp memory with the frame it
+/// was last drawn in, so a field that was not drawn the frame before (its
+/// dialog was closed) starts hidden again.
+pub(crate) fn field_secret_edit(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    hint: &str,
+    width: f32,
+    id: egui::Id,
+) -> egui::Response {
+    let now = ui.ctx().cumulative_frame_nr();
+    let mut revealed = pin_field_revealed(ui.ctx(), id, now);
+    let resp = inline_secret_edit_id(ui, p, buf, &mut revealed, hint, width, Some(id));
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
+    resp
+}
+
+/// Whether the [`pin_field`] with this id is shown, as of frame `now`: the
+/// stored flag, unless the field was not drawn in the frame before.
+fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+        .is_some_and(|(revealed, seen)| revealed && seen + 1 >= now)
 }
 
 /// Like [`pin_field`] but with a hint and custom width — for secrets that are
-/// longer than a PIN (the PIV management key). Masked: a management key is a
-/// card-write credential and shouldn't sit readable on screen.
+/// longer than a PIN (an OATH credential's seed). Masked, with the same
+/// show/hide eye, hidden again once its dialog closes.
 fn secret_field(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -17878,6 +18008,11 @@ fn secret_field(
     label_w: f32,
     w: f32,
 ) {
+    let id = ui.scope_id().with((
+        "secret_field",
+        label,
+        std::ptr::from_ref::<String>(buf) as usize,
+    ));
     ui.horizontal(|ui| {
         fixed_label(
             ui,
@@ -17888,14 +18023,7 @@ fn secret_field(
                     .color(p.txt2),
             ),
         );
-        let resp = ui.add(
-            egui::TextEdit::singleline(buf)
-                .margin(theme::TEXT_EDIT_MARGIN)
-                .password(true)
-                .hint_text(hint)
-                .desired_width(w),
-        );
-        guard_secret_field(ui.ctx(), &resp);
+        field_secret_edit(ui, p, buf, hint, w, id);
     });
     ui.add_space(4.0);
 }
@@ -17907,9 +18035,10 @@ fn secret_field(
 /// a plain masked `TextEdit` without changing that size — unlike
 /// [`secret_edit`], which adds a separate icon column next to the field.
 /// `revealed` is read for the initial mask state and flipped in place when
-/// the eye is clicked. Used only by the PIV pane and the factory-reset
-/// dialog (see [`piv_pin_field`]/[`piv_secret_field`]); every other secret
-/// field in the app still uses [`secret_edit`] or a plain mask.
+/// the eye is clicked. The dialogs' secret fields use it: the PIV and
+/// factory-reset rows (see [`piv_pin_field`]/[`piv_secret_field`]), which
+/// keep `revealed` themselves, and [`field_secret_edit`], which keeps it
+/// per field.
 fn inline_secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -17917,6 +18046,20 @@ fn inline_secret_edit(
     revealed: &mut bool,
     hint: &str,
     width: f32,
+) -> egui::Response {
+    inline_secret_edit_id(ui, p, buf, revealed, hint, width, None)
+}
+
+/// [`inline_secret_edit`] with the field's id given (so a caller can key
+/// state by it).
+fn inline_secret_edit_id(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    revealed: &mut bool,
+    hint: &str,
+    width: f32,
+    id: Option<egui::Id>,
 ) -> egui::Response {
     let mut edit = egui::TextEdit::singleline(buf)
         .desired_width(width)
@@ -17931,6 +18074,9 @@ fn inline_secret_edit(
     }
     if !hint.is_empty() {
         edit = edit.hint_text(hint);
+    }
+    if let Some(id) = id {
+        edit = edit.id(id);
     }
     let resp = ui.add(edit);
     // Eye toggle painted over the field's own right edge. This claims no
@@ -18341,6 +18487,83 @@ fn label_text_width(ctx: &egui::Context, text: &str) -> f32 {
         .size()
         .x;
     w + 8.0
+}
+
+/// A label column for rows labeled `labels`: the widest one's
+/// [`label_text_width`], never under [`pin_field`]'s usual 96 points.
+fn label_column_width(ctx: &egui::Context, labels: &[&str]) -> f32 {
+    labels
+        .iter()
+        .map(|l| label_text_width(ctx, l))
+        .fold(96.0, f32::max)
+}
+
+/// Width of the New CHUID dialog's "New GUID" button (label + the themed
+/// buttons' side padding), so the dialog is sized to hold it on the GUID's row.
+fn chuid_new_guid_button_width(ctx: &egui::Context) -> f32 {
+    let w = ctx
+        .fonts_mut(|f| {
+            f.layout_no_wrap(
+                "New GUID".to_owned(),
+                theme::f_sb(theme::BUTTON_FONT_SIZE),
+                egui::Color32::WHITE,
+            )
+        })
+        .size()
+        .x;
+    w + theme::BUTTON_PAD_X * 2.0
+}
+
+/// The New CHUID dialog's "New GUID" button; returns whether it was clicked.
+/// Not a Refresh (that word is kept for the top bar's): a new random value,
+/// made on this computer without reading the key.
+fn chuid_new_guid_button(ui: &mut egui::Ui, p: &Palette) -> bool {
+    theme::button(ui, p, BtnKind::Ghost, "New GUID")
+        .on_hover_text("Generate a new random GUID")
+        .clicked()
+}
+
+/// The New CHUID dialog's content width: the GUID row (label column, field,
+/// "New GUID" button, with the item spacing between them) on one line.
+fn chuid_dialog_width(ctx: &egui::Context) -> f32 {
+    chuid_label_width(ctx)
+        + 8.0
+        + chuid_guid_field_width(ctx)
+        + 8.0
+        + 6.0
+        + chuid_new_guid_button_width(ctx)
+        + 2.0
+}
+
+/// What a dialog's frame adds to its content width: 20 points of padding
+/// and the 1-point border, on each side.
+const DIALOG_FRAME_W: f32 = 42.0;
+
+/// Whether the New CHUID dialog's GUID row is too wide for the window (a
+/// narrow window or a large text size): then "New GUID" goes on its own line
+/// under the field.
+fn chuid_guid_row_stacks(ctx: &egui::Context) -> bool {
+    chuid_dialog_width(ctx) + DIALOG_FRAME_W > ctx.content_rect().width()
+}
+
+/// The New CHUID dialog's content width as drawn: the one-line GUID row's
+/// width, or, when [`chuid_guid_row_stacks`], the label column and field
+/// alone, no wider than the window leaves room for.
+fn chuid_dialog_fit_width(ctx: &egui::Context) -> f32 {
+    if chuid_guid_row_stacks(ctx) {
+        (chuid_label_width(ctx) + 8.0 + chuid_guid_field_width(ctx) + 2.0)
+            .min(ctx.content_rect().width() - DIALOG_FRAME_W)
+    } else {
+        chuid_dialog_width(ctx)
+    }
+}
+
+/// The New CHUID dialog's GUID and management-key field width: the measured
+/// GUID width, less what a narrow window takes from it (the measure keeps
+/// room to spare past the GUID's last character).
+fn chuid_field_fit_width(ctx: &egui::Context) -> f32 {
+    let room = chuid_dialog_fit_width(ctx) - chuid_label_width(ctx) - 8.0 - 2.0;
+    chuid_guid_field_width(ctx).min(room).max(60.0)
 }
 
 /// Label-column width for the New CHUID dialog's rows, and for any other
@@ -19527,7 +19750,7 @@ impl eframe::App for App {
         }
 
         // Modal dialogs (reused from the per-applet logic) + Molto2 import dialogs.
-        self.render_reset_dialog(ctx);
+        self.render_reset_dialog(ctx, &p);
         self.render_advanced_confirm(ctx, &p);
         self.render_enroll_dialog(ctx, &p);
         if let Some(id) = self.render_fp_delete_confirm(ctx, &p) {
@@ -20753,7 +20976,8 @@ impl App {
         };
         let mut fit = fit_now(self);
         let ctrl_b = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::B);
-        if ctx.input_mut(|i| i.consume_shortcut(&ctrl_b)) {
+        // Not over an open dialog: the list would cover it.
+        if !Self::modal_showing(&ctx) && ctx.input_mut(|i| i.consume_shortcut(&ctrl_b)) {
             self.apply_sidebar_toggle(fit);
             fit = fit_now(self);
         }
@@ -22880,18 +23104,22 @@ impl App {
                             );
                             ui.add_space(8.0);
                         }
-                        if setting {
-                            pin_field(ui, p, "New PIN", &mut self.security_keys.change_pin.new);
-                            pin_field(ui, p, "Confirm", &mut self.security_keys.change_pin.confirm);
+                        // One label column, as wide as this form's widest
+                        // label, so no label wraps.
+                        let labels: &[&str] = if setting {
+                            &["New PIN", "Confirm"]
                         } else {
-                            pin_field(ui, p, "Current PIN", &mut self.security_keys.change_pin.old);
-                            pin_field(ui, p, "New PIN", &mut self.security_keys.change_pin.new);
-                            pin_field(
-                                ui,
-                                p,
-                                "Confirm new PIN",
-                                &mut self.security_keys.change_pin.confirm,
-                            );
+                            &["Current PIN", "New PIN", "Confirm new PIN"]
+                        };
+                        let label_w = label_column_width(ui.ctx(), labels);
+                        let cp = &mut self.security_keys.change_pin;
+                        if setting {
+                            pin_field_w(ui, p, "New PIN", &mut cp.new, label_w);
+                            pin_field_w(ui, p, "Confirm", &mut cp.confirm, label_w);
+                        } else {
+                            pin_field_w(ui, p, "Current PIN", &mut cp.old, label_w);
+                            pin_field_w(ui, p, "New PIN", &mut cp.new, label_w);
+                            pin_field_w(ui, p, "Confirm new PIN", &mut cp.confirm, label_w);
                         }
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
@@ -24795,6 +25023,48 @@ impl App {
         Self::modal_window_help(ctx, p, id, title, width, None, body).0
     }
 
+    /// Record that dialog `win` is showing this pass and say whether it is the
+    /// topmost one. Dialogs stack in the order they opened (a new window is
+    /// raised above the older ones and their dims), so the newest live entry
+    /// is on top. An entry not drawn in this or the previous frame is gone.
+    fn register_modal(ctx: &egui::Context, win: egui::Id) -> bool {
+        let pass = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let stack =
+                d.get_temp_mut_or_default::<Vec<(egui::Id, u64)>>(egui::Id::unique("modal_stack"));
+            stack.retain(|(_, seen)| seen + 1 >= pass);
+            match stack.iter_mut().find(|(i, _)| *i == win) {
+                Some(e) => e.1 = pass,
+                None => stack.push((win, pass)),
+            }
+            stack.last().is_some_and(|(i, _)| *i == win)
+        })
+    }
+
+    /// Whether any dialog is showing: one was drawn this frame or the one
+    /// before (the same rule [`register_modal`](Self::register_modal) keeps).
+    fn modal_showing(ctx: &egui::Context) -> bool {
+        let pass = ctx.cumulative_frame_nr();
+        ctx.data(|d| {
+            d.get_temp::<Vec<(egui::Id, u64)>>(egui::Id::unique("modal_stack"))
+                .is_some_and(|stack| stack.iter().any(|(_, seen)| seen + 1 >= pass))
+        })
+    }
+
+    /// A dialog that just closed on Esc stops counting from the next frame
+    /// on (not this one: a dialog drawn later in this frame must not also
+    /// take the same press), so the one beneath is on top for the next press.
+    fn forget_modal(ctx: &egui::Context, win: egui::Id) {
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|d| {
+            let stack =
+                d.get_temp_mut_or_default::<Vec<(egui::Id, u64)>>(egui::Id::unique("modal_stack"));
+            if let Some(e) = stack.iter_mut().find(|(i, _)| *i == win) {
+                e.1 = frame.saturating_sub(1);
+            }
+        });
+    }
+
     /// [`modal_window`](Self::modal_window) with a help "?" after the title
     /// when `help` is `Some(open)` (`open`: its popover is showing). Returns
     /// whether the dialog was dismissed and the help button's response, for
@@ -24809,10 +25079,40 @@ impl App {
         body: impl FnOnce(&mut egui::Ui),
     ) -> (bool, Option<egui::Response>) {
         let mut help_resp = None;
-        // Esc closes an open calendar popup first, not the dialog around it.
-        let mut closed =
-            ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ui::date::calendar_showing(ctx);
-        egui::Window::new(id)
+        // Esc closes an open calendar, combo list or other popup, or the
+        // dialog's own help popover first (the app closes the popover on the
+        // same press), not the dialog around it; a second Esc closes the
+        // dialog.
+        // Only the topmost dialog acts on Esc, so one press never closes a
+        // stack of dialogs (the import notice over the import dialog).
+        let on_top = Self::register_modal(ctx, egui::Id::unique(id));
+        let mut closed = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && on_top
+            && !ui::date::calendar_showing(ctx)
+            && !egui::Popup::is_any_open(ctx)
+            && help != Some(true);
+        if closed {
+            Self::forget_modal(ctx, egui::Id::unique(id));
+        }
+        // The page behind the dialog is dimmed like behind the help popover.
+        // Clicks on it never close the dialog or reach the page: the modal
+        // layer set below keeps them off the page, and on a dialog's first
+        // frame (before that layer takes effect) the dim catches them. The dim is a
+        // Middle-order area shown before the window, so the window (also
+        // Middle, new or raised each frame) sits above it; popups, combo
+        // lists and calendars are Foreground and tooltips Tooltip, so they
+        // still show above both. A dialog opened later stacks above this
+        // one's dim for the same reason.
+        let screen = ctx.content_rect();
+        let dim = egui::Area::new(egui::Id::unique(("dialog_dim", id)))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.painter().rect_filled(screen, 0.0, ui::DIM);
+                ui.allocate_rect(screen, egui::Sense::click())
+            });
+        let window = egui::Window::new(id)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -24856,6 +25156,23 @@ impl App {
                 p.checkboxes_on_pop(ui);
                 body(ui);
             });
+        // If a press does land on the dim (a dialog's first frame), egui
+        // raises the dim above its window; put the window back on top so the
+        // dialog stays usable.
+        if dim.inner.is_pointer_button_down_on() || dim.inner.clicked() {
+            if let Some(w) = &window {
+                ctx.move_to_top(w.response.layer_id);
+            }
+        }
+        // The topmost dialog is the modal focus layer, as the sidebar overlay
+        // is: Tab, Space and Enter stay on its widgets (and on popups above
+        // it), never on the page or a dialog beneath, and clicks below it are
+        // not hit-tested. Every shown dialog offers its layer; egui keeps the
+        // highest one, so the newest dialog wins without relying on the Esc
+        // stack (which keeps a just-closed dialog for one more frame).
+        if let Some(w) = &window {
+            ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
+        }
         (closed, help_resp)
     }
 
@@ -25038,140 +25355,91 @@ impl App {
                     keyroost_ctap::client_pin::permissions::AUTHENTICATOR_CONFIGURATION,
                 )
             });
-        // No built-in title bar, so handle Esc-to-dismiss ourselves.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            cancel = true;
-        }
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame {
-                inner_margin: egui::Margin::same(20),
-                corner_radius: egui::CornerRadius::same(13),
-                fill: p.pop,
-                stroke: egui::Stroke::new(1.0, p.line),
-                shadow: egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 40,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(115),
-                },
-                ..Default::default()
-            })
-            .show(ctx, |ui| {
-                ui.set_max_width(300.0);
-                p.checkboxes_on_pop(ui);
-                // Custom title at the button font size (the default window title
-                // bar is dropped via title_bar(false), so render our own).
-                self.adaptive_row(
-                    ui,
-                    |_, ui| {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .font(theme::f_sb(13.0))
-                                .color(p.txt),
-                        );
-                    },
-                    |_, ui| {
-                        let (xr, xresp) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                        let xcolor = if xresp.hovered() { p.txt } else { p.txt3 };
-                        paint_x_icon(ui, xr.center(), xcolor);
-                        if xresp.clicked() {
-                            cancel = true;
-                        }
-                    },
-                );
-                ui.add_space(12.0);
-                if irreversible {
-                    ui.label(
-                        egui::RichText::new(
-                            "This cannot be undone without a full reset of the key.",
-                        )
+        // The shared dialog chrome draws the title, the close X and the dim,
+        // and reports the X or Esc.
+        if Self::modal_window(ctx, p, "fido_advanced", title, 300.0, |ui| {
+            if irreversible {
+                ui.label(
+                    egui::RichText::new("This cannot be undone without a full reset of the key.")
                         .font(theme::f_reg(12.0))
                         .color(p.warn),
-                    );
-                    ui.add_space(12.0);
-                }
+                );
+                ui.add_space(12.0);
+            }
 
-                if action == AdvancedAction::SetMinPin {
-                    ui.horizontal(|ui| {
-                        ui.label("New minimum length");
-                        if let Some(d) = self.security_keys.advanced.as_mut() {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut d.min_pin_input)
-                                    .margin(theme::TEXT_EDIT_MARGIN)
-                                    .desired_width(64.0)
-                                    .hint_text("e.g. 6"),
-                            );
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(d) = self.security_keys.advanced.as_mut() {
-                        ui.checkbox(&mut d.force_change, "Also force a PIN change now");
-                    }
-                    ui.add_space(12.0);
-                }
-
+            if action == AdvancedAction::SetMinPin {
                 ui.horizontal(|ui| {
-                    ui.label("Device PIN");
+                    ui.label("New minimum length");
                     if let Some(d) = self.security_keys.advanced.as_mut() {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut d.pin_input)
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.min_pin_input)
                                 .margin(theme::TEXT_EDIT_MARGIN)
-                                .password(true)
-                                .desired_width(160.0),
+                                .desired_width(64.0)
+                                .hint_text("e.g. 6"),
                         );
-                        guard_secret_field(ui.ctx(), &resp);
                     }
                 });
-                ui.add_space(16.0);
-
-                ui.horizontal(|ui| {
-                    let kind = if irreversible {
-                        BtnKind::Danger
-                    } else {
-                        BtnKind::Primary
-                    };
-                    if theme::key_button(ui, p, kind, "Apply", waiting.as_deref()).clicked() {
-                        apply = true;
-                    }
-                    ui.add_space(8.0);
-                    if finger
-                        && theme::key_button(
-                            ui,
-                            p,
-                            BtnKind::Default,
-                            "Touch fingerprint",
-                            waiting.as_deref(),
-                        )
-                        .clicked()
-                    {
-                        apply_finger = true;
-                    }
-                    if finger {
-                        ui.add_space(8.0);
-                    }
-                    if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if finger {
-                    ui.add_space(10.0);
-                    vault_pane::fingerprint_experimental_note(ui, p);
+                ui.add_space(8.0);
+                if let Some(d) = self.security_keys.advanced.as_mut() {
+                    ui.checkbox(&mut d.force_change, "Also force a PIN change now");
                 }
+                ui.add_space(12.0);
+            }
 
-                if let Some(err) = &self.security_keys.error {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(err)
-                            .font(theme::f_reg(12.0))
-                            .color(p.err),
-                    );
+            ui.horizontal(|ui| {
+                ui.label("Device PIN");
+                if let Some(d) = self.security_keys.advanced.as_mut() {
+                    let id = egui::Id::unique("fido_advanced_device_pin");
+                    field_secret_edit(ui, p, &mut d.pin_input, "", 160.0, id);
                 }
             });
+            ui.add_space(16.0);
+
+            ui.horizontal(|ui| {
+                let kind = if irreversible {
+                    BtnKind::Danger
+                } else {
+                    BtnKind::Primary
+                };
+                if theme::key_button(ui, p, kind, "Apply", waiting.as_deref()).clicked() {
+                    apply = true;
+                }
+                ui.add_space(8.0);
+                if finger
+                    && theme::key_button(
+                        ui,
+                        p,
+                        BtnKind::Default,
+                        "Touch fingerprint",
+                        waiting.as_deref(),
+                    )
+                    .clicked()
+                {
+                    apply_finger = true;
+                }
+                if finger {
+                    ui.add_space(8.0);
+                }
+                if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+            if finger {
+                ui.add_space(10.0);
+                vault_pane::fingerprint_experimental_note(ui, p);
+            }
+
+            if let Some(err) = &self.security_keys.error {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(theme::f_reg(12.0))
+                        .color(p.err),
+                );
+            }
+        }) {
+            cancel = true;
+        }
 
         if apply {
             self.run_advanced_action();
@@ -25322,7 +25590,7 @@ impl App {
             96.0
         };
         let width = if kind == PivCredKind::NewChuid {
-            chuid_guid_field_width(ui.ctx())
+            chuid_field_fit_width(ui.ctx())
         } else {
             300.0
         };
@@ -25840,6 +26108,8 @@ impl App {
     fn render_piv_cred_modal(&mut self, ctx: &egui::Context, p: &Palette) {
         let waiting = self.waiting_for().map(str::to_owned);
         let Some(kind) = self.piv.cred_modal.as_ref().map(|m| m.kind) else {
+            // However the dialog went away, its fields reopen hidden.
+            Self::hide_piv_reveals(&mut self.secret_reveal);
             return;
         };
         let busy = self.piv.cred_modal.as_ref().is_some_and(|m| m.busy);
@@ -25923,7 +26193,7 @@ impl App {
         // label column + spacing + field + spacing + refresh icon + a
         // little breathing room before the edge.
         let width = if kind == PivCredKind::NewChuid {
-            chuid_label_width(ctx) + 8.0 + chuid_guid_field_width(ctx) + 6.0 + 22.0 + 12.0
+            chuid_dialog_fit_width(ctx)
         } else if kind == PivCredKind::ImportKey {
             // A file label in the entry dropdown is wider than one word.
             380.0
@@ -26262,9 +26532,8 @@ impl App {
                             // "Management key"/"PIN" row above (see its
                             // comment) so this row's field starts at the same
                             // x. The "Generate random key & Copy" link and "Allow
-                            // PIN unlock" checkbox below it are centered
-                            // instead, not lined up under this column — see
-                            // their own comments.
+                            // PIN unlock" checkbox below it are left-aligned
+                            // with the rest of the dialog's content.
                             let label_w = chuid_label_width(ui.ctx());
                             match self.piv.new_mgmt_alg.to_alg() {
                                 Some(alg) => {
@@ -26286,13 +26555,6 @@ impl App {
                                     );
                                     self.secret_reveal.insert("piv-new-mgmt-key", new_key_rev);
                                     ui.add_space(2.0);
-                                    // Centered rather than lined up under the
-                                    // label column like the rows above/below
-                                    // it — this link and the "Allow PIN
-                                    // unlock" checkbox beneath it read as a
-                                    // pair of standalone actions, not a
-                                    // labeled field, so they share the
-                                    // modal's horizontal center instead.
                                     // This card's factory-default key, when
                                     // keyroost knows it and it fits the chosen
                                     // algorithm (`--new-mgmt-key default` in
@@ -26300,60 +26562,52 @@ impl App {
                                     let factory = self
                                         .piv_current_default_mgmt_key()
                                         .filter(|k| k.len() == alg.key_len());
-                                    ui.vertical_centered(|ui| {
-                                        // Plain accent-colored `Label` +
-                                        // `Sense::click()`, not `ui.link()` —
-                                        // same pattern as the zoom "Reset"
-                                        // link above: a pointing-hand cursor
-                                        // on hover, but no underline.
+                                    // Plain accent-colored `Label` +
+                                    // `Sense::click()`, not `ui.link()` —
+                                    // same pattern as the zoom "Reset"
+                                    // link above: a pointing-hand cursor
+                                    // on hover, but no underline.
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new("Generate random key & Copy")
+                                                    .font(theme::f_sb(13.0))
+                                                    .color(p.accent),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Fill in a fresh random key of the selected \
+                                             length and copy it to the clipboard.",
+                                        )
+                                        .clicked()
+                                    {
+                                        self.piv_generate_random_mgmt_key(ui.ctx(), alg);
+                                    }
+                                    if let Some(key) = factory {
                                         if ui
                                             .add(
                                                 egui::Label::new(
-                                                    egui::RichText::new(
-                                                        "Generate random key & Copy",
-                                                    )
-                                                    .font(theme::f_sb(13.0))
-                                                    .color(p.accent),
+                                                    egui::RichText::new("Use the factory default")
+                                                        .font(theme::f_sb(13.0))
+                                                        .color(p.accent),
                                                 )
                                                 .sense(egui::Sense::click()),
                                             )
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                                             .on_hover_text(
-                                                "Fill in a fresh random key of the selected \
-                                                 length and copy it to the clipboard.",
+                                                "Fill in this key's factory-default \
+                                                 management key, to set it back.",
                                             )
                                             .clicked()
                                         {
-                                            self.piv_generate_random_mgmt_key(ui.ctx(), alg);
+                                            wipe(&mut self.piv.new_mgmt_key_input);
+                                            self.piv.new_mgmt_key_input.push_str(&hex_lower(key));
+                                            // A published value: nothing to hide.
+                                            self.secret_reveal.insert("piv-new-mgmt-key", true);
                                         }
-                                        if let Some(key) = factory {
-                                            if ui
-                                                .add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(
-                                                            "Use the factory default",
-                                                        )
-                                                        .font(theme::f_sb(13.0))
-                                                        .color(p.accent),
-                                                    )
-                                                    .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                                .on_hover_text(
-                                                    "Fill in this key's factory-default \
-                                                     management key, to set it back.",
-                                                )
-                                                .clicked()
-                                            {
-                                                wipe(&mut self.piv.new_mgmt_key_input);
-                                                self.piv
-                                                    .new_mgmt_key_input
-                                                    .push_str(&hex_lower(key));
-                                                // A published value: nothing to hide.
-                                                self.secret_reveal.insert("piv-new-mgmt-key", true);
-                                            }
-                                        }
-                                    });
+                                    }
                                     // "Allow PIN unlock": whether the new key
                                     // is also stored PIN-protected (Yubico's
                                     // `PivExtension::PinManagementAuth`) —
@@ -26378,18 +26632,13 @@ impl App {
                                         )
                                     });
                                     ui.add_space(4.0);
-                                    // Centered under the link above, not under
-                                    // the field label column — see that row's
-                                    // comment.
                                     if is_hid_crescendo {
                                         self.piv.new_mgmt_allow_pin_unlock = true;
-                                        ui.vertical_centered(|ui| {
-                                            ui.add_enabled_ui(false, |ui| {
-                                                ui.checkbox(
-                                                    &mut self.piv.new_mgmt_allow_pin_unlock,
-                                                    "Allow PIN unlock",
-                                                );
-                                            });
+                                        ui.add_enabled_ui(false, |ui| {
+                                            ui.checkbox(
+                                                &mut self.piv.new_mgmt_allow_pin_unlock,
+                                                "Allow PIN unlock",
+                                            );
                                         });
                                     } else {
                                         let (piv_fp, piv_ver, piv_fw_ver) =
@@ -26418,71 +26667,35 @@ impl App {
                                             PivExtension::PinManagementAuth.requirement(),
                                             FeatureGate::INCOMPATIBLE_SUFFIX
                                         );
-                                        // `ui.vertical_centered` only centers
-                                        // a row correctly when the row is a
-                                        // single widget claiming its own
-                                        // natural size — `ui.horizontal`
-                                        // always pre-claims the *full*
-                                        // available width up front (so
-                                        // multi-widget centering has nothing
-                                        // left to center), which is exactly
-                                        // why the checkbox-alone branches
-                                        // above and below this one center
-                                        // fine while this one (checkbox +
-                                        // conditional warning icon, two
-                                        // widgets on one line) didn't. Measure
-                                        // the row's actual rendered width and
-                                        // pad it into the middle by hand
-                                        // instead; the padding is one frame
-                                        // stale right after the icon
-                                        // appears/disappears, which is
-                                        // imperceptible for a row that only
-                                        // changes on a device switch.
-                                        let row_w_id =
-                                            egui::Id::unique("piv-allow-pin-unlock-row-width");
-                                        let last_row_w =
-                                            ui.data(|d| d.get_temp::<f32>(row_w_id)).unwrap_or(0.0);
                                         ui.horizontal(|ui| {
-                                            ui.add_space(
-                                                ((ui.available_width() - last_row_w) / 2.0)
-                                                    .max(0.0),
-                                            );
-                                            let row = ui.horizontal(|ui| {
-                                                ui.add_enabled_ui(
-                                                    !matches!(
-                                                        pin_unlock_gate,
-                                                        FeatureGate::Unsupported
-                                                    ),
-                                                    |ui| {
-                                                        ui.checkbox(
-                                                            &mut self.piv.new_mgmt_allow_pin_unlock,
-                                                            "Allow PIN unlock",
-                                                        );
-                                                    },
-                                                )
-                                                .response
-                                                .on_disabled_hover_text(
-                                                    pin_unlock_blocked_hint.as_str(),
-                                                );
-                                                if matches!(
+                                            ui.add_enabled_ui(
+                                                !matches!(
                                                     pin_unlock_gate,
-                                                    FeatureGate::Unverified
-                                                ) {
-                                                    ui.add_space(4.0);
-                                                    theme::warn_marker(ui, p).on_hover_text(
-                                                        format!(
-                                                            "{} {}",
-                                                            PivExtension::PinManagementAuth
-                                                                .requirement(),
-                                                            FeatureGate::UNVERIFIED_SUFFIX
-                                                        )
-                                                        .as_str(),
+                                                    FeatureGate::Unsupported
+                                                ),
+                                                |ui| {
+                                                    ui.checkbox(
+                                                        &mut self.piv.new_mgmt_allow_pin_unlock,
+                                                        "Allow PIN unlock",
                                                     );
-                                                }
-                                            });
-                                            ui.data_mut(|d| {
-                                                d.insert_temp(row_w_id, row.response.rect.width())
-                                            });
+                                                },
+                                            )
+                                            .response
+                                            .on_disabled_hover_text(
+                                                pin_unlock_blocked_hint.as_str(),
+                                            );
+                                            if matches!(pin_unlock_gate, FeatureGate::Unverified) {
+                                                ui.add_space(4.0);
+                                                theme::warn_marker(ui, p).on_hover_text(
+                                                    format!(
+                                                        "{} {}",
+                                                        PivExtension::PinManagementAuth
+                                                            .requirement(),
+                                                        FeatureGate::UNVERIFIED_SUFFIX
+                                                    )
+                                                    .as_str(),
+                                                );
+                                            }
                                         });
                                     }
                                     card_note(
@@ -26627,33 +26840,52 @@ impl App {
                         }
                         PivCredKind::NewChuid => {
                             self.piv_modal_mgmt_field(ui, p, kind);
-                            ui.horizontal(|ui| {
-                                fixed_label(
-                                    ui,
-                                    [chuid_label_width(ui.ctx()), 22.0],
-                                    egui::Label::new(
-                                        egui::RichText::new("GUID")
-                                            .font(theme::f_reg(13.0))
-                                            .color(p.txt2),
-                                    ),
-                                );
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.piv.chuid_guid)
-                                        .margin(theme::TEXT_EDIT_MARGIN)
-                                        .hint_text("hex, dashes optional")
-                                        .desired_width(chuid_guid_field_width(ui.ctx())),
-                                );
-                                ui.add_space(6.0);
-                                // Not a Refresh (that word is kept for the top
-                                // bar's): a new random value, made on this
-                                // computer without reading the key.
-                                if theme::button(ui, p, BtnKind::Ghost, "New GUID")
-                                    .on_hover_text("Generate a new random GUID")
-                                    .clicked()
-                                {
-                                    self.piv_refresh_chuid_guid();
-                                }
-                            });
+                            // One button-high row, the field and the button
+                            // centered on it, inside the dialog's content width;
+                            // in a window too narrow for that, the button goes
+                            // on its own line under the field.
+                            let stacked = chuid_guid_row_stacks(ui.ctx());
+                            let mut new_guid = false;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(ui.available_width(), theme::BUTTON_HEIGHT),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_height(theme::BUTTON_HEIGHT);
+                                    fixed_label(
+                                        ui,
+                                        [chuid_label_width(ui.ctx()), 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("GUID")
+                                                .font(theme::f_reg(13.0))
+                                                .color(p.txt2),
+                                        ),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.piv.chuid_guid)
+                                            .margin(theme::TEXT_EDIT_MARGIN)
+                                            .hint_text("hex, dashes optional")
+                                            .desired_width(chuid_field_fit_width(ui.ctx())),
+                                    );
+                                    if !stacked {
+                                        ui.add_space(6.0);
+                                        new_guid = chuid_new_guid_button(ui, p);
+                                    }
+                                },
+                            );
+                            if stacked {
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    // Under the field: past the label column
+                                    // and the spacing after it.
+                                    ui.add_space(
+                                        chuid_label_width(ui.ctx()) + ui.spacing().item_spacing.x,
+                                    );
+                                    new_guid = chuid_new_guid_button(ui, p);
+                                });
+                            }
+                            if new_guid {
+                                self.piv_refresh_chuid_guid();
+                            }
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 // Same fixed label column the "GUID" row above
@@ -26668,6 +26900,10 @@ impl App {
                                             .color(p.txt2),
                                     ),
                                 );
+                                // On the dialog's fill the default field
+                                // background vanishes; give the fields the
+                                // same visible box the checkboxes get here.
+                                p.drag_values_on_pop(ui);
                                 piv_valid_for_fields(
                                     ui,
                                     unix_now(),
@@ -26831,6 +27067,13 @@ impl App {
         self.piv.gen_touch_policy = keyroost_piv::TouchPolicy::Default;
         self.piv.cert_compression = PivCertCompressionSel::Auto;
         self.piv.cred_modal = None;
+        Self::hide_piv_reveals(&mut self.secret_reveal);
+    }
+
+    /// Put every PIV dialog field back to hidden (its eye, and "Use the
+    /// factory default"'s reveal): a revealed field never outlives its dialog.
+    fn hide_piv_reveals(reveal: &mut std::collections::HashMap<&'static str, bool>) {
+        reveal.retain(|k, _| !k.starts_with("piv-"));
     }
 
     /// Render the admin-PIN (PW3) collector inside the OpenPGP modal, but only
@@ -26840,6 +27083,17 @@ impl App {
     /// toggle is on the field is hidden and the op reads the default via
     /// `openpgp_admin_pin_value`.
     fn openpgp_modal_admin_field(&mut self, ui: &mut egui::Ui, p: &Palette, kind: OpenPgpCredKind) {
+        self.openpgp_modal_admin_field_w(ui, p, kind, 96.0);
+    }
+
+    /// [`Self::openpgp_modal_admin_field`] with the label column's width given.
+    fn openpgp_modal_admin_field_w(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        kind: OpenPgpCredKind,
+        label_w: f32,
+    ) {
         if !kind.needs_admin_pin() {
             return;
         }
@@ -26848,7 +27102,7 @@ impl App {
             "Use default admin PIN (PW3)",
         );
         if !self.openpgp.use_default_admin {
-            pin_field(ui, p, "Admin PIN", &mut self.openpgp.admin_pin);
+            pin_field_w(ui, p, "Admin PIN", &mut self.openpgp.admin_pin, label_w);
         }
     }
 
@@ -26900,10 +27154,19 @@ impl App {
 
         let mut want_submit = false;
         let mut want_close = false;
-        // Inline new==confirm guard, mirroring the op-level backstop (currently
-        // never fires — the OpenPGP PIN forms have no confirm field — but kept
-        // for shape parity with the PIV modal).
+        // Inline new==confirm guard, mirroring the worker-level backstop.
         let mismatch = openpgp_cred_mismatch(&self.openpgp, kind);
+        let submit_ok = openpgp_cred_submit_ok(&self.openpgp, kind);
+        // The PIN rows share the widest label's width.
+        let lw = label_text_width(
+            ctx,
+            if kind == OpenPgpCredKind::ChangeAdminPin {
+                "Confirm new admin PIN"
+            } else {
+                "Confirm new PIN"
+            },
+        )
+        .max(96.0);
 
         let closed = Self::modal_window(ctx, p, "openpgp_cred", kind.title(), 300.0, |ui| {
             match &result {
@@ -26924,13 +27187,27 @@ impl App {
                     // user can retry without losing the dialog).
                     match kind {
                         OpenPgpCredKind::ChangeUserPin => {
-                            pin_field(ui, p, "Current PIN", &mut self.openpgp.user_pin_old);
-                            pin_field(ui, p, "New PIN", &mut self.openpgp.user_pin_new);
+                            pin_field_w(ui, p, "Current PIN", &mut self.openpgp.user_pin_old, lw);
+                            pin_field_w(ui, p, "New PIN", &mut self.openpgp.user_pin_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new PIN",
+                                &mut self.openpgp.user_pin_repeat,
+                                lw,
+                            );
                             card_note(ui, p, "User PIN (PW1): 6\u{2013}127 characters.");
                         }
                         OpenPgpCredKind::ChangeAdminPin => {
-                            pin_field(ui, p, "Current PIN", &mut self.openpgp.admin_pin_old);
-                            pin_field(ui, p, "New PIN", &mut self.openpgp.admin_pin_new);
+                            pin_field_w(ui, p, "Current PIN", &mut self.openpgp.admin_pin_old, lw);
+                            pin_field_w(ui, p, "New PIN", &mut self.openpgp.admin_pin_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new admin PIN",
+                                &mut self.openpgp.admin_pin_repeat,
+                                lw,
+                            );
                             card_note(ui, p, "Admin PIN (PW3): 8\u{2013}127 characters.");
                         }
                         OpenPgpCredKind::UnblockUserPin => {
@@ -26968,13 +27245,26 @@ impl App {
                             let with = self.openpgp.unblock_with;
                             match with {
                                 UnblockWith::AdminPin => {
-                                    self.openpgp_modal_admin_field(ui, p, kind)
+                                    self.openpgp_modal_admin_field_w(ui, p, kind, lw)
                                 }
                                 UnblockWith::ResetCode => {
-                                    pin_field(ui, p, with.field(), &mut self.openpgp.reset_code);
+                                    pin_field_w(
+                                        ui,
+                                        p,
+                                        with.field(),
+                                        &mut self.openpgp.reset_code,
+                                        lw,
+                                    );
                                 }
                             }
-                            pin_field(ui, p, "New user PIN", &mut self.openpgp.unblock_new);
+                            pin_field_w(ui, p, "New user PIN", &mut self.openpgp.unblock_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new PIN",
+                                &mut self.openpgp.unblock_repeat,
+                                lw,
+                            );
                             card_note(
                                 ui,
                                 p,
@@ -27076,8 +27366,7 @@ impl App {
                         }
                     }
 
-                    // Inline error/result line: the (currently inert) mismatch,
-                    // then the op's error (kept open for a retry).
+                    // Inline error/result line: the mismatch, then the op's error (kept open for a retry).
                     if let Some(msg) = mismatch {
                         ui.add_space(6.0);
                         ui.colored_label(p.err, msg);
@@ -27101,7 +27390,9 @@ impl App {
                             } else {
                                 BtnKind::Primary
                             };
-                            if theme::key_button(
+                            if !submit_ok && waiting.is_none() {
+                                theme::button_disabled(ui, p, kind.submit_label());
+                            } else if theme::key_button(
                                 ui,
                                 p,
                                 btn,
@@ -27109,7 +27400,6 @@ impl App {
                                 waiting.as_deref(),
                             )
                             .clicked()
-                                && mismatch.is_none()
                             {
                                 want_submit = true;
                             }
@@ -31606,40 +31896,40 @@ impl App {
     /// through the shared import dialog in `import_flow`.
     fn molto_dialogs(&mut self, ctx: &egui::Context) {
         if self.import_dialog.open {
-            let mut open = self.import_dialog.open;
             let mut should_apply = false;
             let mut cancel_clicked = false;
-            egui::Window::new(format!("Import to slot #{:02}", self.slot))
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                .show(ctx, |ui| {
-                    ui.label("Paste an otpauth:// URI:");
-                    let uri_box = ui.add(
-                        egui::TextEdit::multiline(&mut self.import_dialog.uri)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .desired_rows(3)
-                            .desired_width(420.0)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    // The URI carries the seed: like a masked box, its undo
-                    // history is scrubbed once it loses focus, so a wiped
-                    // box can't hand the seed back on Ctrl+Z.
-                    guard_secret_field(ui.ctx(), &uri_box);
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Parse & populate fields").clicked() {
-                            should_apply = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            cancel_clicked = true;
-                        }
-                    });
-                });
+            let p = self.palette();
+            let title = format!("Import to slot #{:02}", self.slot);
+            cancel_clicked |= Self::modal_window(ctx, &p, "molto_import", &title, 420.0, |ui| {
+                ui.label("Paste an otpauth:// URI:");
+                let uri_box = ui.add(
+                    egui::TextEdit::multiline(&mut self.import_dialog.uri)
+                        .margin(theme::TEXT_EDIT_MARGIN)
+                        .desired_rows(3)
+                        .desired_width(420.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+                // The URI carries the seed: like a masked box, its undo
+                // history is scrubbed once it loses focus, so a wiped
+                // box can't hand the seed back on Ctrl+Z.
+                guard_secret_field(ui.ctx(), &uri_box);
+                ui.add_space(4.0);
+                match theme::dialog_buttons(
+                    ui,
+                    &p,
+                    "Parse & populate fields",
+                    BtnKind::Primary,
+                    true,
+                    None,
+                ) {
+                    theme::DialogChoice::Act => should_apply = true,
+                    theme::DialogChoice::Cancel => cancel_clicked = true,
+                    theme::DialogChoice::None => {}
+                }
+            });
             // Apply Cancel and [X] only now, after the window is drawn; either
             // route wipes the pasted URI.
-            self.import_dialog.settle_open(open, cancel_clicked);
+            self.import_dialog.settle_open(cancel_clicked);
             if should_apply {
                 self.import_otpauth();
             }
@@ -32311,20 +32601,19 @@ mod tests {
     /// Issue #170, same bug: Cancel in the "Import to slot" dialog.
     #[test]
     fn import_dialog_cancel_and_x_close_and_wipe_uri() {
-        for (window_open, cancel) in [(true, true), (false, false)] {
-            let mut d = ImportDialog {
-                open: true,
-                uri: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP".to_owned(),
-            };
-            d.settle_open(window_open, cancel);
-            assert!(!d.open);
-            assert!(d.uri.is_empty());
-        }
+        // Cancel, [X] and Esc all arrive as `cancel_clicked`.
+        let mut d = ImportDialog {
+            open: true,
+            uri: "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP".to_owned(),
+        };
+        d.settle_open(true);
+        assert!(!d.open);
+        assert!(d.uri.is_empty());
         let mut d = ImportDialog {
             open: true,
             uri: "otpauth://totp/x".to_owned(),
         };
-        d.settle_open(true, false);
+        d.settle_open(false);
         assert!(d.open);
         assert!(!d.uri.is_empty());
     }
@@ -38188,9 +38477,12 @@ mod tests {
             &mut pgp.admin_pin,
             &mut pgp.user_pin_old,
             &mut pgp.user_pin_new,
+            &mut pgp.user_pin_repeat,
             &mut pgp.admin_pin_old,
             &mut pgp.admin_pin_new,
+            &mut pgp.admin_pin_repeat,
             &mut pgp.unblock_new,
+            &mut pgp.unblock_repeat,
             &mut pgp.passphrase,
             &mut pgp.create.pass,
             &mut pgp.create.pass_repeat,
@@ -38208,9 +38500,12 @@ mod tests {
             &pgp.admin_pin,
             &pgp.user_pin_old,
             &pgp.user_pin_new,
+            &pgp.user_pin_repeat,
             &pgp.admin_pin_old,
             &pgp.admin_pin_new,
+            &pgp.admin_pin_repeat,
             &pgp.unblock_new,
+            &pgp.unblock_repeat,
             &pgp.passphrase,
             &pgp.create.pass,
             &pgp.create.pass_repeat,
@@ -39087,29 +39382,199 @@ mod tests {
         }
     }
 
-    /// The OpenPGP mismatch guard is inert (the PIN forms have no confirm field),
-    /// so it returns `None` for every flow — locks in the documented behaviour.
+    /// A new PIN is typed twice: the action stays off while the repeat is
+    /// empty or differs, and the sentence shows only for a typed mismatch.
     #[test]
-    fn openpgp_cred_mismatch_never_fires() {
+    fn openpgp_new_pin_needs_a_matching_repeat() {
         use OpenPgpCredKind::*;
-        let mut pgp = OpenPgpState::default();
-        pgp.user_pin_new = "111111".into();
-        pgp.admin_pin_new = "22222222".into();
-        for k in [
-            ChangeUserPin,
-            ChangeAdminPin,
-            UnblockUserPin,
-            SetName,
-            SetUrl,
-            GenerateKey,
-            CreateWithBackup,
-            RestoreBackup,
-            ChangeExpiry,
-            ImportKeyFile,
-            Reset,
+        let user = "The user PINs don't match.";
+        let admin = "The admin PINs don't match.";
+        for (kind, with, sentence) in [
+            (ChangeUserPin, UnblockWith::AdminPin, user),
+            (ChangeAdminPin, UnblockWith::AdminPin, admin),
+            (UnblockUserPin, UnblockWith::AdminPin, user),
+            (UnblockUserPin, UnblockWith::ResetCode, user),
         ] {
+            let mut pgp = OpenPgpState::default();
+            pgp.unblock_with = with;
+            let set = |pgp: &mut OpenPgpState, new: &str, repeat: &str| match kind {
+                ChangeUserPin => {
+                    pgp.user_pin_new = new.into();
+                    pgp.user_pin_repeat = repeat.into();
+                }
+                ChangeAdminPin => {
+                    pgp.admin_pin_new = new.into();
+                    pgp.admin_pin_repeat = repeat.into();
+                }
+                _ => {
+                    pgp.unblock_new = new.into();
+                    pgp.unblock_repeat = repeat.into();
+                }
+            };
+            set(&mut pgp, "12345678", "");
+            assert!(
+                !openpgp_cred_submit_ok(&pgp, kind),
+                "{} empty",
+                kind.title()
+            );
+            assert_eq!(
+                openpgp_cred_mismatch(&pgp, kind),
+                None,
+                "{} empty",
+                kind.title()
+            );
+            set(&mut pgp, "12345678", "1234567x");
+            assert!(
+                !openpgp_cred_submit_ok(&pgp, kind),
+                "{} differs",
+                kind.title()
+            );
+            assert_eq!(openpgp_cred_mismatch(&pgp, kind), Some(sentence));
+            set(&mut pgp, "12345678", "12345678");
+            assert!(openpgp_cred_submit_ok(&pgp, kind), "{} equal", kind.title());
+            assert_eq!(
+                openpgp_cred_mismatch(&pgp, kind),
+                None,
+                "{} equal",
+                kind.title()
+            );
+        }
+        // Dialogs without a new PIN have no such rule.
+        let pgp = OpenPgpState::default();
+        for k in [SetName, SetUrl, GenerateKey, ImportKeyFile, Reset] {
+            assert!(openpgp_cred_submit_ok(&pgp, k));
             assert!(openpgp_cred_mismatch(&pgp, k).is_none());
         }
+    }
+
+    /// A worker reached with a mismatched repeat refuses with the sentence
+    /// and gives the dialog its busy state back.
+    #[test]
+    fn openpgp_pin_workers_refuse_a_mismatch() {
+        let mut app = App::default();
+        app.openpgp.user_pin_new = "123456".into();
+        app.openpgp.user_pin_repeat = "123457".into();
+        app.openpgp.cred_modal = Some(OpenPgpCredModal::new(OpenPgpCredKind::ChangeUserPin, None));
+        if let Some(m) = app.openpgp.cred_modal.as_mut() {
+            m.busy = true;
+        }
+        app.change_openpgp_user_pin();
+        let m = app.openpgp.cred_modal.as_ref().unwrap();
+        assert!(!m.busy);
+        assert_eq!(
+            m.result,
+            Some(Err("The user PINs don't match.".to_string()))
+        );
+    }
+
+    /// A reveal belongs to its field, not to a position: when a conditional
+    /// row above changes, the field that takes the old spot starts hidden.
+    #[test]
+    fn a_pin_field_reveal_does_not_follow_a_position() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut admin = String::from("12345678");
+        let mut new_pin = String::from("654321");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let seen = std::cell::Cell::new((egui::Id::NULL, egui::Pos2::ZERO));
+        let mut frame = |events: Vec<egui::Event>, with_admin: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                // The first field drawn is whatever is at the top.
+                let r = if with_admin {
+                    pin_field_response(ui, &palette, "Admin PIN", &mut admin, 96.0)
+                } else {
+                    pin_field_response(ui, &palette, "New user PIN", &mut new_pin, 96.0)
+                };
+                seen.set((r.id, egui::pos2(r.rect.right() - 13.0, r.rect.center().y)));
+            });
+        };
+        frame(vec![], true);
+        let (admin_id, eye) = seen.get();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: eye,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(eye)], true);
+        frame(vec![click(true)], true);
+        frame(vec![click(false)], true);
+        frame(vec![], true);
+        assert!(pin_field_revealed(
+            &ctx,
+            admin_id,
+            ctx.cumulative_frame_nr()
+        ));
+        // Next frame a different field is drawn at the same spot.
+        frame(vec![], false);
+        let (other_id, _) = seen.get();
+        assert_ne!(other_id, admin_id);
+        assert!(
+            !pin_field_revealed(&ctx, other_id, ctx.cumulative_frame_nr()),
+            "the field that took the spot is hidden"
+        );
+    }
+
+    /// A PIN field shown with its eye goes back to hidden once a frame passes
+    /// without it (its dialog closed).
+    #[test]
+    fn pin_field_hides_again_after_its_dialog_closes() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut buf = String::from("1234");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let seen = std::cell::Cell::new((egui::Id::NULL, egui::Pos2::ZERO));
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, draw: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                if draw {
+                    let r = pin_field_response(ui, &palette, "PIN", &mut buf, 96.0);
+                    seen.set((r.id, egui::pos2(r.rect.right() - 13.0, r.rect.center().y)));
+                }
+            });
+        };
+        let shown = |ctx: &egui::Context, id: egui::Id| {
+            ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+                .is_some_and(|(r, _)| r)
+        };
+        frame(&ctx, vec![], true);
+        let (field_id, eye) = seen.get();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, vec![egui::Event::PointerMoved(eye)], true);
+        frame(&ctx, vec![click(eye, true)], true);
+        frame(&ctx, vec![click(eye, false)], true);
+        frame(&ctx, vec![], true);
+        assert!(shown(&ctx, field_id), "the eye click reveals it");
+        assert!(pin_field_revealed(
+            &ctx,
+            field_id,
+            ctx.cumulative_frame_nr()
+        ));
+        // A frame without the field, then it is drawn again.
+        frame(&ctx, vec![], false);
+        frame(&ctx, vec![], false);
+        assert!(
+            !pin_field_revealed(&ctx, field_id, ctx.cumulative_frame_nr()),
+            "stale means hidden"
+        );
+        frame(&ctx, vec![], true);
+        assert!(!shown(&ctx, field_id), "drawn hidden again");
     }
 
     /// The shared device-binding guard: a completion or modal submission may
@@ -42662,6 +43127,898 @@ mod key_usage_tests {
                 KeyAlg::EccP256
             ),
             ext(K::EMPTY, false)
+        );
+    }
+
+    /// One headless frame at 800x600 of `ui`, with `events`; returns every
+    /// text drawn (with where) and every shape of the frame.
+    pub(crate) fn chrome_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        ui: impl FnMut(&mut egui::Ui),
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Shape>) {
+        chrome_frame_sized(ctx, egui::vec2(800.0, 600.0), events, ui)
+    }
+
+    /// [`chrome_frame`] in a window of `size` points.
+    pub(crate) fn chrome_frame_sized(
+        ctx: &egui::Context,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+        ui: impl FnMut(&mut egui::Ui),
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Shape>) {
+        use crate::tests::TestFrame as _;
+        fn walk(
+            shape: &egui::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            all: &mut Vec<egui::Shape>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), shape.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, all)),
+                _ => {}
+            }
+            all.push(shape.clone());
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            // A twentieth of a second per frame: fade-ins finish after a few
+            // frames, while a click still lands within its time limit.
+            time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.test_frame(input, ui);
+        let (mut texts, mut all) = (Vec::new(), Vec::new());
+        for clipped in output.shapes {
+            walk(&clipped.shape, &mut texts, &mut all);
+        }
+        (texts, all)
+    }
+
+    /// A pointer move, press and release at `pos`, as three event lists.
+    pub(crate) fn click_events(pos: egui::Pos2) -> [Vec<egui::Event>; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// A dialog dims the page behind it, and a click on the dim neither
+    /// closes the dialog nor reaches the page; the dialog stays above its dim.
+    #[test]
+    fn modal_dims_the_page_and_swallows_page_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let page_pos = egui::pos2(60.0, 40.0);
+        let mut page_clicked = false;
+        let mut closed = false;
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+            chrome_frame(ctx, events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = egui::Rect::from_min_size(page_pos, egui::vec2(80.0, 24.0));
+                    if ui.put(rect, egui::Button::new("Page")).clicked() {
+                        page_clicked = true;
+                    }
+                });
+                let ctx = ui.ctx().clone();
+                closed |= App::modal_window(&ctx, &p, "dim_test", "Title", 300.0, |ui| {
+                    ui.label("Body");
+                });
+            })
+        };
+        // The first frame lays the areas out (egui draws them from the second).
+        // Some frames let the areas' fade-in finish.
+        for _ in 0..10 {
+            frame(&ctx, Vec::new());
+        }
+        let (_, shapes) = frame(&ctx, Vec::new());
+        let dim = crate::ui::DIM;
+        let screen = ctx.content_rect();
+        assert!(
+            shapes.iter().any(|s| matches!(s,
+                egui::Shape::Rect(r) if r.fill == dim && r.rect == screen)),
+            "a full-screen dim is drawn"
+        );
+        for events in click_events(page_pos + egui::vec2(10.0, 10.0)) {
+            frame(&ctx, events);
+        }
+        assert!(!page_clicked, "the page behind the dim got the click");
+        assert!(!closed, "a click on the dim closed the dialog");
+        // The dialog is still the top layer at its own center.
+        let top = ctx
+            .memory(|m| m.layer_id_at(screen.center()))
+            .expect("a layer at the center");
+        assert_eq!(top.order, egui::Order::Middle);
+        assert_ne!(
+            top.id,
+            egui::Id::unique(("dialog_dim", "dim_test")),
+            "the dim rose above its dialog"
+        );
+        // A popup opened from inside (a Foreground layer, as popovers, combo
+        // lists and calendars are) sits above both dialog and dim.
+        let popup = egui::Id::unique("popup_test");
+        for _ in 0..3 {
+            chrome_frame(&ctx, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                App::modal_window(&ctx, &p, "dim_test", "Title", 300.0, |_| {});
+                egui::Area::new(popup)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen.center())
+                    .show(&ctx, |ui| {
+                        ui.label("Popup");
+                    });
+            });
+        }
+        let top = ctx
+            .memory(|m| m.layer_id_at(screen.center() + egui::vec2(2.0, 2.0)))
+            .expect("a layer at the popup");
+        assert_eq!(top.id, popup);
+    }
+
+    /// The shared button row: the action first, Cancel right of it; the
+    /// action only acts when enabled.
+    #[test]
+    fn dialog_buttons_put_the_action_first_and_report_the_choice() {
+        use theme::DialogChoice;
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let choice = std::cell::Cell::new(DialogChoice::None);
+        let shapes = std::cell::RefCell::new(Vec::new());
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, enabled: bool| {
+            let (texts, all) = chrome_frame(ctx, events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let c = theme::dialog_buttons(ui, &p, "Save", BtnKind::Primary, enabled, None);
+                    if c != DialogChoice::None {
+                        choice.set(c);
+                    }
+                });
+            });
+            *shapes.borrow_mut() = all;
+            texts
+        };
+        frame(&ctx, Vec::new(), true);
+        let texts = frame(&ctx, Vec::new(), true);
+        let rect = |name: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == name)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{name} drawn: {texts:?}"))
+        };
+        let (save, cancel) = (rect("Save"), rect("Cancel"));
+        assert!(save.left() < cancel.left(), "{save:?} {cancel:?}");
+        // Cancel is a Default button: filled, like every dialog's Cancel.
+        assert!(
+            shapes.borrow().iter().any(|s| matches!(s,
+                egui::Shape::Rect(r) if r.fill == p.raised2 && r.rect.contains_rect(cancel))),
+            "Cancel is not a Default button"
+        );
+        for events in click_events(cancel.center()) {
+            frame(&ctx, events, true);
+        }
+        assert_eq!(choice.replace(DialogChoice::None), DialogChoice::Cancel);
+        for events in click_events(save.center()) {
+            frame(&ctx, events, true);
+        }
+        assert_eq!(choice.replace(DialogChoice::None), DialogChoice::Act);
+        for events in click_events(save.center()) {
+            frame(&ctx, events, false);
+        }
+        assert_eq!(
+            choice.get(),
+            DialogChoice::None,
+            "a disabled action does nothing"
+        );
+    }
+
+    /// The New CHUID dialog's "New GUID" button stays inside the dialog's
+    /// content (nothing passes the title row's close X) and sits centered on
+    /// the GUID field's row.
+    #[test]
+    fn new_chuid_guid_row_stays_inside_and_centered() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::NewChuid));
+        // Empty, so the field draws its hint text, which marks where it is.
+        app.piv.chuid_guid.clear();
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = chrome_frame(&ctx, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_piv_cred_modal(&ctx, &p);
+            })
+            .0;
+        }
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .unwrap_or_else(|| panic!("no {needle:?} text drawn"))
+                .1
+        };
+        let button = find("New GUID");
+        let field = find("hex, dashes optional");
+        // The dialog is the Middle-order area that is not the dim.
+        let dim_id = egui::Id::unique(("dialog_dim", "piv_cred"));
+        let area = ctx
+            .memory(|m| {
+                m.layer_ids()
+                    .find(|l| l.order == egui::Order::Middle && l.id != dim_id)
+                    .and_then(|l| m.area_rect(l.id))
+            })
+            .expect("the dialog's area");
+        // The area's frame has 20 points of padding; the title row's close X
+        // ends at the content width.
+        let content_right = area.left() + 20.0 + chuid_dialog_fit_width(&ctx);
+        // The label's text sits inside its 14-point button padding.
+        assert!(
+            button.right() + theme::BUTTON_PAD_X <= content_right + 1.0,
+            "the New GUID button ({button:?}) passes the content edge {content_right}"
+        );
+        assert!(
+            (button.center().y - field.center().y).abs() <= 1.0,
+            "button {button:?} and GUID field text {field:?} are not centered together"
+        );
+    }
+
+    /// The typed-"reset" modal arms its action only on the word "reset".
+    #[test]
+    fn typed_reset_modal_arms_only_on_reset() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut state = Some(String::new());
+        let confirmed = std::cell::Cell::new(false);
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, state: &mut Option<String>| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                if typed_reset_modal(&ctx, &p, "Reset thing?", "Wipes it.", &[], state) {
+                    confirmed.set(true);
+                }
+            })
+            .0
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new(), &mut state);
+        }
+        let texts = frame(&ctx, Vec::new(), &mut state);
+        let reset = texts
+            .iter()
+            .find(|(t, _)| t == "Reset")
+            .map(|(_, r)| *r)
+            .expect("Reset drawn");
+        // "rese": the action stays disabled.
+        state = Some("rese".into());
+        for events in click_events(reset.center()) {
+            frame(&ctx, events, &mut state);
+        }
+        assert!(!confirmed.get(), "armed on 'rese'");
+        assert_eq!(state.as_deref(), Some("rese"), "the typed text is kept");
+        // "reset": a click confirms.
+        state = Some("reset".into());
+        frame(&ctx, Vec::new(), &mut state);
+        for events in click_events(reset.center()) {
+            frame(&ctx, events, &mut state);
+        }
+        assert!(confirmed.get(), "'reset' did not arm the action");
+    }
+
+    /// Esc with the dialog's own help popover open leaves the dialog (the
+    /// popover closes); without it, Esc closes the dialog.
+    #[test]
+    fn esc_closes_only_the_help_popover_when_one_is_open() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let esc = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let run = |help: Option<bool>| {
+            let mut closed = false;
+            chrome_frame(&ctx, esc(), |ui| {
+                let ctx = ui.ctx().clone();
+                closed |= App::modal_window_help(&ctx, &p, "esc_test", "T", 300.0, help, |_| {}).0;
+            });
+            closed
+        };
+        assert!(!run(Some(true)), "Esc closed the dialog under its popover");
+        assert!(run(Some(false)), "Esc did not close the dialog");
+        assert!(run(None), "Esc did not close a dialog without help");
+    }
+
+    /// A dialog opened a few frames after another stacks above it: a click at
+    /// its center reaches it and leaves the first dialog open.
+    #[test]
+    fn a_later_dialog_stacks_above_the_first_and_takes_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let (mut a_closed, mut b_clicked, mut a_clicked) = (false, false, false);
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, with_b: bool| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                a_closed |= App::modal_window(&ctx, &p, "dlg_a", "A", 300.0, |ui| {
+                    ui.add_space(80.0);
+                    if ui.button("A button").clicked() {
+                        a_clicked = true;
+                    }
+                });
+                if with_b {
+                    App::modal_window(&ctx, &p, "dlg_b", "B", 300.0, |ui| {
+                        ui.add_space(20.0);
+                        if ui.button("B button").clicked() {
+                            b_clicked = true;
+                        }
+                    });
+                }
+            })
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new(), false);
+        }
+        for _ in 0..4 {
+            frame(&ctx, Vec::new(), true);
+        }
+        let (texts, _) = frame(&ctx, Vec::new(), true);
+        let b = texts
+            .iter()
+            .find(|(t, _)| t == "B button")
+            .map(|(_, r)| *r)
+            .expect("B button drawn");
+        for events in click_events(b.center()) {
+            frame(&ctx, events, true);
+        }
+        assert!(b_clicked, "the click did not reach dialog B");
+        assert!(!a_clicked && !a_closed, "dialog A took the click");
+    }
+
+    /// One Esc closes only the topmost of two stacked dialogs; a second
+    /// closes the one beneath.
+    #[test]
+    fn esc_closes_only_the_top_of_stacked_dialogs() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let esc = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        let (a_open, b_open) = (std::cell::Cell::new(true), std::cell::Cell::new(true));
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, with_b: bool| {
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                // The later dialog is drawn first, like the import notice.
+                if with_b
+                    && b_open.get()
+                    && App::modal_window(&ctx, &p, "esc_b", "B", 300.0, |_| {})
+                {
+                    b_open.set(false);
+                }
+                if a_open.get() && App::modal_window(&ctx, &p, "esc_a", "A", 300.0, |_| {}) {
+                    a_open.set(false);
+                }
+            });
+        };
+        for _ in 0..6 {
+            frame(&ctx, Vec::new(), false);
+        }
+        for _ in 0..4 {
+            frame(&ctx, Vec::new(), true);
+        }
+        frame(&ctx, esc(), true);
+        assert!(
+            !b_open.get() && a_open.get(),
+            "first Esc: b_open {} a_open {}",
+            b_open.get(),
+            a_open.get()
+        );
+        frame(&ctx, Vec::new(), true);
+        frame(&ctx, esc(), true);
+        assert!(!a_open.get(), "second Esc did not close the first dialog");
+    }
+
+    fn esc_event() -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    }
+
+    /// Where a [`field_secret_edit`]'s eye sits, from last frame's response
+    /// of the field `id`.
+    pub(crate) fn eye_of(ctx: &egui::Context, id: egui::Id) -> egui::Pos2 {
+        let r = ctx.read_response(id).expect("the field was drawn").rect;
+        egui::pos2(r.right() - 13.0, r.center().y)
+    }
+
+    /// Whether `secret` is drawn in the clear anywhere in `texts`.
+    pub(crate) fn shows(texts: &[(String, egui::Rect)], secret: &str) -> bool {
+        texts.iter().any(|(t, _)| t.contains(secret))
+    }
+
+    /// Esc with a combo list open inside a dialog leaves the dialog open
+    /// (the list may close); with nothing open, Esc closes it.
+    #[test]
+    fn esc_with_a_combo_list_open_leaves_the_dialog() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut pick = 0u8;
+        let combo = std::cell::Cell::new(egui::Rect::NOTHING);
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+            let mut closed = false;
+            chrome_frame(ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                closed = App::modal_window(&ctx, &p, "combo_esc", "T", 300.0, |ui| {
+                    let r = egui::ComboBox::from_id_salt("combo_esc_list")
+                        .selected_text(format!("Item {pick}"))
+                        .show_ui(ui, |ui| {
+                            for i in 0..3 {
+                                ui.selectable_value(&mut pick, i, format!("Item {i}"));
+                            }
+                        })
+                        .response
+                        .rect;
+                    combo.set(r);
+                });
+            });
+            closed
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new());
+        }
+        for events in click_events(combo.get().center()) {
+            frame(&ctx, events);
+        }
+        frame(&ctx, Vec::new());
+        assert!(egui::Popup::is_any_open(&ctx), "the combo list opened");
+        assert!(
+            !frame(&ctx, esc_event()),
+            "Esc closed the dialog under its list"
+        );
+        frame(&ctx, Vec::new());
+        assert!(!egui::Popup::is_any_open(&ctx), "Esc closed the list");
+        assert!(
+            frame(&ctx, esc_event()),
+            "Esc without a list closes the dialog"
+        );
+    }
+
+    /// A PIV dialog's revealed fields are hidden again when it is reopened.
+    #[test]
+    fn piv_dialog_reveals_reset_when_it_closes() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::ChangePin));
+        app.piv.pin_new = "57319".into();
+        app.secret_reveal.insert("piv-pin-new", true);
+        app.secret_reveal.insert("piv-new-mgmt-key", true);
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            chrome_frame(&ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_piv_cred_modal(&ctx, &p);
+            })
+            .0
+        };
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = frame(&mut app, Vec::new());
+        }
+        assert!(shows(&texts, "57319"), "the revealed field shows its PIN");
+        frame(&mut app, esc_event());
+        assert!(app.piv.cred_modal.is_none(), "Esc closed the dialog");
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::ChangePin));
+        app.piv.pin_new = "57319".into();
+        for _ in 0..4 {
+            texts = frame(&mut app, Vec::new());
+        }
+        assert!(!shows(&texts, "57319"), "the reopened field shows its PIN");
+        assert!(
+            !app.secret_reveal.values().any(|&r| r),
+            "a reveal outlived its dialog: {:?}",
+            app.secret_reveal
+        );
+        // However the dialog goes away, the next frame hides its fields.
+        app.secret_reveal.insert("piv-mgmt-key-input", true);
+        app.piv.cred_modal = None;
+        frame(&mut app, Vec::new());
+        assert!(!app.secret_reveal.values().any(|&r| r));
+    }
+
+    /// The factory reset's management-auth field is hidden again once the
+    /// dialog is gone.
+    #[test]
+    fn factory_reset_reveal_resets_when_it_closes() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.secret_reveal.insert("reset-mgmt-auth", true);
+        app.factory_reset_confirm = None;
+        chrome_frame(&ctx, Vec::new(), |ui| {
+            let ctx = ui.ctx().clone();
+            app.render_factory_reset_confirm(&ctx, &p);
+        });
+        assert!(!app.secret_reveal.contains_key("reset-mgmt-auth"));
+    }
+
+    /// Runs the eye check on one dialog's secret field: hidden at first, the
+    /// eye shows it, and once the dialog has been closed and opened again
+    /// it is hidden. `draw(open)` draws one frame with the dialog open (it
+    /// opens it with `secret` typed when it is closed) or closed, and
+    /// returns the texts drawn; `field` names the field after a frame.
+    pub(crate) fn check_dialog_eye(
+        ctx: &egui::Context,
+        secret: &str,
+        mut draw: impl FnMut(Vec<egui::Event>, bool) -> Vec<(String, egui::Rect)>,
+        field: impl Fn() -> egui::Id,
+    ) {
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = draw(Vec::new(), true);
+        }
+        assert!(!shows(&texts, secret), "drawn in the clear before the eye");
+        for events in click_events(eye_of(ctx, field())) {
+            draw(events, true);
+        }
+        for _ in 0..2 {
+            texts = draw(Vec::new(), true);
+        }
+        assert!(shows(&texts, secret), "the eye did not show the secret");
+        draw(Vec::new(), false);
+        draw(Vec::new(), false);
+        for _ in 0..4 {
+            texts = draw(Vec::new(), true);
+        }
+        assert!(
+            !shows(&texts, secret),
+            "the reopened field shows the secret"
+        );
+    }
+
+    /// The FIDO2 Advanced dialog's Device PIN has the eye.
+    #[test]
+    fn advanced_device_pin_has_the_eye() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App {
+            selected_device: Some("serial:AAA".into()),
+            ..Default::default()
+        };
+        check_dialog_eye(
+            &ctx,
+            "864213",
+            |events, open| {
+                if !open {
+                    app.security_keys.advanced = None;
+                } else if app.security_keys.advanced.is_none() {
+                    app.security_keys.advanced = Some(AdvancedDialog {
+                        action: AdvancedAction::ForcePinChange,
+                        pin_input: "864213".into(),
+                        min_pin_input: String::new(),
+                        force_change: false,
+                        device: Some("serial:AAA".into()),
+                    });
+                }
+                chrome_frame(&ctx, events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.render_advanced_confirm(&ctx, &p);
+                })
+                .0
+            },
+            || egui::Id::unique("fido_advanced_device_pin"),
+        );
+    }
+
+    /// The New credential dialog's Secret has the eye.
+    #[test]
+    fn new_credential_secret_has_the_eye() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let app = std::cell::RefCell::new(App::default());
+        // The field's id: the one whose rect holds its hint text, which an
+        // empty Secret draws. Found once, then the field is filled.
+        let hint = {
+            app.borrow_mut().oath.add.open = true;
+            let mut texts = Vec::new();
+            for _ in 0..10 {
+                texts = chrome_frame(&ctx, Vec::new(), |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.borrow_mut().render_oath_add_modal(&ctx, &p);
+                })
+                .0;
+            }
+            texts
+                .iter()
+                .find(|(t, _)| t == "base32 (behind the QR code)")
+                .map(|(_, r)| r.center())
+                .expect("the Secret hint is drawn")
+        };
+        for events in click_events(hint) {
+            chrome_frame(&ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                app.borrow_mut().render_oath_add_modal(&ctx, &p);
+            });
+        }
+        let field = ctx
+            .memory(|m| m.focused())
+            .expect("the Secret field took focus");
+        surrender_text_focus(&ctx);
+        check_dialog_eye(
+            &ctx,
+            "JBSWY3DPEHPK",
+            |events, open| {
+                {
+                    let mut a = app.borrow_mut();
+                    if !open {
+                        a.oath.add.open = false;
+                    } else if !a.oath.add.open {
+                        a.oath.add.open = true;
+                    }
+                    if open && a.oath.add.secret.is_empty() {
+                        a.oath.add.secret = "JBSWY3DPEHPK".into();
+                    }
+                }
+                chrome_frame(&ctx, events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.borrow_mut().render_oath_add_modal(&ctx, &p);
+                })
+                .0
+            },
+            || field,
+        );
+    }
+
+    /// Ctrl+B does nothing while a dialog is up; without one it opens the
+    /// device list over a narrow window.
+    #[test]
+    fn ctrl_b_is_ignored_under_a_dialog() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        let ctrl_b = || {
+            vec![egui::Event::Key {
+                key: egui::Key::B,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]
+        };
+        let frame = |app: &mut App, events: Vec<egui::Event>, dialog: bool| {
+            chrome_frame_sized(&ctx, egui::vec2(420.0, 600.0), events, |ui| {
+                app.device_sidebar(ui, &p);
+                if dialog {
+                    let ctx = ui.ctx().clone();
+                    App::modal_window(&ctx, &p, "ctrl_b_test", "T", 300.0, |_| {});
+                }
+            });
+        };
+        for _ in 0..4 {
+            frame(&mut app, Vec::new(), true);
+        }
+        assert!(App::modal_showing(&ctx));
+        frame(&mut app, ctrl_b(), true);
+        assert!(!app.sidebar_overlay, "Ctrl+B opened the list over a dialog");
+        for _ in 0..3 {
+            frame(&mut app, Vec::new(), false);
+        }
+        assert!(!App::modal_showing(&ctx));
+        frame(&mut app, ctrl_b(), false);
+        assert!(
+            app.sidebar_overlay,
+            "Ctrl+B without a dialog opens the list"
+        );
+    }
+
+    /// Tab keeps focus inside the topmost dialog: never on the page, nor
+    /// on a dialog beneath it.
+    #[test]
+    fn tab_stays_inside_the_top_dialog() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let (mut page, mut a, mut b1, mut b2) =
+            (String::new(), String::new(), String::new(), String::new());
+        let page_id = egui::Id::unique("tab_page");
+        let a_id = egui::Id::unique("tab_a");
+        let b_ids = [egui::Id::unique("tab_b1"), egui::Id::unique("tab_b2")];
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, with_b: bool| {
+            chrome_frame(ctx, events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut page).id(page_id));
+                });
+                let ctx = ui.ctx().clone();
+                App::modal_window(&ctx, &p, "tab_a", "A", 300.0, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut a).id(a_id));
+                });
+                if with_b {
+                    App::modal_window(&ctx, &p, "tab_b", "B", 300.0, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut b1).id(b_ids[0]));
+                        ui.add(egui::TextEdit::singleline(&mut b2).id(b_ids[1]));
+                    });
+                }
+            });
+        };
+        let tab = || {
+            vec![egui::Event::Key {
+                key: egui::Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        for _ in 0..10 {
+            frame(&ctx, Vec::new(), false);
+        }
+        let mut reached_a = false;
+        for _ in 0..6 {
+            frame(&ctx, tab(), false);
+            frame(&ctx, Vec::new(), false);
+            let f = ctx.memory(|m| m.focused());
+            assert_ne!(f, Some(page_id), "Tab reached the page");
+            reached_a |= f == Some(a_id);
+        }
+        assert!(reached_a, "Tab never reached the dialog's field");
+        for _ in 0..4 {
+            frame(&ctx, Vec::new(), true);
+        }
+        let mut reached_b = false;
+        for _ in 0..8 {
+            frame(&ctx, tab(), true);
+            frame(&ctx, Vec::new(), true);
+            let f = ctx.memory(|m| m.focused());
+            assert!(
+                f != Some(page_id) && f != Some(a_id),
+                "Tab left the top dialog: {f:?}"
+            );
+            reached_b |= f.is_some_and(|f| b_ids.contains(&f));
+        }
+        assert!(reached_b, "Tab never reached the top dialog's fields");
+    }
+
+    /// In a window too narrow for the GUID row (900 px at 200% text), "New
+    /// GUID" goes under the field; the button stays inside the dialog and
+    /// the dialog inside the window.
+    #[test]
+    fn new_chuid_guid_row_stacks_in_a_narrow_window() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::NewChuid));
+        app.piv.chuid_guid.clear();
+        let screen = egui::vec2(450.0, 700.0);
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            texts = chrome_frame_sized(&ctx, screen, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_piv_cred_modal(&ctx, &p);
+            })
+            .0;
+        }
+        assert!(chuid_guid_row_stacks(&ctx));
+        let find = |needle: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == needle)
+                .unwrap_or_else(|| panic!("no {needle:?} text drawn"))
+                .1
+        };
+        let button = find("New GUID");
+        let field = find("hex, dashes optional");
+        let dim_id = egui::Id::unique(("dialog_dim", "piv_cred"));
+        let area = ctx
+            .memory(|m| {
+                m.layer_ids()
+                    .find(|l| l.order == egui::Order::Middle && l.id != dim_id)
+                    .and_then(|l| m.area_rect(l.id))
+            })
+            .expect("the dialog's area");
+        let content_right = area.left() + 20.0 + chuid_dialog_fit_width(&ctx);
+        assert!(
+            button.right() + theme::BUTTON_PAD_X <= content_right + 1.0,
+            "the New GUID button ({button:?}) passes the content edge {content_right}"
+        );
+        assert!(
+            button.top() > field.bottom(),
+            "New GUID is not under the field"
+        );
+        assert!(
+            area.left() >= 0.0 && area.right() <= screen.x,
+            "the dialog ({area:?}) leaves the window"
+        );
+    }
+
+    /// The FIDO2 Change PIN form's label column fits "Confirm new PIN" on
+    /// one line (pin_field's usual 96 points wrap it).
+    #[test]
+    fn fido_change_pin_labels_stay_on_one_line() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let height = |label_w: f32| {
+            let mut buf = String::new();
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                texts = chrome_frame(&ctx, Vec::new(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        // Wrapping on, so a label too wide for its column
+                        // shows as a second line.
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                        pin_field_w(ui, &p, "Confirm new PIN", &mut buf, label_w);
+                    });
+                })
+                .0;
+            }
+            texts
+                .iter()
+                .find(|(t, _)| t == "Confirm new PIN")
+                .map(|(_, r)| r.height())
+                .expect("the label is drawn")
+        };
+        assert!(height(96.0) >= 20.0, "the test can't see a wrapped label");
+        let w = label_column_width(&ctx, &["Current PIN", "New PIN", "Confirm new PIN"]);
+        assert!(w > 96.0, "the measured column is wider than the default");
+        assert!(height(w) < 20.0, "Confirm new PIN wraps at {w}");
+        assert_eq!(label_column_width(&ctx, &["New PIN", "Confirm"]), 96.0);
+    }
+
+    /// The FIDO reset dialog's sentences are each one wrapped label.
+    #[test]
+    fn fido_reset_sentences_are_one_label() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        app.security_keys.reset.open = true;
+        let mut texts = Vec::new();
+        for _ in 0..6 {
+            texts = chrome_frame(&ctx, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_reset_dialog(&ctx, &p);
+            })
+            .0;
+        }
+        let sentence = "A key only accepts a reset within ~10 seconds of being plugged in, so \
+                        after you confirm you'll re-insert it.";
+        assert!(
+            texts.iter().any(|(t, _)| t == sentence),
+            "not one label: {texts:?}"
         );
     }
 }

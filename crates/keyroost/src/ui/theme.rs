@@ -175,6 +175,16 @@ impl Palette {
         w.hovered.bg_fill = hover;
     }
 
+    /// The same visible fill for `DragValue` fields on a dialog's `pop` fill,
+    /// where their default background (`raised2`) all but disappears. They
+    /// paint with the widgets' `weak_bg_fill`, not the `bg_fill` checkboxes use.
+    pub fn drag_values_on_pop(&self, ui: &mut egui::Ui) {
+        let (fill, hover) = self.checkbox_fills_on_pop();
+        let w = &mut ui.visuals_mut().widgets;
+        w.inactive.weak_bg_fill = fill;
+        w.hovered.weak_bg_fill = hover;
+    }
+
     /// The idle and hovered fill [`Self::checkboxes_on_pop`] uses.
     fn checkbox_fills_on_pop(&self) -> (Color32, Color32) {
         let dark =
@@ -509,16 +519,6 @@ pub fn key_button(
     }
 }
 
-/// [`key_button`] for the plain egui button of the small confirmation
-/// windows: the same disabled state and hover while another job runs.
-pub fn key_egui_button(ui: &mut egui::Ui, label: &str, waiting: Option<&str>) -> Response {
-    let resp = ui.add_enabled(waiting.is_none(), egui::Button::new(label));
-    match waiting {
-        Some(w) => resp.on_disabled_hover_text(waiting_hover(w)),
-        None => resp,
-    }
-}
-
 /// The hover of a key button waiting for `job` to finish.
 pub fn waiting_hover(job: &str) -> String {
     format!("Waiting for: {job}")
@@ -837,6 +837,49 @@ pub fn clamp_zoom(factor: f32) -> f32 {
         return ZOOM_DEFAULT;
     }
     factor.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+/// What a dialog's button row reported this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogChoice {
+    None,
+    /// The action button was clicked.
+    Act,
+    /// Cancel was clicked.
+    Cancel,
+}
+
+/// The button row every dialog ends with: the action first, then a Default
+/// Cancel (the kind every dialog's Cancel and Close use) with the same gap
+/// the PIV dialog uses. The action is a
+/// [`key_button`] when `enabled` (disabled with the "Waiting for" hover while
+/// `waiting` names a running job), else a [`button_disabled`]. Cancel stays
+/// enabled while a job waits.
+pub fn dialog_buttons(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    action: &str,
+    kind: BtnKind,
+    enabled: bool,
+    waiting: Option<&str>,
+) -> DialogChoice {
+    let mut choice = DialogChoice::None;
+    ui.horizontal(|ui| {
+        // While a job runs the action is disabled by key_button with its
+        // "Waiting for" hover, whether or not it would otherwise be armed.
+        if enabled || waiting.is_some() {
+            if key_button(ui, p, kind, action, waiting).clicked() {
+                choice = DialogChoice::Act;
+            }
+        } else {
+            button_disabled(ui, p, action);
+        }
+        ui.add_space(8.0);
+        if button(ui, p, BtnKind::Default, "Cancel").clicked() {
+            choice = DialogChoice::Cancel;
+        }
+    });
+    choice
 }
 
 #[cfg(test)]
