@@ -17939,6 +17939,14 @@ fn pin_field_response(
     buf: &mut String,
     label_w: f32,
 ) -> egui::Response {
+    // The field's own id: the window's ui, its label and its buffer (labels
+    // repeat within a dialog, e.g. "Repeat"). Not its position, which a
+    // conditional row above it can hand to another field.
+    let id = ui.scope_id().with((
+        "pin_field",
+        label,
+        std::ptr::from_ref::<String>(buf) as usize,
+    ));
     let resp = ui
         .horizontal(|ui| {
             fixed_label(
@@ -17950,7 +17958,6 @@ fn pin_field_response(
                         .color(p.txt2),
                 ),
             );
-            let id = ui.next_auto_id();
             let now = ui.ctx().cumulative_frame_nr();
             let mut revealed = pin_field_revealed(ui.ctx(), id, now);
             let resp = inline_secret_edit_id(ui, p, buf, &mut revealed, "", 200.0, Some(id));
@@ -27290,7 +27297,7 @@ impl App {
                             } else {
                                 BtnKind::Primary
                             };
-                            if !submit_ok {
+                            if !submit_ok && waiting.is_none() {
                                 theme::button_disabled(ui, p, kind.submit_label());
                             } else if theme::key_button(
                                 ui,
@@ -39366,6 +39373,60 @@ mod tests {
         assert_eq!(
             m.result,
             Some(Err("The user PINs don't match.".to_string()))
+        );
+    }
+
+    /// A reveal belongs to its field, not to a position: when a conditional
+    /// row above changes, the field that takes the old spot starts hidden.
+    #[test]
+    fn a_pin_field_reveal_does_not_follow_a_position() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut admin = String::from("12345678");
+        let mut new_pin = String::from("654321");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let seen = std::cell::Cell::new((egui::Id::NULL, egui::Pos2::ZERO));
+        let mut frame = |events: Vec<egui::Event>, with_admin: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                // The first field drawn is whatever is at the top.
+                let r = if with_admin {
+                    pin_field_response(ui, &palette, "Admin PIN", &mut admin, 96.0)
+                } else {
+                    pin_field_response(ui, &palette, "New user PIN", &mut new_pin, 96.0)
+                };
+                seen.set((r.id, egui::pos2(r.rect.right() - 13.0, r.rect.center().y)));
+            });
+        };
+        frame(vec![], true);
+        let (admin_id, eye) = seen.get();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: eye,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(eye)], true);
+        frame(vec![click(true)], true);
+        frame(vec![click(false)], true);
+        frame(vec![], true);
+        assert!(pin_field_revealed(
+            &ctx,
+            admin_id,
+            ctx.cumulative_frame_nr()
+        ));
+        // Next frame a different field is drawn at the same spot.
+        frame(vec![], false);
+        let (other_id, _) = seen.get();
+        assert_ne!(other_id, admin_id);
+        assert!(
+            !pin_field_revealed(&ctx, other_id, ctx.cumulative_frame_nr()),
+            "the field that took the spot is hidden"
         );
     }
 
