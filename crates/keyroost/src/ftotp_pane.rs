@@ -869,8 +869,9 @@ impl App {
         theme::card_frame(p).show(ui, |ui| {
             let n = self.ftotp.rows.len();
             for (i, row) in self.ftotp.rows.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
+                theme::split_row(
+                    ui,
+                    |ui| {
                         ui.label(
                             egui::RichText::new(row.label())
                                 .font(theme::f_sb(13.5))
@@ -881,8 +882,8 @@ impl App {
                                 .font(theme::f_reg(11.0))
                                 .color(p.txt3),
                         );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    },
+                    |ui| {
                         if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
                             delete = Some((row.slot, row.stored.clone()));
                         }
@@ -947,8 +948,8 @@ impl App {
                                 }
                             }
                         }
-                    });
-                });
+                    },
+                );
                 if i + 1 < n {
                     ui.add_space(5.0);
                     let y = ui.cursor().top();

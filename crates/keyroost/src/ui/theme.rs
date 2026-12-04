@@ -709,6 +709,43 @@ pub fn segmented(
     clicked
 }
 
+/// One list row: a name block on the left and a right-aligned group of
+/// controls (code, countdown, buttons). The group is measured first and keeps
+/// every part on one line; the name block gets only the width left over and
+/// truncates (its labels show the full text on hover) instead of running under
+/// the group at large text sizes. `right` runs twice (measure, then draw), so
+/// it must only record clicks.
+pub fn split_row(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui),
+    mut right: impl FnMut(&mut egui::Ui),
+) {
+    let room = ui.available_rect_before_wrap();
+    let mut m = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("split-row-measure")
+            .max_rect(room)
+            .layout(egui::Layout::right_to_left(egui::Align::Center))
+            .invisible()
+            .sizing_pass(),
+    );
+    m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    right(&mut m);
+    let right_w = m.min_rect().width();
+    let left_w = (room.width() - right_w - 2.0 * ui.spacing().item_spacing.x).max(0.0);
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.set_max_width(left_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            left(ui);
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            right(ui);
+        });
+    });
+}
+
 // ---- OATH countdown ring (partial arc, clockwise from 12 o'clock) ----
 pub fn ring(ui: &mut egui::Ui, pct: f32, size: f32, color: Color32, track: Color32) {
     use std::f32::consts::{FRAC_PI_2, TAU};

@@ -22257,6 +22257,9 @@ impl App {
         // Once per frame: on Windows it enumerates HID devices.
         let non_admin = self.fido_non_admin();
         ui.vertical(|ui| {
+            // True right after a card that already added the gap below it, so
+            // the next card does not add its own on top (it would double).
+            let mut gapped = false;
             self.mds_card(ui, p, dev);
             if dev.caps.has(Caps::U2F_ONLY) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22278,6 +22281,7 @@ impl App {
                     );
                 });
                 ui.add_space(14.0);
+                gapped = true;
             } else if dev.caps.has(Caps::FIDO2) {
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "Passkeys & sign-in (FIDO2)", "fido2") {
@@ -22337,6 +22341,7 @@ impl App {
                 ui.add_space(14.0);
                 self.vault_overview_card(ui, p, non_admin);
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::OATH) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22378,6 +22383,7 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::PGP) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22437,6 +22443,7 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::PIV) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22475,9 +22482,12 @@ impl App {
                         );
                     }
                 });
+                gapped = false;
             }
             if dev.caps.has(Caps::OTP) {
-                ui.add_space(14.0);
+                if !gapped {
+                    ui.add_space(14.0);
+                }
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "On-device OTP", "otp") {
                         self.cap_tab = CapTab::Otp;
@@ -22516,9 +22526,12 @@ impl App {
                         );
                     }
                 });
+                gapped = false;
             }
             if dev.caps.has(Caps::FEITIAN_OTP) {
-                ui.add_space(14.0);
+                if !gapped {
+                    ui.add_space(14.0);
+                }
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "Feitian OTP", "feitian") {
                         self.cap_tab = CapTab::Ftotp;
