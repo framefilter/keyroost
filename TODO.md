@@ -235,6 +235,21 @@ plan's two-key manual steps were never executed):
     winget manifest to it, keeping the zip as a download.
   Not a priority; owner will consider it. (M–L)
 
+- **A password vault in PIV storage, as another choice.** Token2's idea
+  ([#74](https://github.com/framefilter/keyroost/discussions/74#discussioncomment-20135821)):
+  PIV data objects hold far more than largeBlob (YubiKey about 50 KB shared
+  with its certificates; newer Token2 keys about 120 KB, per Token2), so
+  hundreds of entries instead of 20–30. It's one more way a user can choose to
+  use their key, never a requirement: keep the largeBlob vault, use PIV, both,
+  or neither. Prior art: [99passwords](https://github.com/bramsoffchains/99p)
+  (MIT), which stores an encrypted vault in custom PIV objects, unlocked by a
+  passphrase-derived PIN plus an on-key ECDH with touch, and takes over the
+  whole PIV applet (own PIN, blocked PUK, own management key). Design
+  questions: offer 99p-compatible vaults (as the largeBlob vault is
+  FidoParole-compatible), a mode that sits alongside the user's own PIV PIN
+  and certificates, or both, each explained so the user picks knowingly;
+  which keys (any PIV key keyroost manages); CLI and app together.
+
 - **Interactive CLI import for vault backups.** Start from the
   `fido vault import` preview, where each row says `add`, `replace`,
   `exists` or `skip` with its reason, and explore letting the user pick, in
