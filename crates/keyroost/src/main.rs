@@ -1992,12 +1992,18 @@ struct OpenPgpState {
     /// Change-user-PIN (PW1) old/new entries. Cleared after use.
     user_pin_old: String,
     user_pin_new: String,
+    /// The new user PIN typed a second time (change-user-PIN dialog).
+    user_pin_repeat: String,
     /// Change-admin-PIN (PW3) old/new entries. Cleared after use.
     admin_pin_old: String,
     admin_pin_new: String,
+    /// The new admin PIN typed a second time.
+    admin_pin_repeat: String,
     /// New user PIN for the unblock flow (reset retry counter); authorised by
     /// `admin_pin`. Cleared after use.
     unblock_new: String,
+    /// The unblock dialog's new user PIN typed a second time.
+    unblock_repeat: String,
     /// What turning KDF on or off needs to know about the card, read with
     /// its status (no PIN); `None` until read, or when it couldn't be. Drives
     /// the PINs row's KDF button and its dialog.
@@ -2049,9 +2055,12 @@ impl TypedSecrets for OpenPgpState {
             &mut self.admin_pin,
             &mut self.user_pin_old,
             &mut self.user_pin_new,
+            &mut self.user_pin_repeat,
             &mut self.admin_pin_old,
             &mut self.admin_pin_new,
+            &mut self.admin_pin_repeat,
             &mut self.unblock_new,
+            &mut self.unblock_repeat,
             &mut self.passphrase,
             &mut self.kdf_user_pin,
             &mut self.kdf_admin_repeat,
@@ -2612,17 +2621,46 @@ impl OpenPgpCredModal {
 /// The well-known OpenPGP Card factory-default admin PIN (PW3).
 const OPENPGP_DEFAULT_ADMIN_PIN: &str = "12345678";
 
-/// Inline new==confirm guard for the PIN-change flows, mirroring the op-level
-/// backstop. Returns the error message when the two new entries diverge (and
-/// the confirm field is non-empty). The admin-PIN-gated *writes* have no
-/// new==confirm pair — they're validated by the ops' own client-side guards.
+/// The new-PIN entries of the PIN-change and unblock dialogs: the new value
+/// and its repeat, and the sentence for a mismatch. `None` for a dialog with
+/// no new PIN.
+fn openpgp_new_pin_pair(
+    pgp: &OpenPgpState,
+    kind: OpenPgpCredKind,
+) -> Option<(&str, &str, &'static str)> {
+    match kind {
+        OpenPgpCredKind::ChangeUserPin => Some((
+            &pgp.user_pin_new,
+            &pgp.user_pin_repeat,
+            "The user PINs don't match.",
+        )),
+        OpenPgpCredKind::ChangeAdminPin => Some((
+            &pgp.admin_pin_new,
+            &pgp.admin_pin_repeat,
+            "The admin PINs don't match.",
+        )),
+        OpenPgpCredKind::UnblockUserPin => Some((
+            &pgp.unblock_new,
+            &pgp.unblock_repeat,
+            "The user PINs don't match.",
+        )),
+        _ => None,
+    }
+}
+
+/// Inline new==confirm guard for the PIN-change and unblock flows: the
+/// sentence once the repeat is typed and differs from the new PIN. Nothing
+/// while the repeat is empty (the action is off then, without a sentence).
 fn openpgp_cred_mismatch(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> Option<&'static str> {
-    // The OpenPGP PIN flows ask for old + new with no separate "confirm" field
-    // (the original inline forms had none), so there is no mismatch to report.
-    // The function exists to mirror the PIV modal's shape and to give a single
-    // place to add a confirm guard later without touching the render path.
-    let _ = (pgp, kind);
-    None
+    let (new, repeat, sentence) = openpgp_new_pin_pair(pgp, kind)?;
+    (!repeat.is_empty() && new != repeat).then_some(sentence)
+}
+
+/// A PIN-change or unblock dialog's action can go ahead: its new PIN typed
+/// twice the same. Every other dialog has no such rule here.
+fn openpgp_cred_submit_ok(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
+    openpgp_new_pin_pair(pgp, kind)
+        .is_none_or(|(new, repeat, _)| !repeat.is_empty() && new == repeat)
 }
 
 /// Hover text of the "Experimental" pill beside the KDF button, on a card
@@ -13265,9 +13303,29 @@ impl App {
         })
     }
 
+    /// Refuse a new PIN whose repeat differs (the dialog's action is off
+    /// then; this is the backstop if a worker is reached anyway): the
+    /// dialog shows the sentence and takes its busy state back. Returns
+    /// `true` when it refused.
+    fn refuse_openpgp_pin_mismatch(&mut self, kind: OpenPgpCredKind) -> bool {
+        if openpgp_cred_submit_ok(&self.openpgp, kind) {
+            return false;
+        }
+        let sentence =
+            openpgp_cred_mismatch(&self.openpgp, kind).unwrap_or("Type the new PIN a second time.");
+        if let Some(m) = self.openpgp.cred_modal.as_mut() {
+            m.busy = false;
+            m.result = Some(Err(sentence.to_string()));
+        }
+        true
+    }
+
     /// Change the user PIN (PW1) from old to new, then refresh status. No admin
     /// PIN needed — CHANGE REFERENCE DATA carries the old PIN itself.
     fn change_openpgp_user_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::ChangeUserPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13286,6 +13344,7 @@ impl App {
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.user_pin_old);
                 wipe(&mut app.openpgp.user_pin_new);
+                wipe(&mut app.openpgp.user_pin_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13299,6 +13358,9 @@ impl App {
 
     /// Change the admin PIN (PW3) from old to new, then refresh status.
     fn change_openpgp_admin_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::ChangeAdminPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13317,6 +13379,7 @@ impl App {
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.admin_pin_old);
                 wipe(&mut app.openpgp.admin_pin_new);
+                wipe(&mut app.openpgp.admin_pin_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13331,6 +13394,9 @@ impl App {
     /// Unblock the user PIN (PW1): set it to a new value, authorised by the admin
     /// PIN (PW3). Recovers a card whose user PIN is blocked without a reset.
     fn unblock_openpgp_user_pin(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::UnblockUserPin) {
+            return;
+        }
         let Some(name) = self.selected_openpgp_reader() else {
             return;
         };
@@ -13348,6 +13414,7 @@ impl App {
             })();
             Box::new(move |app: &mut App| {
                 wipe(&mut app.openpgp.unblock_new);
+                wipe(&mut app.openpgp.unblock_repeat);
                 Self::apply_openpgp_write(
                     app,
                     result,
@@ -13508,6 +13575,9 @@ impl App {
     /// Unblock the user PIN with the reset code in place of the admin PIN,
     /// then read the card again.
     fn unblock_openpgp_with_reset_code(&mut self) {
+        if self.refuse_openpgp_pin_mismatch(OpenPgpCredKind::UnblockUserPin) {
+            return;
+        }
         let code = zeroize::Zeroizing::new(self.openpgp.reset_code.clone());
         let new = zeroize::Zeroizing::new(self.openpgp.unblock_new.clone());
         self.run_openpgp_reset_code(OpenPgpCredKind::UnblockUserPin, move |s| {
@@ -13573,6 +13643,7 @@ impl App {
         wipe(&mut app.openpgp.reset_code);
         wipe(&mut app.openpgp.reset_code_repeat);
         wipe(&mut app.openpgp.unblock_new);
+        wipe(&mut app.openpgp.unblock_repeat);
         match outcome {
             Ok(Ok(again)) => {
                 Self::apply_openpgp_write(app, Ok(again), notice.to_string(), false, true);
@@ -17847,26 +17918,56 @@ fn move_key_eligible_destinations(
         .collect()
 }
 
+/// A masked PIN row with the in-field show/hide eye. Whether it is shown
+/// lives in egui's temp memory under the field's own id, with the frame it
+/// was last drawn in: a field that was not drawn the frame before (its
+/// dialog was closed) starts hidden again.
 fn pin_field(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String) {
-    ui.horizontal(|ui| {
-        fixed_label(
-            ui,
-            [96.0, 22.0],
-            egui::Label::new(
-                egui::RichText::new(label)
-                    .font(theme::f_reg(13.0))
-                    .color(p.txt2),
-            ),
-        );
-        let resp = ui.add(
-            egui::TextEdit::singleline(buf)
-                .margin(theme::TEXT_EDIT_MARGIN)
-                .password(true)
-                .desired_width(200.0),
-        );
-        guard_secret_field(ui.ctx(), &resp);
-    });
+    pin_field_w(ui, p, label, buf, 96.0);
+}
+
+/// [`pin_field`] with the label column's width given, for dialogs whose
+/// rows share the widest label ([`label_text_width`]).
+fn pin_field_w(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String, label_w: f32) {
+    let _ = pin_field_response(ui, p, label, buf, label_w);
+}
+
+fn pin_field_response(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    buf: &mut String,
+    label_w: f32,
+) -> egui::Response {
+    let resp = ui
+        .horizontal(|ui| {
+            fixed_label(
+                ui,
+                [label_w, 22.0],
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(theme::f_reg(13.0))
+                        .color(p.txt2),
+                ),
+            );
+            let id = ui.next_auto_id();
+            let now = ui.ctx().cumulative_frame_nr();
+            let mut revealed = pin_field_revealed(ui.ctx(), id, now);
+            let resp = inline_secret_edit_id(ui, p, buf, &mut revealed, "", 200.0, Some(id));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
+            resp
+        })
+        .inner;
     ui.add_space(4.0);
+    resp
+}
+
+/// Whether the [`pin_field`] with this id is shown, as of frame `now`: the
+/// stored flag, unless the field was not drawn in the frame before.
+fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+        .is_some_and(|(revealed, seen)| revealed && seen + 1 >= now)
 }
 
 /// Like [`pin_field`] but with a hint and custom width — for secrets that are
@@ -17921,6 +18022,20 @@ fn inline_secret_edit(
     hint: &str,
     width: f32,
 ) -> egui::Response {
+    inline_secret_edit_id(ui, p, buf, revealed, hint, width, None)
+}
+
+/// [`inline_secret_edit`] with the field's id given (so a caller can key
+/// state by it).
+fn inline_secret_edit_id(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    buf: &mut String,
+    revealed: &mut bool,
+    hint: &str,
+    width: f32,
+    id: Option<egui::Id>,
+) -> egui::Response {
     let mut edit = egui::TextEdit::singleline(buf)
         .desired_width(width)
         .margin(egui::Margin {
@@ -17934,6 +18049,9 @@ fn inline_secret_edit(
     }
     if !hint.is_empty() {
         edit = edit.hint_text(hint);
+    }
+    if let Some(id) = id {
+        edit = edit.id(id);
     }
     let resp = ui.add(edit);
     // Eye toggle painted over the field's own right edge. This claims no
@@ -26865,6 +26983,17 @@ impl App {
     /// toggle is on the field is hidden and the op reads the default via
     /// `openpgp_admin_pin_value`.
     fn openpgp_modal_admin_field(&mut self, ui: &mut egui::Ui, p: &Palette, kind: OpenPgpCredKind) {
+        self.openpgp_modal_admin_field_w(ui, p, kind, 96.0);
+    }
+
+    /// [`Self::openpgp_modal_admin_field`] with the label column's width given.
+    fn openpgp_modal_admin_field_w(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        kind: OpenPgpCredKind,
+        label_w: f32,
+    ) {
         if !kind.needs_admin_pin() {
             return;
         }
@@ -26873,7 +27002,7 @@ impl App {
             "Use default admin PIN (PW3)",
         );
         if !self.openpgp.use_default_admin {
-            pin_field(ui, p, "Admin PIN", &mut self.openpgp.admin_pin);
+            pin_field_w(ui, p, "Admin PIN", &mut self.openpgp.admin_pin, label_w);
         }
     }
 
@@ -26925,10 +27054,19 @@ impl App {
 
         let mut want_submit = false;
         let mut want_close = false;
-        // Inline new==confirm guard, mirroring the op-level backstop (currently
-        // never fires — the OpenPGP PIN forms have no confirm field — but kept
-        // for shape parity with the PIV modal).
+        // Inline new==confirm guard, mirroring the worker-level backstop.
         let mismatch = openpgp_cred_mismatch(&self.openpgp, kind);
+        let submit_ok = openpgp_cred_submit_ok(&self.openpgp, kind);
+        // The PIN rows share the widest label's width.
+        let lw = label_text_width(
+            ctx,
+            if kind == OpenPgpCredKind::ChangeAdminPin {
+                "Confirm new admin PIN"
+            } else {
+                "Confirm new PIN"
+            },
+        )
+        .max(96.0);
 
         let closed = Self::modal_window(ctx, p, "openpgp_cred", kind.title(), 300.0, |ui| {
             match &result {
@@ -26949,13 +27087,27 @@ impl App {
                     // user can retry without losing the dialog).
                     match kind {
                         OpenPgpCredKind::ChangeUserPin => {
-                            pin_field(ui, p, "Current PIN", &mut self.openpgp.user_pin_old);
-                            pin_field(ui, p, "New PIN", &mut self.openpgp.user_pin_new);
+                            pin_field_w(ui, p, "Current PIN", &mut self.openpgp.user_pin_old, lw);
+                            pin_field_w(ui, p, "New PIN", &mut self.openpgp.user_pin_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new PIN",
+                                &mut self.openpgp.user_pin_repeat,
+                                lw,
+                            );
                             card_note(ui, p, "User PIN (PW1): 6\u{2013}127 characters.");
                         }
                         OpenPgpCredKind::ChangeAdminPin => {
-                            pin_field(ui, p, "Current PIN", &mut self.openpgp.admin_pin_old);
-                            pin_field(ui, p, "New PIN", &mut self.openpgp.admin_pin_new);
+                            pin_field_w(ui, p, "Current PIN", &mut self.openpgp.admin_pin_old, lw);
+                            pin_field_w(ui, p, "New PIN", &mut self.openpgp.admin_pin_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new admin PIN",
+                                &mut self.openpgp.admin_pin_repeat,
+                                lw,
+                            );
                             card_note(ui, p, "Admin PIN (PW3): 8\u{2013}127 characters.");
                         }
                         OpenPgpCredKind::UnblockUserPin => {
@@ -26993,13 +27145,26 @@ impl App {
                             let with = self.openpgp.unblock_with;
                             match with {
                                 UnblockWith::AdminPin => {
-                                    self.openpgp_modal_admin_field(ui, p, kind)
+                                    self.openpgp_modal_admin_field_w(ui, p, kind, lw)
                                 }
                                 UnblockWith::ResetCode => {
-                                    pin_field(ui, p, with.field(), &mut self.openpgp.reset_code);
+                                    pin_field_w(
+                                        ui,
+                                        p,
+                                        with.field(),
+                                        &mut self.openpgp.reset_code,
+                                        lw,
+                                    );
                                 }
                             }
-                            pin_field(ui, p, "New user PIN", &mut self.openpgp.unblock_new);
+                            pin_field_w(ui, p, "New user PIN", &mut self.openpgp.unblock_new, lw);
+                            pin_field_w(
+                                ui,
+                                p,
+                                "Confirm new PIN",
+                                &mut self.openpgp.unblock_repeat,
+                                lw,
+                            );
                             card_note(
                                 ui,
                                 p,
@@ -27101,8 +27266,7 @@ impl App {
                         }
                     }
 
-                    // Inline error/result line: the (currently inert) mismatch,
-                    // then the op's error (kept open for a retry).
+                    // Inline error/result line: the mismatch, then the op's error (kept open for a retry).
                     if let Some(msg) = mismatch {
                         ui.add_space(6.0);
                         ui.colored_label(p.err, msg);
@@ -27126,7 +27290,9 @@ impl App {
                             } else {
                                 BtnKind::Primary
                             };
-                            if theme::key_button(
+                            if !submit_ok {
+                                theme::button_disabled(ui, p, kind.submit_label());
+                            } else if theme::key_button(
                                 ui,
                                 p,
                                 btn,
@@ -27134,7 +27300,6 @@ impl App {
                                 waiting.as_deref(),
                             )
                             .clicked()
-                                && mismatch.is_none()
                             {
                                 want_submit = true;
                             }
@@ -38214,9 +38379,12 @@ mod tests {
             &mut pgp.admin_pin,
             &mut pgp.user_pin_old,
             &mut pgp.user_pin_new,
+            &mut pgp.user_pin_repeat,
             &mut pgp.admin_pin_old,
             &mut pgp.admin_pin_new,
+            &mut pgp.admin_pin_repeat,
             &mut pgp.unblock_new,
+            &mut pgp.unblock_repeat,
             &mut pgp.passphrase,
             &mut pgp.create.pass,
             &mut pgp.create.pass_repeat,
@@ -38234,9 +38402,12 @@ mod tests {
             &pgp.admin_pin,
             &pgp.user_pin_old,
             &pgp.user_pin_new,
+            &pgp.user_pin_repeat,
             &pgp.admin_pin_old,
             &pgp.admin_pin_new,
+            &pgp.admin_pin_repeat,
             &pgp.unblock_new,
+            &pgp.unblock_repeat,
             &pgp.passphrase,
             &pgp.create.pass,
             &pgp.create.pass_repeat,
@@ -39113,29 +39284,145 @@ mod tests {
         }
     }
 
-    /// The OpenPGP mismatch guard is inert (the PIN forms have no confirm field),
-    /// so it returns `None` for every flow — locks in the documented behaviour.
+    /// A new PIN is typed twice: the action stays off while the repeat is
+    /// empty or differs, and the sentence shows only for a typed mismatch.
     #[test]
-    fn openpgp_cred_mismatch_never_fires() {
+    fn openpgp_new_pin_needs_a_matching_repeat() {
         use OpenPgpCredKind::*;
-        let mut pgp = OpenPgpState::default();
-        pgp.user_pin_new = "111111".into();
-        pgp.admin_pin_new = "22222222".into();
-        for k in [
-            ChangeUserPin,
-            ChangeAdminPin,
-            UnblockUserPin,
-            SetName,
-            SetUrl,
-            GenerateKey,
-            CreateWithBackup,
-            RestoreBackup,
-            ChangeExpiry,
-            ImportKeyFile,
-            Reset,
+        let user = "The user PINs don't match.";
+        let admin = "The admin PINs don't match.";
+        for (kind, with, sentence) in [
+            (ChangeUserPin, UnblockWith::AdminPin, user),
+            (ChangeAdminPin, UnblockWith::AdminPin, admin),
+            (UnblockUserPin, UnblockWith::AdminPin, user),
+            (UnblockUserPin, UnblockWith::ResetCode, user),
         ] {
+            let mut pgp = OpenPgpState::default();
+            pgp.unblock_with = with;
+            let set = |pgp: &mut OpenPgpState, new: &str, repeat: &str| match kind {
+                ChangeUserPin => {
+                    pgp.user_pin_new = new.into();
+                    pgp.user_pin_repeat = repeat.into();
+                }
+                ChangeAdminPin => {
+                    pgp.admin_pin_new = new.into();
+                    pgp.admin_pin_repeat = repeat.into();
+                }
+                _ => {
+                    pgp.unblock_new = new.into();
+                    pgp.unblock_repeat = repeat.into();
+                }
+            };
+            set(&mut pgp, "12345678", "");
+            assert!(
+                !openpgp_cred_submit_ok(&pgp, kind),
+                "{} empty",
+                kind.title()
+            );
+            assert_eq!(
+                openpgp_cred_mismatch(&pgp, kind),
+                None,
+                "{} empty",
+                kind.title()
+            );
+            set(&mut pgp, "12345678", "1234567x");
+            assert!(
+                !openpgp_cred_submit_ok(&pgp, kind),
+                "{} differs",
+                kind.title()
+            );
+            assert_eq!(openpgp_cred_mismatch(&pgp, kind), Some(sentence));
+            set(&mut pgp, "12345678", "12345678");
+            assert!(openpgp_cred_submit_ok(&pgp, kind), "{} equal", kind.title());
+            assert_eq!(
+                openpgp_cred_mismatch(&pgp, kind),
+                None,
+                "{} equal",
+                kind.title()
+            );
+        }
+        // Dialogs without a new PIN have no such rule.
+        let pgp = OpenPgpState::default();
+        for k in [SetName, SetUrl, GenerateKey, ImportKeyFile, Reset] {
+            assert!(openpgp_cred_submit_ok(&pgp, k));
             assert!(openpgp_cred_mismatch(&pgp, k).is_none());
         }
+    }
+
+    /// A worker reached with a mismatched repeat refuses with the sentence
+    /// and gives the dialog its busy state back.
+    #[test]
+    fn openpgp_pin_workers_refuse_a_mismatch() {
+        let mut app = App::default();
+        app.openpgp.user_pin_new = "123456".into();
+        app.openpgp.user_pin_repeat = "123457".into();
+        app.openpgp.cred_modal = Some(OpenPgpCredModal::new(OpenPgpCredKind::ChangeUserPin, None));
+        if let Some(m) = app.openpgp.cred_modal.as_mut() {
+            m.busy = true;
+        }
+        app.change_openpgp_user_pin();
+        let m = app.openpgp.cred_modal.as_ref().unwrap();
+        assert!(!m.busy);
+        assert_eq!(
+            m.result,
+            Some(Err("The user PINs don't match.".to_string()))
+        );
+    }
+
+    /// A PIN field shown with its eye goes back to hidden once a frame passes
+    /// without it (its dialog closed).
+    #[test]
+    fn pin_field_hides_again_after_its_dialog_closes() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut buf = String::from("1234");
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 300.0));
+        let seen = std::cell::Cell::new((egui::Id::NULL, egui::Pos2::ZERO));
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>, draw: bool| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                if draw {
+                    let r = pin_field_response(ui, &palette, "PIN", &mut buf, 96.0);
+                    seen.set((r.id, egui::pos2(r.rect.right() - 13.0, r.rect.center().y)));
+                }
+            });
+        };
+        let shown = |ctx: &egui::Context, id: egui::Id| {
+            ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+                .is_some_and(|(r, _)| r)
+        };
+        frame(&ctx, vec![], true);
+        let (field_id, eye) = seen.get();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&ctx, vec![egui::Event::PointerMoved(eye)], true);
+        frame(&ctx, vec![click(eye, true)], true);
+        frame(&ctx, vec![click(eye, false)], true);
+        frame(&ctx, vec![], true);
+        assert!(shown(&ctx, field_id), "the eye click reveals it");
+        assert!(pin_field_revealed(
+            &ctx,
+            field_id,
+            ctx.cumulative_frame_nr()
+        ));
+        // A frame without the field, then it is drawn again.
+        frame(&ctx, vec![], false);
+        frame(&ctx, vec![], false);
+        assert!(
+            !pin_field_revealed(&ctx, field_id, ctx.cumulative_frame_nr()),
+            "stale means hidden"
+        );
+        frame(&ctx, vec![], true);
+        assert!(!shown(&ctx, field_id), "drawn hidden again");
     }
 
     /// The shared device-binding guard: a completion or modal submission may
