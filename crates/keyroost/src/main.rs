@@ -25094,8 +25094,10 @@ impl App {
         if closed {
             Self::forget_modal(ctx, egui::Id::unique(id));
         }
-        // The page behind the dialog is dimmed like behind the help popover,
-        // and swallows clicks without closing the dialog. The dim is a
+        // The page behind the dialog is dimmed like behind the help popover.
+        // Clicks on it never close the dialog or reach the page: the modal
+        // layer set below keeps them off the page, and on a dialog's first
+        // frame (before that layer takes effect) the dim catches them. The dim is a
         // Middle-order area shown before the window, so the window (also
         // Middle, new or raised each frame) sits above it; popups, combo
         // lists and calendars are Foreground and tooltips Tooltip, so they
@@ -25154,8 +25156,9 @@ impl App {
                 p.checkboxes_on_pop(ui);
                 body(ui);
             });
-        // A press on the dim raises the dim above its window; put the window
-        // back on top so the dialog stays usable.
+        // If a press does land on the dim (a dialog's first frame), egui
+        // raises the dim above its window; put the window back on top so the
+        // dialog stays usable.
         if dim.inner.is_pointer_button_down_on() || dim.inner.clicked() {
             if let Some(w) = &window {
                 ctx.move_to_top(w.response.layer_id);
@@ -25163,11 +25166,12 @@ impl App {
         }
         // The topmost dialog is the modal focus layer, as the sidebar overlay
         // is: Tab, Space and Enter stay on its widgets (and on popups above
-        // it), never on the page or a dialog beneath.
-        if on_top {
-            if let Some(w) = &window {
-                ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
-            }
+        // it), never on the page or a dialog beneath, and clicks below it are
+        // not hit-tested. Every shown dialog offers its layer; egui keeps the
+        // highest one, so the newest dialog wins without relying on the Esc
+        // stack (which keeps a just-closed dialog for one more frame).
+        if let Some(w) = &window {
+            ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
         }
         (closed, help_resp)
     }
