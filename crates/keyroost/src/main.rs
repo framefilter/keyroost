@@ -229,6 +229,63 @@ impl egui::plugin::Plugin for NoPrimarySelection {
     }
 }
 
+/// Side margin the readable column keeps on a narrow pane, in points.
+const READABLE_SIDE_MARGIN: f32 = 26.0;
+/// Widest the readable content may be, in points.
+const READABLE_CONTENT_W: f32 = 920.0;
+
+/// Width of the readable column (content plus its two side margins) in a pane
+/// `avail` points wide: the whole pane while it is narrow, then fixed.
+fn readable_column_width(avail: f32) -> f32 {
+    avail.min(READABLE_CONTENT_W + 2.0 * READABLE_SIDE_MARGIN)
+}
+
+/// Left offset that centers the readable column in a pane `avail` wide.
+fn readable_column_offset(avail: f32) -> f32 {
+    ((avail - readable_column_width(avail)) * 0.5)
+        .round()
+        .max(0.0)
+}
+
+/// Runs `add` in a column centered in the pane and at most 920 points of
+/// content wide plus the side margins, so every device view shares one width
+/// and one centering at any window size. Computed in f32: `egui::Margin` holds
+/// an i8 and cannot carry a large margin.
+fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let avail = ui.available_width();
+    let full = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(full.left() + readable_column_offset(avail), full.top()),
+        egui::vec2(readable_column_width(avail), full.height()),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), add)
+        .inner
+}
+
+/// Width of the muted label column on the device-metadata card, shared by the
+/// one-per-line rows and the two-column grid so their labels line up.
+const MDS_LABEL_W: f32 = 138.0;
+/// Gap between a metadata label and its value, shared by both row kinds so the
+/// values start at the same x.
+const MDS_LABEL_GAP: f32 = 10.0;
+
+/// A label in a box of exactly `size`, text left-aligned and centered
+/// vertically. `Ui::add_sized` centers the text horizontally, which leaves a
+/// column of labels with ragged left edges; this keeps the box the same and
+/// changes only where the text sits in it. The label keeps its wrap mode.
+fn fixed_label(ui: &mut egui::Ui, size: [f32; 2], label: egui::Label) -> egui::Response {
+    let size = egui::vec2(size[0], size[1]);
+    ui.allocate_ui_with_layout(
+        size,
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(size);
+            ui.add(label)
+        },
+    )
+    .inner
+}
+
 /// Remove this pass's primary-selection commands (see [`NoPrimarySelection`]).
 fn drop_primary_selection(ctx: &egui::Context) {
     ctx.output_mut(|o| {
@@ -10577,7 +10634,8 @@ impl App {
                     // Entry form (also the path while busy / after an error so the
                     // user can retry without losing the dialog).
                     ui.horizontal(|ui| {
-                        ui.add_sized(
+                        fixed_label(
+                            ui,
                             [96.0, 22.0],
                             egui::Label::new(
                                 egui::RichText::new("Name")
@@ -10613,7 +10671,8 @@ impl App {
                         });
                     }
                     ui.horizontal(|ui| {
-                        ui.add_sized(
+                        fixed_label(
+                            ui,
                             [96.0, 22.0],
                             egui::Label::new(
                                 egui::RichText::new("Type")
@@ -17787,7 +17846,8 @@ fn move_key_eligible_destinations(
 
 fn pin_field(ui: &mut egui::Ui, p: &Palette, label: &str, buf: &mut String) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [96.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17819,7 +17879,8 @@ fn secret_field(
     w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17916,7 +17977,8 @@ fn piv_pin_field(
     label_w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -17943,7 +18005,8 @@ fn piv_secret_field(
     w: f32,
 ) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [label_w, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -18162,8 +18225,10 @@ fn key_usage_summary(
 /// label on the left, the value on the right. Wraps long values.
 fn mds_kv(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.add_sized(
-            [150.0, 16.0],
+        ui.spacing_mut().item_spacing.x = MDS_LABEL_GAP;
+        fixed_label(
+            ui,
+            [MDS_LABEL_W, 16.0],
             egui::Label::new(
                 egui::RichText::new(key)
                     .font(theme::f_reg(12.0))
@@ -18184,19 +18249,19 @@ fn mds_kv(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str) {
 /// is muted and fixed-width; the value sits immediately to its right so the pair
 /// reads as a unit rather than drifting apart.
 fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
-    let label_w = 138.0_f32.min(w * 0.5);
+    let label_w = MDS_LABEL_W.min(w * 0.5);
     ui.allocate_ui(egui::vec2(w, 18.0), |ui| {
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            ui.add_sized(
+            ui.spacing_mut().item_spacing.x = MDS_LABEL_GAP;
+            fixed_label(
+                ui,
                 [label_w, 16.0],
                 egui::Label::new(
                     egui::RichText::new(key)
                         .font(theme::f_reg(12.0))
                         .color(p.txt3),
                 )
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .halign(egui::Align::LEFT),
+                .wrap_mode(egui::TextWrapMode::Extend),
             );
             ui.add(
                 egui::Label::new(
@@ -18221,7 +18286,8 @@ fn text_field(
     w: f32,
 ) -> bool {
     let resp = ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [96.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -20061,12 +20127,13 @@ impl App {
     }
 
     /// A settings row: `left` (a label, its help dot, any markers) and
-    /// `right` (the row's buttons and inputs, added right to left as in a
-    /// `Layout::right_to_left` row) on one line when both fit. When they
-    /// don't, `right` moves to a right-aligned line of its own under `left`
-    /// and wraps there, so no control is hidden or drawn over another. Both
-    /// groups are first laid out invisibly to measure them; nothing in that
-    /// pass can be clicked.
+    /// `right` (the row's buttons and inputs, added in reading order, left to
+    /// right) on one line when both fit, the group flush to the right edge and
+    /// the label centered on the buttons' height. When they don't, `right`
+    /// moves to a line of its own under `left`, left-aligned, and wraps there
+    /// in the same reading order, so no control is hidden or drawn over
+    /// another. Both groups are first laid out invisibly to measure them;
+    /// nothing in that pass can be clicked.
     fn adaptive_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -20074,43 +20141,26 @@ impl App {
         mut right: impl FnMut(&mut Self, &mut egui::Ui),
     ) {
         let room = ui.available_rect_before_wrap();
-        let mut measure =
-            |app: &mut Self,
-             salt: &str,
-             layout: egui::Layout,
-             add: &mut dyn FnMut(&mut Self, &mut egui::Ui)| {
-                let mut m = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("adaptive-row-measure", salt))
-                        .max_rect(room)
-                        .layout(layout)
-                        .invisible()
-                        .sizing_pass(),
-                );
-                m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                add(app, &mut m);
-                m.min_rect().width()
-            };
-        let left_w = measure(
-            self,
-            "left",
-            egui::Layout::left_to_right(egui::Align::Center),
-            &mut left,
-        );
-        let right_w = measure(
-            self,
-            "right",
-            egui::Layout::right_to_left(egui::Align::Center),
-            &mut right,
-        );
+        // Measured in left-to-right with the top aligned, so the height is the
+        // group's own and not the room's.
+        let layout = egui::Layout::left_to_right(egui::Align::Min);
+        let left_w = theme::measure_group(ui, room, "left", layout, |m| left(self, m)).x;
+        let right_size = theme::measure_group(ui, room, "right", layout, |m| right(self, m));
+        let right_w = right_size.x;
         let gap = 12.0 + 2.0 * ui.spacing().item_spacing.x;
         if left_w + gap + right_w <= room.width() {
             ui.horizontal(|ui| {
+                // Tall as the group (a row of buttons is 32; a bare heading
+                // with an empty or small group stays as high as its text).
+                ui.set_min_height(right_size.y);
                 left(self, ui);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                    right(self, ui);
-                });
+                // Start the group where it ends flush with the right edge. Read
+                // from where `left` really ended (a nested row or a trailing
+                // space can make it wider than measured).
+                let start = ui.cursor().left();
+                ui.add_space((room.right() - right_w - start).max(0.0));
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                right(self, ui);
             });
         } else {
             ui.horizontal(|ui| left(self, ui));
@@ -20120,8 +20170,8 @@ impl App {
             // (wrapping grows it): a bare `with_layout` here would take the
             // whole remaining height and center the group in it.
             ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+                egui::vec2(ui.available_width(), theme::BUTTON_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                 |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                     right(self, ui);
@@ -20152,13 +20202,10 @@ impl App {
     fn top_bar(&mut self, root_ui: &mut egui::Ui, p: &Palette) {
         let waiting = self.waiting_for().map(str::to_owned);
         let ctx = root_ui.ctx().clone();
-        // The bar height must track the zoom factor: at a larger text size the
-        // glyph tile, labels and buttons are all scaled up, and a fixed 52px
-        // panel would clip them. Scale the base height by the live zoom so the
-        // bar grows with its contents (clamped so it never collapses below the
-        // base).
-        let zoom = theme::clamp_zoom(ctx.zoom_factor());
-        let bar_h = (52.0 * zoom).max(52.0);
+        // The bar height is a constant 52 points. egui already scales points
+        // by the zoom factor, so at a larger text size the panel grows with
+        // its contents on its own; scaling it again here doubled it.
+        let bar_h = 52.0;
         egui::Panel::top("bar")
             .exact_size(bar_h)
             .frame(panel_frame(p.bar, 16.0, 0.0))
@@ -20796,6 +20843,7 @@ impl App {
             },
             |app, ui| {
                 if overlay {
+                    ui.add_space(4.0);
                     let (crect, cresp) =
                         ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
                     paint_sidebar_button(ui, p, crect, &cresp);
@@ -20816,7 +20864,6 @@ impl App {
                     {
                         ev.close = true;
                     }
-                    ui.add_space(4.0);
                 }
             },
         );
@@ -21100,45 +21147,25 @@ impl App {
                 theme::pill(ui, "live", p.ok, p.ok_soft());
             },
             |app, ui| {
-                // Window control at the outer right in both states: an icon-only
-                // affordance (detach glyph / its mirror) rather than a verb in
-                // the row of text actions. The hit box is a full button-height
-                // 32px tall so `Align::Center` lines the 18px glyph up with the
-                // adjacent buttons and the "APDU trace" checkbox — a bare 18px
-                // rect, allocated first in this row, centres against the row
-                // before the buttons have grown it and ends up sitting high.
-                let (wrect, wresp) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::click());
-                if detached {
-                    paint_reattach_icon(ui, wrect.center(), p.txt2);
-                    if wresp
-                        .on_hover_text("Dock back into the main window")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.log_detached = false;
-                    }
-                } else {
-                    paint_detach_icon(ui, wrect.center(), p.txt2);
-                    if wresp
-                        .on_hover_text("Open in a separate window")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        app.log_detached = true;
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Ghost, "Collapse").clicked() {
-                        app.log_open = false;
-                    }
+                // Reading order, left to right; the window control sits at the outer
+                // right in both states.
+                // Runtime toggle for the worker thread's APDU capture
+                // (see `Worker::spawn`) — no CLI flag, no restart:
+                // flip it, and the very next device operation's trace
+                // shows up under its log entry.
+                let mut trace_on = app.apdu_trace.load(std::sync::atomic::Ordering::Relaxed);
+                if ui
+                    .checkbox(&mut trace_on, "APDU trace")
+                    .on_hover_text(
+                        "Record the exact traffic with the key under each entry. \
+                         While it's on, every read and refresh gets an entry too.",
+                    )
+                    .changed()
+                {
+                    app.apdu_trace
+                        .store(trace_on, std::sync::atomic::Ordering::Relaxed);
                 }
-                ui.add_space(4.0);
-                if theme::button(ui, p, BtnKind::Ghost, "Clear").clicked() {
-                    // Drop every entry (and its APDU trace); the next device
-                    // operation starts the log fresh.
-                    app.log.clear();
-                }
-                ui.add_space(4.0);
+                ui.add_space(10.0);
                 if theme::button(ui, p, BtnKind::Ghost, "Copy").clicked() {
                     // Traces ride along, indented under the entry they
                     // belong to — the point of the APDU trace is
@@ -21165,22 +21192,43 @@ impl App {
                     // code; a pending auto-clear would clobber it.
                     app.clipboard_clear_at = None;
                 }
-                ui.add_space(10.0);
-                // Runtime toggle for the worker thread's APDU capture
-                // (see `Worker::spawn`) — no CLI flag, no restart:
-                // flip it, and the very next device operation's trace
-                // shows up under its log entry.
-                let mut trace_on = app.apdu_trace.load(std::sync::atomic::Ordering::Relaxed);
-                if ui
-                    .checkbox(&mut trace_on, "APDU trace")
-                    .on_hover_text(
-                        "Record the exact traffic with the key under each entry. \
-                         While it's on, every read and refresh gets an entry too.",
-                    )
-                    .changed()
-                {
-                    app.apdu_trace
-                        .store(trace_on, std::sync::atomic::Ordering::Relaxed);
+                ui.add_space(4.0);
+                if theme::button(ui, p, BtnKind::Ghost, "Clear").clicked() {
+                    // Drop every entry (and its APDU trace); the next device
+                    // operation starts the log fresh.
+                    app.log.clear();
+                }
+                ui.add_space(4.0);
+                if !detached {
+                    if theme::button(ui, p, BtnKind::Ghost, "Collapse").clicked() {
+                        app.log_open = false;
+                    }
+                    ui.add_space(6.0);
+                }
+                // An icon-only affordance (detach glyph / its mirror) rather than a verb in
+                // the row of text actions. The hit box is a full button-height
+                // 32px tall so `Align::Center` lines the 18px glyph up with the
+                // adjacent buttons and the "APDU trace" checkbox.
+                let (wrect, wresp) =
+                    ui.allocate_exact_size(egui::vec2(18.0, 32.0), egui::Sense::click());
+                if detached {
+                    paint_reattach_icon(ui, wrect.center(), p.txt2);
+                    if wresp
+                        .on_hover_text("Dock back into the main window")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.log_detached = false;
+                    }
+                } else {
+                    paint_detach_icon(ui, wrect.center(), p.txt2);
+                    if wresp
+                        .on_hover_text("Open in a separate window")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
+                        app.log_detached = true;
+                    }
                 }
             },
         );
@@ -21254,69 +21302,76 @@ impl App {
             .show(root_ui, |ui| {
                 match self.selected_device().cloned() {
                     None => self.empty_state(ui, p),
-                    Some(dev) if dev.kind == DeviceKind::Token => self.molto_view(ui, p, &dev),
-                    Some(dev) if dev.kind == DeviceKind::ProgToken => self.prog_view(ui, p, &dev),
+                    Some(dev) if dev.kind == DeviceKind::Token => {
+                        readable_column(ui, |ui| self.molto_view(ui, p, &dev))
+                    }
+                    Some(dev) if dev.kind == DeviceKind::ProgToken => {
+                        readable_column(ui, |ui| self.prog_view(ui, p, &dev))
+                    }
                     Some(dev) => {
                         // Cap the content column to a readable width and center it.
                         // At wide window sizes a full-width card flings its label to
                         // the far left and its action to the far right, opening a dead
                         // gap in the middle that makes a row hard to read as one unit.
-                        // A symmetric margin that grows past the base 26px once the
-                        // pane exceeds ~920px keeps every pane (hero, tabs, cards) in
-                        // one centered, legible column instead of stretching edge to
-                        // edge — and removes the lopsided empty space on one side.
-                        let hmargin = (((ui.available_width() - 920.0) * 0.5).max(26.0)).round();
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(hmargin as i8, 16))
-                            .show(ui, |ui| {
-                                self.device_hero(ui, p, &dev);
-                                self.cap_tabs(ui, p, &dev);
-                                // The touch banner sits here, under the key's
-                                // name and tabs, so it covers neither.
-                                self.touch_banner_at = Some(egui::pos2(
-                                    ui.max_rect().center().x,
-                                    ui.cursor().top() + 8.0,
-                                ));
-                                ui.add_space(16.0);
-                                // Hero + tabs stay pinned; the active pane scrolls.
-                                // This is the one place every capability pane gets
-                                // its overflow handling — a card-heavy OpenPGP pane
-                                // or a key holding dozens of passkeys/TOTP codes
-                                // scrolls instead of clipping at the window edge.
-                                // Salted per tab so each pane keeps its own
-                                // scroll position.
-                                //
-                                // Solid (space-reserving) scroll bars are the
-                                // app-wide default set in `theme::Palette::apply`
-                                // — no local override needed here. That default
-                                // is what keeps this bar from floating over the
-                                // cards' right edge (it used to sit on top of
-                                // card borders and the panes' top-right action
-                                // buttons).
-                                egui::ScrollArea::vertical()
-                                    .id_salt(("cap-pane", self.cap_tab as u8))
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
-                                        // Text in a side-by-side row wraps at
-                                        // the room left on that row instead of
-                                        // pushing the pane wider than the window
-                                        // (egui's default there is to extend).
-                                        // Labels that set their own mode keep it.
-                                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-                                        match self.cap_tab {
-                                            CapTab::Overview => self.overview(ui, p, &dev),
-                                            CapTab::Fido2 => self.cap_fido2(ui, p),
-                                            CapTab::Oath => self.cap_oath(ui, p),
-                                            CapTab::Pgp => self.cap_pgp(ui, p),
-                                            CapTab::Piv => self.cap_piv(ui, p),
-                                            CapTab::Otp => self.cap_otp(ui, p),
-                                            CapTab::Ftotp => self.cap_ftotp(ui, p),
-                                            CapTab::Vault => self.cap_vault(ui, p),
-                                        }
-                                        // Breathing room below the last card.
-                                        ui.add_space(18.0);
-                                    });
-                            });
+                        // `readable_column` keeps every pane (hero, tabs, cards) in one
+                        // centered, legible column that stops growing past 920 points.
+                        readable_column(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin::symmetric(
+                                    READABLE_SIDE_MARGIN as i8,
+                                    16,
+                                ))
+                                .show(ui, |ui| {
+                                    self.device_hero(ui, p, &dev);
+                                    self.cap_tabs(ui, p, &dev);
+                                    // The touch banner sits here, under the key's
+                                    // name and tabs, so it covers neither.
+                                    self.touch_banner_at = Some(egui::pos2(
+                                        ui.max_rect().center().x,
+                                        ui.cursor().top() + 8.0,
+                                    ));
+                                    ui.add_space(16.0);
+                                    // Hero + tabs stay pinned; the active pane scrolls.
+                                    // This is the one place every capability pane gets
+                                    // its overflow handling — a card-heavy OpenPGP pane
+                                    // or a key holding dozens of passkeys/TOTP codes
+                                    // scrolls instead of clipping at the window edge.
+                                    // Salted per tab so each pane keeps its own
+                                    // scroll position.
+                                    //
+                                    // Solid (space-reserving) scroll bars are the
+                                    // app-wide default set in `theme::Palette::apply`
+                                    // — no local override needed here. That default
+                                    // is what keeps this bar from floating over the
+                                    // cards' right edge (it used to sit on top of
+                                    // card borders and the panes' top-right action
+                                    // buttons).
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("cap-pane", self.cap_tab as u8))
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            // Text in a side-by-side row wraps at
+                                            // the room left on that row instead of
+                                            // pushing the pane wider than the window
+                                            // (egui's default there is to extend).
+                                            // Labels that set their own mode keep it.
+                                            ui.style_mut().wrap_mode =
+                                                Some(egui::TextWrapMode::Wrap);
+                                            match self.cap_tab {
+                                                CapTab::Overview => self.overview(ui, p, &dev),
+                                                CapTab::Fido2 => self.cap_fido2(ui, p),
+                                                CapTab::Oath => self.cap_oath(ui, p),
+                                                CapTab::Pgp => self.cap_pgp(ui, p),
+                                                CapTab::Piv => self.cap_piv(ui, p),
+                                                CapTab::Otp => self.cap_otp(ui, p),
+                                                CapTab::Ftotp => self.cap_ftotp(ui, p),
+                                                CapTab::Vault => self.cap_vault(ui, p),
+                                            }
+                                            // Breathing room below the last card.
+                                            ui.add_space(18.0);
+                                        });
+                                });
+                        });
                     }
                 }
             });
@@ -22190,10 +22245,21 @@ impl App {
     /// Overview tab: one summary card per capability, each with a `Manage →` jump.
     /// Scrolling comes from the shared capability-pane scroller in `central`.
     fn overview(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
+        /// The 14-point gap before a card, unless the card above already added
+        /// it (`gapped`). Afterwards the card drawn adds none of its own.
+        fn card_gap(ui: &mut egui::Ui, gapped: &mut bool) {
+            if !*gapped {
+                ui.add_space(14.0);
+            }
+            *gapped = false;
+        }
         let waiting = self.waiting_for().map(str::to_owned);
         // Once per frame: on Windows it enumerates HID devices.
         let non_admin = self.fido_non_admin();
         ui.vertical(|ui| {
+            // True right after a card that already added the gap below it, so
+            // the next card does not add its own on top (it would double).
+            let mut gapped = false;
             self.mds_card(ui, p, dev);
             if dev.caps.has(Caps::U2F_ONLY) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22215,6 +22281,7 @@ impl App {
                     );
                 });
                 ui.add_space(14.0);
+                gapped = true;
             } else if dev.caps.has(Caps::FIDO2) {
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "Passkeys & sign-in (FIDO2)", "fido2") {
@@ -22274,6 +22341,7 @@ impl App {
                 ui.add_space(14.0);
                 self.vault_overview_card(ui, p, non_admin);
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::OATH) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22315,6 +22383,7 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::PGP) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22374,6 +22443,7 @@ impl App {
                     }
                 });
                 ui.add_space(14.0);
+                gapped = true;
             }
             if dev.caps.has(Caps::PIV) {
                 theme::card_frame(p).show(ui, |ui| {
@@ -22412,9 +22482,10 @@ impl App {
                         );
                     }
                 });
+                gapped = false;
             }
             if dev.caps.has(Caps::OTP) {
-                ui.add_space(14.0);
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "On-device OTP", "otp") {
                         self.cap_tab = CapTab::Otp;
@@ -22453,9 +22524,10 @@ impl App {
                         );
                     }
                 });
+                gapped = false;
             }
             if dev.caps.has(Caps::FEITIAN_OTP) {
-                ui.add_space(14.0);
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "Feitian OTP", "feitian") {
                         self.cap_tab = CapTab::Ftotp;
@@ -22491,7 +22563,7 @@ impl App {
                 });
             }
             if let Some(line) = no_reader_line(dev, self.pending_scans) {
-                ui.add_space(14.0);
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     head_row(ui, p, "Smart cards", theme::f_sb(14.5), None, |_| {});
                     ui.add_space(8.0);
@@ -22508,7 +22580,7 @@ impl App {
             if dev.kind == DeviceKind::Key {
                 let plan = keyroost_resolve::factory_reset_plan_for(dev);
                 if !plan.is_empty() {
-                    ui.add_space(14.0);
+                    card_gap(ui, &mut gapped);
                     let mut arm = false;
                     theme::card_frame(p)
                         .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
@@ -22690,6 +22762,15 @@ impl App {
                         // nothing to offer.
                         PinSupport::Unknown | PinSupport::Unsupported => return,
                     };
+                    // Lock the whole session here, where the lock/unlock state
+                    // lives — locking ends access to passkeys, fingerprints and
+                    // settings alike, so it doesn't belong inside one panel.
+                    if app.security_keys.session.is_some() {
+                        if theme::button(ui, p, BtnKind::Ghost, "Lock").clicked() {
+                            app.lock_session();
+                        }
+                        ui.add_space(6.0);
+                    }
                     if theme::button(ui, p, kind, label).clicked() {
                         let open = !app.security_keys.change_pin.open;
                         // Replacing the dialog drops the old one, whose Drop
@@ -22697,15 +22778,6 @@ impl App {
                         app.security_keys.change_pin = ChangePinDialog::default();
                         app.security_keys.change_pin.open = open;
                         app.security_keys.error = None;
-                    }
-                    // Lock the whole session here, where the lock/unlock state
-                    // lives — locking ends access to passkeys, fingerprints and
-                    // settings alike, so it doesn't belong inside one panel.
-                    if app.security_keys.session.is_some() {
-                        ui.add_space(6.0);
-                        if theme::button(ui, p, BtnKind::Ghost, "Lock").clicked() {
-                            app.lock_session();
-                        }
                     }
                 },
             );
@@ -24012,14 +24084,6 @@ impl App {
                 app.help_dot(ui, p, "large_blobs");
             },
             |app, ui| {
-                let add_label = if app.security_keys.lb_show_add {
-                    "Close"
-                } else {
-                    "Add"
-                };
-                if theme::button(ui, p, BtnKind::Ghost, add_label).clicked() {
-                    app.security_keys.lb_show_add = !app.security_keys.lb_show_add;
-                }
                 // "Clear all storage" wipes every entry — the only way to erase
                 // plaintext notes a FIDO reset leaves behind. Show it only when
                 // there is something to clear and the session is unlocked (the
@@ -24033,7 +24097,6 @@ impl App {
                     .unwrap_or(0);
                 let unlocked = app.security_keys.session.is_some();
                 if entry_count > 0 && unlocked {
-                    ui.add_space(8.0);
                     if theme::button(ui, p, BtnKind::Danger, "Clear all storage").clicked() {
                         app.security_keys.lb_confirm_clear = true;
                         app.security_keys.lb_keep_name = app
@@ -24042,6 +24105,15 @@ impl App {
                             .as_ref()
                             .is_some_and(device::keep_name_default);
                     }
+                    ui.add_space(8.0);
+                }
+                let add_label = if app.security_keys.lb_show_add {
+                    "Close"
+                } else {
+                    "Add"
+                };
+                if theme::button(ui, p, BtnKind::Ghost, add_label).clicked() {
+                    app.security_keys.lb_show_add = !app.security_keys.lb_show_add;
                 }
             },
         );
@@ -24214,27 +24286,6 @@ impl App {
                         );
                     },
                     |app, ui| {
-                        if theme::button(ui, p, BtnKind::Danger, "Delete").clicked() {
-                            delete_request = Some(idx);
-                        }
-                        let is_open = selected == Some(idx);
-                        let toggle = if is_open { "Hide bytes" } else { "View bytes" };
-                        if theme::button(ui, p, BtnKind::Ghost, toggle).clicked() {
-                            app.security_keys.lb_selected =
-                                if is_open { None } else { Some(idx) };
-                        }
-                        // The key's name is changed with Rename, never here.
-                        if matches!(classification, EntryKind::KeyName(_)) {
-                            theme::button_disabled(ui, p, "Edit")
-                                .on_hover_text("Change it with Rename");
-                        }
-                        // Edit only applies to keyroost's own notes.
-                        if note_text.is_some()
-                            && editing != Some(idx)
-                            && theme::button(ui, p, BtnKind::Ghost, "Edit").clicked()
-                        {
-                            start_edit = Some((idx, note_text.clone().unwrap_or_default()));
-                        }
                         // Export is read-only, so it's always available
                         // regardless of session lock state.
                         if theme::button(ui, p, BtnKind::Ghost, "Export\u{2026}").clicked() {
@@ -24245,6 +24296,27 @@ impl App {
                                 &[("All files", &["*"])],
                                 Some(&default_name),
                             );
+                        }
+                        // Edit only applies to keyroost's own notes.
+                        if note_text.is_some()
+                            && editing != Some(idx)
+                            && theme::button(ui, p, BtnKind::Ghost, "Edit").clicked()
+                        {
+                            start_edit = Some((idx, note_text.clone().unwrap_or_default()));
+                        }
+                        // The key's name is changed with Rename, never here.
+                        if matches!(classification, EntryKind::KeyName(_)) {
+                            theme::button_disabled(ui, p, "Edit")
+                                .on_hover_text("Change it with Rename");
+                        }
+                        let is_open = selected == Some(idx);
+                        let toggle = if is_open { "Hide bytes" } else { "View bytes" };
+                        if theme::button(ui, p, BtnKind::Ghost, toggle).clicked() {
+                            app.security_keys.lb_selected =
+                                if is_open { None } else { Some(idx) };
+                        }
+                        if theme::button(ui, p, BtnKind::Danger, "Delete").clicked() {
+                            delete_request = Some(idx);
                         }
                     },
                 );
@@ -25513,7 +25585,8 @@ impl App {
             .map(|c| keyroost_transport::piv_import::entry_labels(c))
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [label_w, 22.0],
                 egui::Label::new(
                     egui::RichText::new("Key")
@@ -25728,7 +25801,8 @@ impl App {
     fn piv_modal_compression_field(&mut self, ui: &mut egui::Ui, p: &Palette, label_w: f32) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [label_w, 22.0],
                 egui::Label::new(
                     egui::RichText::new("Compression")
@@ -26554,7 +26628,8 @@ impl App {
                         PivCredKind::NewChuid => {
                             self.piv_modal_mgmt_field(ui, p, kind);
                             ui.horizontal(|ui| {
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [chuid_label_width(ui.ctx()), 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("GUID")
@@ -26584,7 +26659,8 @@ impl App {
                                 // Same fixed label column the "GUID" row above
                                 // uses, so the years field's left edge lines up
                                 // with the GUID input's.
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [chuid_label_width(ui.ctx()), 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("Valid for")
@@ -26925,7 +27001,8 @@ impl App {
                             let choices =
                                 OpenPgpKeyAlgSel::choices(self.openpgp.supported.as_ref(), crt);
                             ui.horizontal(|ui| {
-                                ui.add_sized(
+                                fixed_label(
+                                    ui,
                                     [96.0, 22.0],
                                     egui::Label::new(
                                         egui::RichText::new("Algorithm")
@@ -27503,7 +27580,8 @@ impl App {
         let expiry_error = expiry_form_error(&self.openpgp.expiry, today);
 
         let label_w = |ui: &mut egui::Ui, t: &str| {
-            ui.add_sized(
+            fixed_label(
+                ui,
                 [96.0, 22.0],
                 egui::Label::new(
                     egui::RichText::new(t)
@@ -28366,12 +28444,12 @@ impl App {
                     app.help_dot(ui, p, "pgp-card-details");
                 },
                 |_, ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Set URL\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::SetUrl);
-                    }
-                    ui.add_space(6.0);
                     if theme::button(ui, p, BtnKind::Default, "Set name\u{2026}").clicked() {
                         open_modal = Some(OpenPgpCredKind::SetName);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Set URL\u{2026}").clicked() {
+                        open_modal = Some(OpenPgpCredKind::SetUrl);
                     }
                 },
             );
@@ -28427,31 +28505,25 @@ impl App {
                     app.help_dot(ui, p, "pin");
                 },
                 |_, ui| {
-                    // Laid out right to left: the KDF button (and its
-                    // Experimental pill) comes last. Sized to the pair, so a
-                    // row that wraps moves them to the next line together.
-                    let pair = egui::vec2(
-                        kdf_pair_width(ui, kdf_label, kdf_untested),
-                        theme::BUTTON_HEIGHT,
-                    );
-                    let rtl = egui::Layout::right_to_left(egui::Align::Center);
-                    ui.allocate_ui_with_layout(pair, rtl, |ui| {
-                        if let Some(target) = kdf_offered {
-                            if kdf_untested {
-                                theme::pill(ui, "Experimental", p.warn, p.warn_soft())
-                                    .on_hover_text(KDF_UNTESTED_HOVER);
-                                ui.add_space(KDF_PILL_GAP);
-                            }
-                            if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
-                                open_modal = Some(OpenPgpCredKind::kdf(target));
-                            }
-                        } else {
-                            let r = theme::button_disabled(ui, p, kdf_label);
-                            if let Some(why) = kdf_off_reason {
-                                r.on_hover_text(why);
-                            }
-                        }
-                    });
+                    if theme::button(ui, p, BtnKind::Default, "Change user PIN\u{2026}").clicked() {
+                        open_modal = Some(OpenPgpCredKind::ChangeUserPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Change admin PIN\u{2026}").clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::ChangeAdminPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, "Unblock user PIN\u{2026}").clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::UnblockUserPin);
+                    }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Default, &reset_code_button_label(tries_rc))
+                        .clicked()
+                    {
+                        open_modal = Some(OpenPgpCredKind::SetResetCode);
+                    }
                     ui.add_space(6.0);
                     if remove_reset_code_shown(tries_rc) {
                         if theme::button(ui, p, BtnKind::Default, "Remove reset code\u{2026}")
@@ -28461,25 +28533,31 @@ impl App {
                         }
                         ui.add_space(6.0);
                     }
-                    if theme::button(ui, p, BtnKind::Default, &reset_code_button_label(tries_rc))
-                        .clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::SetResetCode);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Unblock user PIN\u{2026}").clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::UnblockUserPin);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change admin PIN\u{2026}").clicked()
-                    {
-                        open_modal = Some(OpenPgpCredKind::ChangeAdminPin);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change user PIN\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::ChangeUserPin);
-                    }
+                    // The KDF button (and its Experimental pill) comes last.
+                    // Sized to the pair, so a row that wraps moves them to
+                    // the next line together.
+                    let pair = egui::vec2(
+                        kdf_pair_width(ui, kdf_label, kdf_untested),
+                        theme::BUTTON_HEIGHT,
+                    );
+                    let ltr = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(pair, ltr, |ui| {
+                        if let Some(target) = kdf_offered {
+                            if theme::button(ui, p, BtnKind::Default, kdf_label).clicked() {
+                                open_modal = Some(OpenPgpCredKind::kdf(target));
+                            }
+                            if kdf_untested {
+                                ui.add_space(KDF_PILL_GAP);
+                                theme::pill(ui, "Experimental", p.warn, p.warn_soft())
+                                    .on_hover_text(KDF_UNTESTED_HOVER);
+                            }
+                        } else {
+                            let r = theme::button_disabled(ui, p, kdf_label);
+                            if let Some(why) = kdf_off_reason {
+                                r.on_hover_text(why);
+                            }
+                        }
+                    });
                 },
             );
 
@@ -28498,9 +28576,10 @@ impl App {
                     app.help_dot(ui, p, "pgp-backup");
                 },
                 |_, ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Restore a backup\u{2026}").clicked()
+                    if theme::button(ui, p, BtnKind::Default, "Change expiry date\u{2026}")
+                        .clicked()
                     {
-                        open_modal = Some(OpenPgpCredKind::RestoreBackup);
+                        open_modal = Some(OpenPgpCredKind::ChangeExpiry);
                     }
                     ui.add_space(6.0);
                     if theme::button(ui, p, BtnKind::Default, "Create keys with a backup\u{2026}")
@@ -28509,10 +28588,9 @@ impl App {
                         open_modal = Some(OpenPgpCredKind::CreateWithBackup);
                     }
                     ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Change expiry date\u{2026}")
-                        .clicked()
+                    if theme::button(ui, p, BtnKind::Default, "Restore a backup\u{2026}").clicked()
                     {
-                        open_modal = Some(OpenPgpCredKind::ChangeExpiry);
+                        open_modal = Some(OpenPgpCredKind::RestoreBackup);
                     }
                 },
             );
@@ -29032,16 +29110,16 @@ impl App {
                         app.help_dot(ui, p, "pin");
                     },
                     |_, ui| {
-                        if theme::button(ui, p, BtnKind::Default, "Unblock PIN\u{2026}").clicked() {
-                            open_unblock = true;
+                        if theme::button(ui, p, BtnKind::Default, "Change PIN\u{2026}").clicked() {
+                            open_change_pin = true;
                         }
                         ui.add_space(6.0);
                         if theme::button(ui, p, BtnKind::Default, "Change PUK\u{2026}").clicked() {
                             open_change_puk = true;
                         }
                         ui.add_space(6.0);
-                        if theme::button(ui, p, BtnKind::Default, "Change PIN\u{2026}").clicked() {
-                            open_change_pin = true;
+                        if theme::button(ui, p, BtnKind::Default, "Unblock PIN\u{2026}").clicked() {
+                            open_unblock = true;
                         }
                     },
                 );
@@ -29073,15 +29151,6 @@ impl App {
                         }
                     },
                     |app, ui| {
-                        if matches!(set_retries_gate, FeatureGate::Unsupported) {
-                            theme::button_disabled(ui, p, "Set retry counts\u{2026}")
-                                .on_hover_text(set_retries_blocked_hint.as_str());
-                        } else if theme::button(ui, p, BtnKind::Default, "Set retry counts\u{2026}")
-                            .clicked()
-                        {
-                            open_set_retries = true;
-                        }
-                        ui.add_space(8.0);
                         let retries_unsupported = matches!(set_retries_gate, FeatureGate::Unsupported);
                         // A disabled `DragValue` still renders whatever number
                         // `app.piv.retries_{pin,puk}` currently holds — the
@@ -29102,28 +29171,6 @@ impl App {
                                 format!("{}", n as u8)
                             }
                         };
-                        ui.add_enabled(
-                            !retries_unsupported,
-                            egui::DragValue::new(&mut app.piv.retries_puk)
-                                .range(1..=15u8)
-                                .custom_formatter(blank_when_unsupported),
-                        );
-                        ui.label(
-                            egui::RichText::new("New PUK tries")
-                                .font(theme::f_reg(13.0))
-                                .color(p.txt2),
-                        )
-                        .on_hover_text(
-                            "The count to set, not the key's current one. Setting it also \
-                             resets the PIN and PUK to their defaults.",
-                        );
-                        ui.add_space(8.0);
-                        ui.add_enabled(
-                            !retries_unsupported,
-                            egui::DragValue::new(&mut app.piv.retries_pin)
-                                .range(1..=15u8)
-                                .custom_formatter(blank_when_unsupported),
-                        );
                         ui.label(
                             egui::RichText::new("New PIN tries")
                                 .font(theme::f_reg(13.0))
@@ -29133,6 +29180,37 @@ impl App {
                             "The count to set, not the key's current one. Setting it also \
                              resets the PIN and PUK to their defaults.",
                         );
+                        ui.add_enabled(
+                            !retries_unsupported,
+                            egui::DragValue::new(&mut app.piv.retries_pin)
+                                .range(1..=15u8)
+                                .custom_formatter(blank_when_unsupported),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("New PUK tries")
+                                .font(theme::f_reg(13.0))
+                                .color(p.txt2),
+                        )
+                        .on_hover_text(
+                            "The count to set, not the key's current one. Setting it also \
+                             resets the PIN and PUK to their defaults.",
+                        );
+                        ui.add_enabled(
+                            !retries_unsupported,
+                            egui::DragValue::new(&mut app.piv.retries_puk)
+                                .range(1..=15u8)
+                                .custom_formatter(blank_when_unsupported),
+                        );
+                        ui.add_space(8.0);
+                        if matches!(set_retries_gate, FeatureGate::Unsupported) {
+                            theme::button_disabled(ui, p, "Set retry counts\u{2026}")
+                                .on_hover_text(set_retries_blocked_hint.as_str());
+                        } else if theme::button(ui, p, BtnKind::Default, "Set retry counts\u{2026}")
+                            .clicked()
+                        {
+                            open_set_retries = true;
+                        }
                     },
                 );
 
@@ -29203,19 +29281,10 @@ impl App {
                         }
                     },
                     |app, ui| {
-                        if matches!(change_mgmt_key_gate, FeatureGate::Unsupported) {
-                            theme::button_disabled(ui, p, "Change management key\u{2026}")
-                                .on_hover_text(change_mgmt_key_blocked_hint.as_str());
-                        } else if theme::button(ui, p, BtnKind::Default, "Change management key\u{2026}")
-                            .clicked()
-                        {
-                            open_change_mgmt = true;
-                        }
-                        ui.add_space(8.0);
                         // `mgmt_key_unsupported` (computed above, alongside
                         // `mgmt_alg_unverified`) is the same `Unsupported`-only
-                        // gate the "Change management key…" button above
-                        // already uses, so button, combo, and the
+                        // gate the "Change management key…" button after
+                        // the dropdown uses, so button, combo, and the
                         // per-algorithm warning all dim/suppress together.
                         ui.add_enabled_ui(!mgmt_key_unsupported, |ui| {
                             piv_mgmtalg_combo(
@@ -29228,6 +29297,15 @@ impl App {
                         })
                         .response
                         .on_disabled_hover_text(change_mgmt_key_blocked_hint.as_str());
+                        ui.add_space(8.0);
+                        if matches!(change_mgmt_key_gate, FeatureGate::Unsupported) {
+                            theme::button_disabled(ui, p, "Change management key\u{2026}")
+                                .on_hover_text(change_mgmt_key_blocked_hint.as_str());
+                        } else if theme::button(ui, p, BtnKind::Default, "Change management key\u{2026}")
+                            .clicked()
+                        {
+                            open_change_mgmt = true;
+                        }
                     },
                 );
 
@@ -29731,11 +29809,11 @@ impl App {
                         }
                     },
                     |app, ui| {
+                        piv_keyalg_combo(ui, "piv-gen-alg", &mut app.piv.gen_alg, keyalg_gate);
+                        ui.add_space(8.0);
                         if theme::button(ui, p, BtnKind::Default, "Generate\u{2026}").clicked() {
                             open_generate = true;
                         }
-                        ui.add_space(8.0);
-                        piv_keyalg_combo(ui, "piv-gen-alg", &mut app.piv.gen_alg, keyalg_gate);
                     },
                 );
                 // Derived from the per-device session cache rather than a
@@ -29837,25 +29915,8 @@ impl App {
                         );
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "piv-certificate");
-                        // right_to_left: add "Self-signed" first so it sits at the
-                        // far right, then "Sign & save CSR" to its left.
                     },
                     |_, ui| {
-                        if selected_has_key && sel_key_can_sign {
-                            if theme::button(ui, p, BtnKind::Default, "Self-signed \u{2192} slot")
-                                .clicked()
-                            {
-                                open_self_sign = true;
-                            }
-                        } else {
-                            theme::button_disabled(ui, p, "Self-signed \u{2192} slot")
-                                .on_hover_text(if selected_has_key {
-                                    cant_sign_hint
-                                } else {
-                                    no_slot_key_hint
-                                });
-                        }
-                        ui.add_space(8.0);
                         if selected_has_key && sel_key_can_sign {
                             if theme::button(ui, p, BtnKind::Default, "Sign & save CSR\u{2026}")
                                 .clicked()
@@ -29870,6 +29931,21 @@ impl App {
                                     no_slot_key_hint
                                 },
                             );
+                        }
+                        ui.add_space(8.0);
+                        if selected_has_key && sel_key_can_sign {
+                            if theme::button(ui, p, BtnKind::Default, "Self-signed \u{2192} slot")
+                                .clicked()
+                            {
+                                open_self_sign = true;
+                            }
+                        } else {
+                            theme::button_disabled(ui, p, "Self-signed \u{2192} slot")
+                                .on_hover_text(if selected_has_key {
+                                    cant_sign_hint
+                                } else {
+                                    no_slot_key_hint
+                                });
                         }
                     },
                 );
@@ -29886,7 +29962,8 @@ impl App {
                     // Same 96px label column `text_field` uses for the "Name" row
                     // above, so this label lines up with it and the fields below
                     // start at the same x.
-                    ui.add_sized(
+                    fixed_label(
+                        ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Valid for")
@@ -29926,7 +30003,8 @@ impl App {
                 ui.horizontal(|ui| {
                     // Same 96px label column as the rows above, so the combo's
                     // left edge lines up with the years field.
-                    ui.add_sized(
+                    fixed_label(
+                        ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Key usage")
@@ -30120,10 +30198,14 @@ impl App {
                         );
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "piv-import-export");
-                        // right_to_left: add "Export" first so it sits at the far
-                        // right, then "Import" to its left.
                     },
                     |_, ui| {
+                        if theme::button(ui, p, BtnKind::Default, "Import certificate\u{2026}")
+                            .clicked()
+                        {
+                            open_import = true;
+                        }
+                        ui.add_space(8.0);
                         if selected_has_cert {
                             if theme::button(ui, p, BtnKind::Default, "Export certificate\u{2026}")
                                 .clicked()
@@ -30133,12 +30215,6 @@ impl App {
                         } else {
                             theme::button_disabled(ui, p, "Export certificate\u{2026}")
                                 .on_hover_text(no_slot_cert_hint);
-                        }
-                        ui.add_space(8.0);
-                        if theme::button(ui, p, BtnKind::Default, "Import certificate\u{2026}")
-                            .clicked()
-                        {
-                            open_import = true;
                         }
                     },
                 );
@@ -30223,6 +30299,29 @@ impl App {
                         }
                     },
                     |_, ui| {
+                        // "Delete certificate" is standard PIV, so no firmware gate
+                        // — but like Export it needs a certificate to act on. Same
+                        // cert-presence signal, same optimistic fallback for retired
+                        // slots / pre-first-read. "Delete key" only gets the
+                        // equivalent empty-slot treatment when this device actually
+                        // confirms slot occupancy
+                        // (`PivExtension::GetSlotKeyStatus`, checked inside the
+                        // match below via `slot_confirmed_empty`) — everywhere
+                        // else it stays enabled whenever DELETE KEY itself is:
+                        // without a confirmed signal, key presence is simply
+                        // unknown, and a stale key is still worth an attempt to
+                        // erase.
+                        if selected_has_cert {
+                            if theme::button(ui, p, BtnKind::Default, "Delete certificate\u{2026}")
+                                .clicked()
+                            {
+                                open_delete_cert = true;
+                            }
+                        } else {
+                            theme::button_disabled(ui, p, "Delete certificate\u{2026}")
+                                .on_hover_text(no_del_cert_hint);
+                        }
+                        ui.add_space(6.0);
                         match delete_key_gate {
                             // Unsupported blocks outright, regardless of slot
                             // content — an operation the device can't run at all
@@ -30254,29 +30353,6 @@ impl App {
                                     open_delete_key = true;
                                 }
                             }
-                        }
-                        ui.add_space(6.0);
-                        // "Delete certificate" is standard PIV, so no firmware gate
-                        // — but like Export it needs a certificate to act on. Same
-                        // cert-presence signal, same optimistic fallback for retired
-                        // slots / pre-first-read. "Delete key" only gets the
-                        // equivalent empty-slot treatment when this device actually
-                        // confirms slot occupancy
-                        // (`PivExtension::GetSlotKeyStatus`, checked inside the
-                        // match above via `slot_confirmed_empty`) — everywhere
-                        // else it stays enabled whenever DELETE KEY itself is:
-                        // without a confirmed signal, key presence is simply
-                        // unknown, and a stale key is still worth an attempt to
-                        // erase.
-                        if selected_has_cert {
-                            if theme::button(ui, p, BtnKind::Default, "Delete certificate\u{2026}")
-                                .clicked()
-                            {
-                                open_delete_cert = true;
-                            }
-                        } else {
-                            theme::button_disabled(ui, p, "Delete certificate\u{2026}")
-                                .on_hover_text(no_del_cert_hint);
                         }
                     },
                 );
@@ -30784,7 +30860,8 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.add_sized(
+                        fixed_label(
+                            ui,
                             [104.0, 22.0],
                             egui::Label::new(egui::RichText::new("Customer key").font(theme::f_reg(13.0)).color(p.txt2)),
                         );
@@ -30991,7 +31068,7 @@ impl App {
                             });
                             // Two columns for the short choices, to use the width.
                             let field_label = |ui: &mut egui::Ui, w: f32, text: &str| {
-                                ui.add_sized([w, 22.0], egui::Label::new(egui::RichText::new(text).font(theme::f_reg(13.0)).color(p.txt2)));
+                                fixed_label(ui, [w, 22.0], egui::Label::new(egui::RichText::new(text).font(theme::f_reg(13.0)).color(p.txt2)));
                             };
                             // Two choices per line when they fit, one per line
                             // otherwise (a choice group can't wrap inside itself).
@@ -31762,7 +31839,8 @@ fn sanitize_title(s: &str) -> String {
 /// One labeled editor row in the Molto2 form: fixed-width label + a field.
 fn editor_row(ui: &mut egui::Ui, p: &Palette, label: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
-        ui.add_sized(
+        fixed_label(
+            ui,
             [92.0, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
@@ -31802,6 +31880,282 @@ fn slot_summary(attrs: &[u8], fpr: &[u8; 20], key_present: Option<bool>) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readable_column_holds_920_and_centers() {
+        for w in [900.0_f32, 972.0, 1400.0, 1600.0, 2400.0] {
+            let col = readable_column_width(w);
+            let off = readable_column_offset(w);
+            assert_eq!(col - 2.0 * READABLE_SIDE_MARGIN, (w - 52.0).min(920.0));
+            assert!((w - col - 2.0 * off).abs() <= 1.0, "centered at {w}");
+        }
+        // Identical to the old margin math while the pane is under ~972 wide
+        // and fixed beyond it.
+        let old = |w: f32| w - 2.0 * (((w - 920.0) * 0.5).max(26.0)).round();
+        for w in [700.0_f32, 900.0, 972.0, 1100.0, 1200.0, 1460.0, 1600.0] {
+            let new = readable_column_width(w) - 2.0 * READABLE_SIDE_MARGIN;
+            assert!((old(w) - new).abs() <= 1.0, "{w}: {} vs {new}", old(w));
+        }
+    }
+
+    /// Run `adaptive_row` with buttons "A", "B", "C" (added in reading order)
+    /// in a panel `width` wide; `with_field` puts a text field on the left
+    /// instead of a title. Returns the panel's right edge and each button's
+    /// rect from the frame that was drawn.
+    fn adaptive_row_rects(width: f32, with_field: bool) -> (f32, Vec<(String, egui::Rect)>) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        let mut right_edge = 0.0;
+        let mut rects: Vec<(String, egui::Rect)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let output_rects = std::cell::RefCell::new(Vec::new());
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        right_edge = ui.max_rect().right();
+                        app.adaptive_row(
+                            ui,
+                            |_, ui| {
+                                if with_field {
+                                    let mut b = String::new();
+                                    text_field(ui, &palette, "From file", &mut b, "h", 240.0);
+                                } else {
+                                    ui.label("Row title");
+                                }
+                            },
+                            |_, ui| {
+                                for (i, label) in ["A", "B", "C"].into_iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    let r = theme::button(ui, &palette, BtnKind::Default, label);
+                                    output_rects.borrow_mut().push((label.to_owned(), r.rect));
+                                }
+                            },
+                        );
+                    });
+            });
+            // The last three buttons recorded are the drawn ones (the
+            // measuring pass runs the closure first).
+            let all = output_rects.into_inner();
+            rects = all[all.len() - 3..].to_vec();
+        }
+        (right_edge, rects)
+    }
+
+    #[test]
+    fn adaptive_row_wraps_in_reading_order() {
+        let (_, r) = adaptive_row_rects(100.0, false);
+        let (a, b, c) = (r[0].1, r[1].1, r[2].1);
+        assert_eq!(r[0].0, "A");
+        // Reading order: top to bottom, then left to right.
+        let before = |x: egui::Rect, y: egui::Rect| {
+            x.min.y < y.min.y - 1.0 || ((x.min.y - y.min.y).abs() <= 1.0 && x.max.x <= y.min.x)
+        };
+        assert!(before(a, b), "A before B: {a:?} {b:?}");
+        assert!(before(b, c), "B before C: {b:?} {c:?}");
+        assert!(c.min.y > a.min.y + 1.0, "the group wrapped: {a:?} {c:?}");
+    }
+
+    #[test]
+    fn adaptive_row_keeps_one_line_right_aligned_in_order() {
+        let (e2, r2) = adaptive_row_rects(801.0, true);
+        // A left side ending in a nested row plus a trailing space (a text
+        // field) must not push the group off the right edge either.
+        assert!((r2[2].1.max.x - e2).abs() < 1.0, "flush right with a field");
+        let (edge, r) = adaptive_row_rects(800.0, false);
+        let (a, b, c) = (r[0].1, r[1].1, r[2].1);
+        assert!((a.min.y - c.min.y).abs() < 1.0, "one line: {a:?} {c:?}");
+        assert!(a.max.x <= b.min.x && b.max.x <= c.min.x, "A, B, C in order");
+        assert!(
+            (c.max.x - edge).abs() < 1.0,
+            "flush right: {} vs {edge}",
+            c.max.x
+        );
+    }
+
+    #[test]
+    fn adaptive_row_with_an_empty_right_group_is_not_button_high() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = App::default();
+        let mut height = 0.0;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let top = ui.cursor().top();
+                        app.adaptive_row(ui, |_, ui| drop(ui.label("DEVICES")), |_, _| {});
+                        height = ui.cursor().top() - top;
+                    });
+            });
+        }
+        assert!(
+            height < theme::BUTTON_HEIGHT - 4.0,
+            "heading row is {height} high"
+        );
+    }
+
+    /// Run `theme::split_row` (title on the left; buttons "A", "B", "C" in
+    /// reading order on the right) in a panel `width` wide. Returns the
+    /// panel's right edge, the buttons' rects and the title's rect.
+    fn split_row_rects(width: f32) -> (f32, Vec<egui::Rect>, egui::Rect) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut right_edge = 0.0;
+        let mut buttons = Vec::new();
+        let mut title = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let recorded = std::cell::RefCell::new(Vec::new());
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        right_edge = ui.max_rect().right();
+                        theme::split_row(
+                            ui,
+                            |ui| {
+                                title = ui
+                                    .label("A rather long row title that has to give way to the buttons")
+                                    .rect;
+                            },
+                            |ui| {
+                                for (i, label) in ["A", "B", "C"].into_iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    let r = theme::button(ui, &palette, BtnKind::Default, label);
+                                    recorded.borrow_mut().push(r.rect);
+                                }
+                            },
+                        );
+                    });
+            });
+            let all = recorded.into_inner();
+            buttons = all[all.len() - 3..].to_vec();
+        }
+        (right_edge, buttons, title)
+    }
+
+    #[test]
+    fn split_row_keeps_group_in_reading_order_flush_right_and_truncates_left() {
+        let (edge, b, title) = split_row_rects(300.0);
+        assert!(
+            (b[0].min.y - b[2].min.y).abs() < 1.0,
+            "one line: {:?} {:?}",
+            b[0],
+            b[2]
+        );
+        assert!(
+            b[0].max.x <= b[1].min.x && b[1].max.x <= b[2].min.x,
+            "A, B, C in order"
+        );
+        assert!(
+            (b[2].max.x - edge).abs() < 1.0,
+            "flush right: {} vs {edge}",
+            b[2].max.x
+        );
+        assert!(
+            title.max.x <= b[0].min.x,
+            "title stops before the group: {title:?}"
+        );
+        let (_, _, wide_title) = split_row_rects(900.0);
+        assert!(title.width() < wide_title.width(), "the title gives way");
+    }
+
+    /// Hover `pos` for a few frames with a disabled button (and its
+    /// disabled-hover tooltip) in the right group of an `adaptive_row`.
+    /// Returns whether a tooltip layer was shown, and the disabled button's
+    /// and the title's rects.
+    fn adaptive_row_tooltip_at(over_button: bool) -> (bool, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut app = App::default();
+        let (mut button, mut title) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut shown = false;
+        let mut pos = egui::pos2(5.0, 5.0);
+        for frame in 0..6 {
+            let mut events = Vec::new();
+            if frame > 0 {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                time: Some(f64::from(frame) * 0.1),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        app.adaptive_row(
+                            ui,
+                            |_, ui| {
+                                title = ui.label("Management key").rect;
+                            },
+                            |_, ui| {
+                                button = ui
+                                    .add_enabled(false, egui::Button::new("Change"))
+                                    .on_disabled_hover_text("not compatible")
+                                    .rect;
+                            },
+                        );
+                    });
+            });
+            pos = if over_button {
+                button.center()
+            } else {
+                title.center()
+            };
+            shown = ctx.memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip));
+        }
+        (shown, button, title)
+    }
+
+    #[test]
+    fn a_hint_on_a_disabled_button_shows_over_it_but_not_over_the_row_title() {
+        let (over_button, button, title) = adaptive_row_tooltip_at(true);
+        assert!(
+            over_button,
+            "the hint shows over the disabled button ({button:?})"
+        );
+        let (over_title, _, _) = adaptive_row_tooltip_at(false);
+        assert!(!over_title, "no hint over the row title ({title:?})");
+    }
 
     /// A drag across a selectable label, as separate frames: press at the
     /// left end, move to the right end, release. Returns every output
