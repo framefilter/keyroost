@@ -26,9 +26,26 @@ use crate::otp_pane::{otp_target_for, OtpTransportSel};
 use crate::ui::device::{CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
-    clear_edit_undo, completion_still_valid, guard_secret_field, wipe, App, LogKind, Severity,
+    clear_edit_undo, completion_still_valid, field_secret_edit, wipe, App, LogKind, Severity,
     TimeoutChoice, PROFILES,
 };
+
+/// A themed button that shows disabled (and is never clicked) unless
+/// `enabled`. Returns whether it was clicked.
+fn enabled_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    kind: BtnKind,
+    label: &str,
+    enabled: bool,
+) -> bool {
+    if enabled {
+        theme::button(ui, p, kind, label).clicked()
+    } else {
+        theme::button_disabled(ui, p, label);
+        false
+    }
+}
 
 /// Which storage on a key the codes go to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -582,11 +599,11 @@ impl ImportDialog {
         self.touch_all || self.touch.contains(&row.index)
     }
 
-    /// Same rule as #171's bulk dialog: a button never writes `open` inside
-    /// the window closure (the write-back of egui's stale `[X]` copy would
-    /// undo it); `window_open` is that copy, `close_clicked` the Close button.
-    pub fn settle_open(&mut self, window_open: bool, close_clicked: bool) {
-        if self.open && !(window_open && !close_clicked) {
+    /// Same rule as #171's bulk dialog: the dialog closes only after its
+    /// window is drawn, never from inside the window closure.
+    /// `close_clicked` is Close, the dialog's close X or Esc.
+    pub fn settle_open(&mut self, close_clicked: bool) {
+        if self.open && close_clicked {
             self.close();
         }
     }
@@ -1643,7 +1660,6 @@ impl App {
             return;
         };
 
-        let mut open = d.open;
         let mut close_clicked = false;
         let mut do_open = false;
         let mut do_add = false;
@@ -1681,20 +1697,18 @@ impl App {
                     ui.add_space(6.0);
                     ui.label("File password:");
                     ui.horizontal(|ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut d.file_password)
-                                .margin(theme::TEXT_EDIT_MARGIN)
-                                .id(egui::Id::unique(FILE_PASSWORD_ID))
-                                .password(true)
-                                .desired_width(300.0),
+                        let resp = field_secret_edit(
+                            ui,
+                            p,
+                            &mut d.file_password,
+                            "",
+                            300.0,
+                            egui::Id::unique(FILE_PASSWORD_ID),
                         );
-                        guard_secret_field(ui.ctx(), &resp);
                         let enter =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let can = !importing && !d.file_password.is_empty();
-                        if ui.add_enabled(can, egui::Button::new("Open")).clicked()
-                            || (enter && can)
-                        {
+                        if enabled_button(ui, p, BtnKind::Primary, "Open", can) || (enter && can) {
                             do_open = true;
                         }
                     });
@@ -1824,18 +1838,18 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(what);
                         ui.horizontal(|ui| {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut d.dest_secret)
-                                    .margin(theme::TEXT_EDIT_MARGIN)
-                                    .id(egui::Id::unique(DEST_SECRET_ID))
-                                    .password(true)
-                                    .desired_width(260.0),
+                            let resp = field_secret_edit(
+                                ui,
+                                p,
+                                &mut d.dest_secret,
+                                "",
+                                260.0,
+                                egui::Id::unique(DEST_SECRET_ID),
                             );
-                            guard_secret_field(ui.ctx(), &resp);
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             let can = !busy && !d.dest_secret.is_empty();
-                            if ui.add_enabled(can, egui::Button::new("Unlock")).clicked()
+                            if enabled_button(ui, p, BtnKind::Primary, "Unlock", can)
                                 || (enter && can)
                             {
                                 do_unlock = true;
@@ -1971,22 +1985,18 @@ impl App {
                             }
                             ui.add_space(8.0);
                         }
-                        if theme::button(ui, p, BtnKind::Ghost, "Close").clicked() {
+                        if theme::button(ui, p, BtnKind::Default, "Close").clicked() {
                             close_clicked = true;
                         }
                         if d.report.is_none()
                             && view.block == Some(ImportBlock::MoltoNotUnlocked)
-                            && ui
-                                .add_enabled(!busy, egui::Button::new("Authenticate"))
-                                .clicked()
+                            && enabled_button(ui, p, BtnKind::Default, "Authenticate", !busy)
                         {
                             do_auth = true;
                         }
                         if d.report.is_none()
                             && view.block == Some(ImportBlock::KeyNotRead)
-                            && ui
-                                .add_enabled(!busy, egui::Button::new("Try again"))
-                                .clicked()
+                            && enabled_button(ui, p, BtnKind::Default, "Try again", !busy)
                         {
                             do_unlock = true;
                         }
@@ -2035,9 +2045,8 @@ impl App {
         // can't be closed from under its report.
         if d.running.is_some() {
             close_clicked = false;
-            open = true;
         }
-        d.settle_open(open, close_clicked);
+        d.settle_open(close_clicked);
         if !d.open {
             self.import_flow.dialog = None;
             clear_edit_undo(ctx, egui::Id::unique(FILE_PASSWORD_ID));
@@ -2344,23 +2353,17 @@ mod tests {
     }
 
     #[test]
-    fn import_dialog_close_button_wins_over_stale_open_copy() {
+    fn import_dialog_close_closes() {
+        // Close, [X] and Esc all arrive as `close_clicked`.
         let mut d = open_dialog();
-        d.settle_open(true, true);
-        assert_wiped(&d);
-    }
-
-    #[test]
-    fn import_dialog_x_closes() {
-        let mut d = open_dialog();
-        d.settle_open(false, false);
+        d.settle_open(true);
         assert_wiped(&d);
     }
 
     #[test]
     fn import_dialog_stays_open_without_a_close() {
         let mut d = open_dialog();
-        d.settle_open(true, false);
+        d.settle_open(false);
         assert!(d.open);
         assert_eq!(d.file_password, "hunter2");
         assert_eq!(d.dest_secret, "oathpw");
@@ -2369,12 +2372,12 @@ mod tests {
 
     #[test]
     fn import_dialog_every_close_route_wipes() {
-        // Close, [X], and close() as a finished Molto2 import uses it.
-        for route in 0..3 {
+        // Close (or [X] or Esc), and close() as a finished Molto2 import
+        // uses it.
+        for route in 0..2 {
             let mut d = open_dialog();
             match route {
-                0 => d.settle_open(true, true),
-                1 => d.settle_open(false, false),
+                0 => d.settle_open(true),
                 _ => d.close(),
             }
             assert_wiped(&d);
@@ -2444,11 +2447,7 @@ mod tests {
         // The decrypted entries arrive after Close: nothing reopens, and
         // the entries are dropped (their seeds wiped) with the result.
         let mut app = app_with_password_dialog();
-        app.import_flow
-            .dialog
-            .as_mut()
-            .unwrap()
-            .settle_open(true, true);
+        app.import_flow.dialog.as_mut().unwrap().settle_open(true);
         app.import_flow.dialog = None;
         let file = file_of(vec![entry("GitHub", HashAlg::Sha1, 30)]);
         apply(&mut app, 7, true, Read::Opened(Opened::Entries(file)));
@@ -2918,5 +2917,119 @@ mod tests {
             plan_row_line(&row(None, Verdict::Exists), solo),
             "GitHub \u{2014} exists: already on the key; left as is"
         );
+    }
+
+    /// The import dialog's File password has the show/hide eye, hidden
+    /// again once the dialog is closed and opened again.
+    #[test]
+    fn file_password_has_the_eye() {
+        use crate::key_usage_tests::{check_dialog_eye, chrome_frame};
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        check_dialog_eye(
+            &ctx,
+            "hunter2",
+            |events, open| {
+                if !open {
+                    app.import_flow.dialog = None;
+                } else if app.import_flow.dialog.is_none() {
+                    app = app_with_password_dialog();
+                }
+                chrome_frame(&ctx, events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.render_import(&ctx, &p);
+                })
+                .0
+            },
+            || egui::Id::unique(FILE_PASSWORD_ID),
+        );
+    }
+
+    /// The import dialog's OATH password has the show/hide eye, hidden
+    /// again once the dialog is closed and opened again.
+    #[test]
+    fn dest_secret_has_the_eye() {
+        use crate::key_usage_tests::{check_dialog_eye, chrome_frame};
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        // The dialog's destination, "a", is connected.
+        let mut app = App {
+            devices: vec![dev("a", &[Caps::OATH])],
+            ..Default::default()
+        };
+        check_dialog_eye(
+            &ctx,
+            "oathpw",
+            |events, open| {
+                if !open {
+                    app.import_flow.dialog = None;
+                } else if app.import_flow.dialog.is_none() {
+                    let mut d = open_dialog();
+                    d.open = true;
+                    d.report = None;
+                    d.dest_locked = true;
+                    app.import_flow.dialog = Some(d);
+                }
+                chrome_frame(&ctx, events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.render_import(&ctx, &p);
+                })
+                .0
+            },
+            || egui::Id::unique(DEST_SECRET_ID),
+        );
+    }
+
+    /// The import dialog's buttons are the app's themed buttons: "Open"
+    /// shows disabled while the password is empty and opens the file once
+    /// one is typed.
+    #[test]
+    fn open_is_a_themed_button_with_its_enable_rule() {
+        use crate::key_usage_tests::{chrome_frame, click_events};
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = app_with_password_dialog();
+        app.import_flow
+            .dialog
+            .as_mut()
+            .unwrap()
+            .file_password
+            .clear();
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            chrome_frame(&ctx, events, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_import(&ctx, &p);
+            })
+        };
+        let mut drawn = (Vec::new(), Vec::new());
+        for _ in 0..10 {
+            drawn = frame(&mut app, Vec::new());
+        }
+        let open = drawn
+            .0
+            .iter()
+            .find(|(t, _)| t == "Open")
+            .map(|(_, r)| *r)
+            .expect("Open drawn");
+        // The themed button is 32 points high, egui's own about 20; its
+        // filled rounded box is drawn around the label.
+        assert!(
+            drawn.1.iter().any(|s| matches!(s,
+                egui::Shape::Rect(r) if r.rect.contains_rect(open)
+                    && (r.rect.height() - theme::BUTTON_HEIGHT).abs() < 0.5)),
+            "Open is not a themed button"
+        );
+        for events in click_events(open.center()) {
+            frame(&mut app, events);
+        }
+        assert!(
+            app.import_flow.dialog.as_ref().unwrap().file.is_none(),
+            "a disabled Open did something"
+        );
+        assert!(app.import_flow.queue.is_empty());
     }
 }

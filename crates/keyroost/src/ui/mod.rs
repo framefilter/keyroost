@@ -20,6 +20,9 @@ pub mod theme;
 
 use theme::{f_bold, f_reg, Palette};
 
+/// The dim laid over the page behind a dialog or the help popover.
+pub const DIM: egui::Color32 = egui::Color32::from_black_alpha(97);
+
 /// Render the help popover for `topic` anchored under `anchor` (use the clicked
 /// "?" button's `response.rect.left_bottom()`), over a dimmed click-to-close
 /// backdrop. Returns true if the user dismissed it (click-away or Esc) — the
@@ -44,8 +47,7 @@ pub fn help_popover(ctx: &egui::Context, p: &Palette, topic: &str, anchor: egui:
         .fixed_pos(screen.min)
         .interactable(true)
         .show(ctx, |ui| {
-            ui.painter()
-                .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(97));
+            ui.painter().rect_filled(screen, 0.0, DIM);
             if ui.allocate_rect(screen, egui::Sense::click()).clicked() {
                 dismissed = true;
             }

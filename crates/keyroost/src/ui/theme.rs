@@ -849,8 +849,9 @@ pub enum DialogChoice {
     Cancel,
 }
 
-/// The button row every dialog ends with: the action first, then a Ghost
-/// Cancel with the same gap the PIV dialog uses. The action is a
+/// The button row every dialog ends with: the action first, then a Default
+/// Cancel (the kind every dialog's Cancel and Close use) with the same gap
+/// the PIV dialog uses. The action is a
 /// [`key_button`] when `enabled` (disabled with the "Waiting for" hover while
 /// `waiting` names a running job), else a [`button_disabled`]. Cancel stays
 /// enabled while a job waits.
@@ -874,7 +875,7 @@ pub fn dialog_buttons(
             button_disabled(ui, p, action);
         }
         ui.add_space(8.0);
-        if button(ui, p, BtnKind::Ghost, "Cancel").clicked() {
+        if button(ui, p, BtnKind::Default, "Cancel").clicked() {
             choice = DialogChoice::Cancel;
         }
     });
