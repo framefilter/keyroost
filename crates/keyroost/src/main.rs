@@ -24812,7 +24812,24 @@ impl App {
         // Esc closes an open calendar popup first, not the dialog around it.
         let mut closed =
             ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !ui::date::calendar_showing(ctx);
-        egui::Window::new(id)
+        // The page behind the dialog is dimmed like behind the help popover,
+        // and swallows clicks without closing the dialog. The dim is a
+        // Middle-order area shown before the window, so the window (also
+        // Middle, new or raised each frame) sits above it; popups, combo
+        // lists and calendars are Foreground and tooltips Tooltip, so they
+        // still show above both. A dialog opened later stacks above this
+        // one's dim for the same reason.
+        let screen = ctx.content_rect();
+        let dim = egui::Area::new(egui::Id::unique(("dialog_dim", id)))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.painter()
+                    .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(97));
+                ui.allocate_rect(screen, egui::Sense::click())
+            });
+        let window = egui::Window::new(id)
             .collapsible(false)
             .resizable(false)
             .title_bar(false)
@@ -24856,6 +24873,13 @@ impl App {
                 p.checkboxes_on_pop(ui);
                 body(ui);
             });
+        // A press on the dim raises the dim above its window; put the window
+        // back on top so the dialog stays usable.
+        if dim.inner.is_pointer_button_down_on() || dim.inner.clicked() {
+            if let Some(w) = window {
+                ctx.move_to_top(w.response.layer_id);
+            }
+        }
         (closed, help_resp)
     }
 
@@ -25038,140 +25062,96 @@ impl App {
                     keyroost_ctap::client_pin::permissions::AUTHENTICATOR_CONFIGURATION,
                 )
             });
-        // No built-in title bar, so handle Esc-to-dismiss ourselves.
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            cancel = true;
-        }
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .frame(egui::Frame {
-                inner_margin: egui::Margin::same(20),
-                corner_radius: egui::CornerRadius::same(13),
-                fill: p.pop,
-                stroke: egui::Stroke::new(1.0, p.line),
-                shadow: egui::epaint::Shadow {
-                    offset: [0, 12],
-                    blur: 40,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(115),
-                },
-                ..Default::default()
-            })
-            .show(ctx, |ui| {
-                ui.set_max_width(300.0);
-                p.checkboxes_on_pop(ui);
-                // Custom title at the button font size (the default window title
-                // bar is dropped via title_bar(false), so render our own).
-                self.adaptive_row(
-                    ui,
-                    |_, ui| {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .font(theme::f_sb(13.0))
-                                .color(p.txt),
-                        );
-                    },
-                    |_, ui| {
-                        let (xr, xresp) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                        let xcolor = if xresp.hovered() { p.txt } else { p.txt3 };
-                        paint_x_icon(ui, xr.center(), xcolor);
-                        if xresp.clicked() {
-                            cancel = true;
-                        }
-                    },
-                );
-                ui.add_space(12.0);
-                if irreversible {
-                    ui.label(
-                        egui::RichText::new(
-                            "This cannot be undone without a full reset of the key.",
-                        )
+        // The shared dialog chrome draws the title, the close X and the dim,
+        // and reports the X or Esc.
+        if Self::modal_window(ctx, p, "fido_advanced", title, 300.0, |ui| {
+            if irreversible {
+                ui.label(
+                    egui::RichText::new("This cannot be undone without a full reset of the key.")
                         .font(theme::f_reg(12.0))
                         .color(p.warn),
-                    );
-                    ui.add_space(12.0);
-                }
+                );
+                ui.add_space(12.0);
+            }
 
-                if action == AdvancedAction::SetMinPin {
-                    ui.horizontal(|ui| {
-                        ui.label("New minimum length");
-                        if let Some(d) = self.security_keys.advanced.as_mut() {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut d.min_pin_input)
-                                    .margin(theme::TEXT_EDIT_MARGIN)
-                                    .desired_width(64.0)
-                                    .hint_text("e.g. 6"),
-                            );
-                        }
-                    });
-                    ui.add_space(8.0);
-                    if let Some(d) = self.security_keys.advanced.as_mut() {
-                        ui.checkbox(&mut d.force_change, "Also force a PIN change now");
-                    }
-                    ui.add_space(12.0);
-                }
-
+            if action == AdvancedAction::SetMinPin {
                 ui.horizontal(|ui| {
-                    ui.label("Device PIN");
+                    ui.label("New minimum length");
                     if let Some(d) = self.security_keys.advanced.as_mut() {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut d.pin_input)
+                        ui.add(
+                            egui::TextEdit::singleline(&mut d.min_pin_input)
                                 .margin(theme::TEXT_EDIT_MARGIN)
-                                .password(true)
-                                .desired_width(160.0),
+                                .desired_width(64.0)
+                                .hint_text("e.g. 6"),
                         );
-                        guard_secret_field(ui.ctx(), &resp);
                     }
                 });
-                ui.add_space(16.0);
-
-                ui.horizontal(|ui| {
-                    let kind = if irreversible {
-                        BtnKind::Danger
-                    } else {
-                        BtnKind::Primary
-                    };
-                    if theme::key_button(ui, p, kind, "Apply", waiting.as_deref()).clicked() {
-                        apply = true;
-                    }
-                    ui.add_space(8.0);
-                    if finger
-                        && theme::key_button(
-                            ui,
-                            p,
-                            BtnKind::Default,
-                            "Touch fingerprint",
-                            waiting.as_deref(),
-                        )
-                        .clicked()
-                    {
-                        apply_finger = true;
-                    }
-                    if finger {
-                        ui.add_space(8.0);
-                    }
-                    if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
-                        cancel = true;
-                    }
-                });
-                if finger {
-                    ui.add_space(10.0);
-                    vault_pane::fingerprint_experimental_note(ui, p);
+                ui.add_space(8.0);
+                if let Some(d) = self.security_keys.advanced.as_mut() {
+                    ui.checkbox(&mut d.force_change, "Also force a PIN change now");
                 }
+                ui.add_space(12.0);
+            }
 
-                if let Some(err) = &self.security_keys.error {
-                    ui.add_space(10.0);
-                    ui.label(
-                        egui::RichText::new(err)
-                            .font(theme::f_reg(12.0))
-                            .color(p.err),
+            ui.horizontal(|ui| {
+                ui.label("Device PIN");
+                if let Some(d) = self.security_keys.advanced.as_mut() {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut d.pin_input)
+                            .margin(theme::TEXT_EDIT_MARGIN)
+                            .password(true)
+                            .desired_width(160.0),
                     );
+                    guard_secret_field(ui.ctx(), &resp);
                 }
             });
+            ui.add_space(16.0);
+
+            ui.horizontal(|ui| {
+                let kind = if irreversible {
+                    BtnKind::Danger
+                } else {
+                    BtnKind::Primary
+                };
+                if theme::key_button(ui, p, kind, "Apply", waiting.as_deref()).clicked() {
+                    apply = true;
+                }
+                ui.add_space(8.0);
+                if finger
+                    && theme::key_button(
+                        ui,
+                        p,
+                        BtnKind::Default,
+                        "Touch fingerprint",
+                        waiting.as_deref(),
+                    )
+                    .clicked()
+                {
+                    apply_finger = true;
+                }
+                if finger {
+                    ui.add_space(8.0);
+                }
+                if theme::button(ui, p, BtnKind::Default, "Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+            if finger {
+                ui.add_space(10.0);
+                vault_pane::fingerprint_experimental_note(ui, p);
+            }
+
+            if let Some(err) = &self.security_keys.error {
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(theme::f_reg(12.0))
+                        .color(p.err),
+                );
+            }
+        }) {
+            cancel = true;
+        }
 
         if apply {
             self.run_advanced_action();
@@ -42662,6 +42642,187 @@ mod key_usage_tests {
                 KeyAlg::EccP256
             ),
             ext(K::EMPTY, false)
+        );
+    }
+
+    /// One headless frame at 800x600 of `ui`, with `events`; returns every
+    /// text drawn (with where) and every shape of the frame.
+    fn chrome_frame(
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+        ui: impl FnMut(&mut egui::Ui),
+    ) -> (Vec<(String, egui::Rect)>, Vec<egui::Shape>) {
+        use crate::tests::TestFrame as _;
+        fn walk(
+            shape: &egui::Shape,
+            texts: &mut Vec<(String, egui::Rect)>,
+            all: &mut Vec<egui::Shape>,
+        ) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), shape.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts, all)),
+                _ => {}
+            }
+            all.push(shape.clone());
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            // A twentieth of a second per frame: fade-ins finish after a few
+            // frames, while a click still lands within its time limit.
+            time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.test_frame(input, ui);
+        let (mut texts, mut all) = (Vec::new(), Vec::new());
+        for clipped in output.shapes {
+            walk(&clipped.shape, &mut texts, &mut all);
+        }
+        (texts, all)
+    }
+
+    /// A pointer move, press and release at `pos`, as three event lists.
+    fn click_events(pos: egui::Pos2) -> [Vec<egui::Event>; 3] {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        [
+            vec![egui::Event::PointerMoved(pos)],
+            vec![button(true)],
+            vec![button(false)],
+        ]
+    }
+
+    /// A dialog dims the page behind it, and a click on the dim neither
+    /// closes the dialog nor reaches the page; the dialog stays above its dim.
+    #[test]
+    fn modal_dims_the_page_and_swallows_page_clicks() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let page_pos = egui::pos2(60.0, 40.0);
+        let mut page_clicked = false;
+        let mut closed = false;
+        let mut frame = |ctx: &egui::Context, events: Vec<egui::Event>| {
+            chrome_frame(ctx, events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let rect = egui::Rect::from_min_size(page_pos, egui::vec2(80.0, 24.0));
+                    if ui.put(rect, egui::Button::new("Page")).clicked() {
+                        page_clicked = true;
+                    }
+                });
+                let ctx = ui.ctx().clone();
+                closed |= App::modal_window(&ctx, &p, "dim_test", "Title", 300.0, |ui| {
+                    ui.label("Body");
+                });
+            })
+        };
+        // The first frame lays the areas out (egui draws them from the second).
+        // Some frames let the areas' fade-in finish.
+        for _ in 0..10 {
+            frame(&ctx, Vec::new());
+        }
+        let (_, shapes) = frame(&ctx, Vec::new());
+        let dim = egui::Color32::from_black_alpha(97);
+        let screen = ctx.content_rect();
+        assert!(
+            shapes.iter().any(|s| matches!(s,
+                egui::Shape::Rect(r) if r.fill == dim && r.rect == screen)),
+            "a full-screen dim is drawn"
+        );
+        for events in click_events(page_pos + egui::vec2(10.0, 10.0)) {
+            frame(&ctx, events);
+        }
+        assert!(!page_clicked, "the page behind the dim got the click");
+        assert!(!closed, "a click on the dim closed the dialog");
+        // The dialog is still the top layer at its own center.
+        let top = ctx
+            .memory(|m| m.layer_id_at(screen.center()))
+            .expect("a layer at the center");
+        assert_eq!(top.order, egui::Order::Middle);
+        assert_ne!(
+            top.id,
+            egui::Id::unique(("dialog_dim", "dim_test")),
+            "the dim rose above its dialog"
+        );
+        // A popup opened from inside (a Foreground layer, as popovers, combo
+        // lists and calendars are) sits above both dialog and dim.
+        let popup = egui::Id::unique("popup_test");
+        for _ in 0..3 {
+            chrome_frame(&ctx, Vec::new(), |ui| {
+                let ctx = ui.ctx().clone();
+                App::modal_window(&ctx, &p, "dim_test", "Title", 300.0, |_| {});
+                egui::Area::new(popup)
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(screen.center())
+                    .show(&ctx, |ui| {
+                        ui.label("Popup");
+                    });
+            });
+        }
+        let top = ctx
+            .memory(|m| m.layer_id_at(screen.center() + egui::vec2(2.0, 2.0)))
+            .expect("a layer at the popup");
+        assert_eq!(top.id, popup);
+    }
+
+    /// The shared button row: the action first, Cancel right of it; the
+    /// action only acts when enabled.
+    #[test]
+    fn dialog_buttons_put_the_action_first_and_report_the_choice() {
+        use theme::DialogChoice;
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let choice = std::cell::Cell::new(DialogChoice::None);
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, enabled: bool| {
+            chrome_frame(ctx, events, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let c = theme::dialog_buttons(ui, &p, "Save", BtnKind::Primary, enabled, None);
+                    if c != DialogChoice::None {
+                        choice.set(c);
+                    }
+                });
+            })
+            .0
+        };
+        let texts = frame(&ctx, Vec::new(), true);
+        let texts = {
+            let _ = texts;
+            frame(&ctx, Vec::new(), true)
+        };
+        let rect = |name: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == name)
+                .map(|(_, r)| *r)
+                .unwrap_or_else(|| panic!("{name} drawn: {texts:?}"))
+        };
+        let (save, cancel) = (rect("Save"), rect("Cancel"));
+        assert!(save.left() < cancel.left(), "{save:?} {cancel:?}");
+        for events in click_events(cancel.center()) {
+            frame(&ctx, events, true);
+        }
+        assert_eq!(choice.replace(DialogChoice::None), DialogChoice::Cancel);
+        for events in click_events(save.center()) {
+            frame(&ctx, events, true);
+        }
+        assert_eq!(choice.replace(DialogChoice::None), DialogChoice::Act);
+        for events in click_events(save.center()) {
+            frame(&ctx, events, false);
+        }
+        assert_eq!(
+            choice.get(),
+            DialogChoice::None,
+            "a disabled action does nothing"
         );
     }
 }

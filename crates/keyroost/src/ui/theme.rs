@@ -839,6 +839,50 @@ pub fn clamp_zoom(factor: f32) -> f32 {
     factor.clamp(ZOOM_MIN, ZOOM_MAX)
 }
 
+/// What a dialog's button row reported this frame.
+// Unused until the dialogs move onto the shared row.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialogChoice {
+    None,
+    /// The action button was clicked.
+    Act,
+    /// Cancel was clicked.
+    Cancel,
+}
+
+/// The button row every dialog ends with: the action first, then a Ghost
+/// Cancel with the same gap the PIV dialog uses. The action is a
+/// [`key_button`] when `enabled` (disabled with the "Waiting for" hover while
+/// `waiting` names a running job), else a [`button_disabled`]. Cancel stays
+/// enabled while a job waits.
+// Unused until the dialogs move onto the shared row.
+#[allow(dead_code)]
+pub fn dialog_buttons(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    action: &str,
+    kind: BtnKind,
+    enabled: bool,
+    waiting: Option<&str>,
+) -> DialogChoice {
+    let mut choice = DialogChoice::None;
+    ui.horizontal(|ui| {
+        if enabled {
+            if key_button(ui, p, kind, action, waiting).clicked() {
+                choice = DialogChoice::Act;
+            }
+        } else {
+            button_disabled(ui, p, action);
+        }
+        ui.add_space(8.0);
+        if button(ui, p, BtnKind::Ghost, "Cancel").clicked() {
+            choice = DialogChoice::Cancel;
+        }
+    });
+    choice
+}
+
 #[cfg(test)]
 mod zoom_tests {
     use super::*;
