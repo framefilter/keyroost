@@ -6,4 +6,4 @@
   over the account name. In very wide windows the page stays one centered
   column, the Molto2 view included. Field labels line up on the left, the
   key's details at the top of the Overview start their values in one
-  column, and the Overview's cards are evenly spaced. ([#NNN])
+  column, and the Overview's cards are evenly spaced. ([#312])
