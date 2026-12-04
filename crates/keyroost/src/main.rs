@@ -20141,26 +20141,18 @@ impl App {
         mut right: impl FnMut(&mut Self, &mut egui::Ui),
     ) {
         let room = ui.available_rect_before_wrap();
-        let mut measure =
-            |app: &mut Self, salt: &str, add: &mut dyn FnMut(&mut Self, &mut egui::Ui)| {
-                let mut m = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt(("adaptive-row-measure", salt))
-                        .max_rect(room)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center))
-                        .invisible()
-                        .sizing_pass(),
-                );
-                m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                add(app, &mut m);
-                m.min_rect().width()
-            };
-        let left_w = measure(self, "left", &mut left);
-        let right_w = measure(self, "right", &mut right);
+        // Measured in left-to-right with the top aligned, so the height is the
+        // group's own and not the room's.
+        let layout = egui::Layout::left_to_right(egui::Align::Min);
+        let left_w = theme::measure_group(ui, room, "left", layout, |m| left(self, m)).x;
+        let right_size = theme::measure_group(ui, room, "right", layout, |m| right(self, m));
+        let right_w = right_size.x;
         let gap = 12.0 + 2.0 * ui.spacing().item_spacing.x;
         if left_w + gap + right_w <= room.width() {
             ui.horizontal(|ui| {
-                ui.set_min_height(theme::BUTTON_HEIGHT);
+                // Tall as the group (a row of buttons is 32; a bare heading
+                // with an empty or small group stays as high as its text).
+                ui.set_min_height(right_size.y);
                 left(self, ui);
                 // Start the group where it ends flush with the right edge. Read
                 // from where `left` really ended (a nested row or a trailing
@@ -22253,6 +22245,14 @@ impl App {
     /// Overview tab: one summary card per capability, each with a `Manage →` jump.
     /// Scrolling comes from the shared capability-pane scroller in `central`.
     fn overview(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
+        /// The 14-point gap before a card, unless the card above already added
+        /// it (`gapped`). Afterwards the card drawn adds none of its own.
+        fn card_gap(ui: &mut egui::Ui, gapped: &mut bool) {
+            if !*gapped {
+                ui.add_space(14.0);
+            }
+            *gapped = false;
+        }
         let waiting = self.waiting_for().map(str::to_owned);
         // Once per frame: on Windows it enumerates HID devices.
         let non_admin = self.fido_non_admin();
@@ -22485,9 +22485,7 @@ impl App {
                 gapped = false;
             }
             if dev.caps.has(Caps::OTP) {
-                if !gapped {
-                    ui.add_space(14.0);
-                }
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "On-device OTP", "otp") {
                         self.cap_tab = CapTab::Otp;
@@ -22529,9 +22527,7 @@ impl App {
                 gapped = false;
             }
             if dev.caps.has(Caps::FEITIAN_OTP) {
-                if !gapped {
-                    ui.add_space(14.0);
-                }
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     if self.card_head(ui, p, "Feitian OTP", "feitian") {
                         self.cap_tab = CapTab::Ftotp;
@@ -22567,7 +22563,7 @@ impl App {
                 });
             }
             if let Some(line) = no_reader_line(dev, self.pending_scans) {
-                ui.add_space(14.0);
+                card_gap(ui, &mut gapped);
                 theme::card_frame(p).show(ui, |ui| {
                     head_row(ui, p, "Smart cards", theme::f_sb(14.5), None, |_| {});
                     ui.add_space(8.0);
@@ -22584,7 +22580,7 @@ impl App {
             if dev.kind == DeviceKind::Key {
                 let plan = keyroost_resolve::factory_reset_plan_for(dev);
                 if !plan.is_empty() {
-                    ui.add_space(14.0);
+                    card_gap(ui, &mut gapped);
                     let mut arm = false;
                     theme::card_frame(p)
                         .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
@@ -29287,8 +29283,8 @@ impl App {
                     |app, ui| {
                         // `mgmt_key_unsupported` (computed above, alongside
                         // `mgmt_alg_unverified`) is the same `Unsupported`-only
-                        // gate the "Change management key…" button above
-                        // already uses, so button, combo, and the
+                        // gate the "Change management key…" button after
+                        // the dropdown uses, so button, combo, and the
                         // per-algorithm warning all dim/suppress together.
                         ui.add_enabled_ui(!mgmt_key_unsupported, |ui| {
                             piv_mgmtalg_combo(
@@ -29966,7 +29962,8 @@ impl App {
                     // Same 96px label column `text_field` uses for the "Name" row
                     // above, so this label lines up with it and the fields below
                     // start at the same x.
-                    fixed_label(ui,
+                    fixed_label(
+                        ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Valid for")
@@ -30006,7 +30003,8 @@ impl App {
                 ui.horizontal(|ui| {
                     // Same 96px label column as the rows above, so the combo's
                     // left edge lines up with the years field.
-                    fixed_label(ui,
+                    fixed_label(
+                        ui,
                         [96.0, 22.0],
                         egui::Label::new(
                             egui::RichText::new("Key usage")
@@ -30862,7 +30860,8 @@ impl App {
                     });
                     ui.add_space(10.0);
                     ui.horizontal_wrapped(|ui| {
-                        fixed_label(ui,
+                        fixed_label(
+                            ui,
                             [104.0, 22.0],
                             egui::Label::new(egui::RichText::new("Customer key").font(theme::f_reg(13.0)).color(p.txt2)),
                         );
@@ -31900,9 +31899,10 @@ mod tests {
     }
 
     /// Run `adaptive_row` with buttons "A", "B", "C" (added in reading order)
-    /// in a panel `width` wide. Returns the panel's right edge and each
-    /// button's rect from the frame that was drawn.
-    fn adaptive_row_rects(width: f32) -> (f32, Vec<(String, egui::Rect)>) {
+    /// in a panel `width` wide; `with_field` puts a text field on the left
+    /// instead of a title. Returns the panel's right edge and each button's
+    /// rect from the frame that was drawn.
+    fn adaptive_row_rects(width: f32, with_field: bool) -> (f32, Vec<(String, egui::Rect)>) {
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
@@ -31926,7 +31926,7 @@ mod tests {
                         app.adaptive_row(
                             ui,
                             |_, ui| {
-                                if width == 801.0 {
+                                if with_field {
                                     let mut b = String::new();
                                     text_field(ui, &palette, "From file", &mut b, "h", 240.0);
                                 } else {
@@ -31955,7 +31955,7 @@ mod tests {
 
     #[test]
     fn adaptive_row_wraps_in_reading_order() {
-        let (_, r) = adaptive_row_rects(100.0);
+        let (_, r) = adaptive_row_rects(100.0, false);
         let (a, b, c) = (r[0].1, r[1].1, r[2].1);
         assert_eq!(r[0].0, "A");
         // Reading order: top to bottom, then left to right.
@@ -31969,11 +31969,11 @@ mod tests {
 
     #[test]
     fn adaptive_row_keeps_one_line_right_aligned_in_order() {
-        let (e2, r2) = adaptive_row_rects(801.0);
+        let (e2, r2) = adaptive_row_rects(801.0, true);
         // A left side ending in a nested row plus a trailing space (a text
         // field) must not push the group off the right edge either.
         assert!((r2[2].1.max.x - e2).abs() < 1.0, "flush right with a field");
-        let (edge, r) = adaptive_row_rects(800.0);
+        let (edge, r) = adaptive_row_rects(800.0, false);
         let (a, b, c) = (r[0].1, r[1].1, r[2].1);
         assert!((a.min.y - c.min.y).abs() < 1.0, "one line: {a:?} {c:?}");
         assert!(a.max.x <= b.min.x && b.max.x <= c.min.x, "A, B, C in order");
@@ -31982,6 +31982,179 @@ mod tests {
             "flush right: {} vs {edge}",
             c.max.x
         );
+    }
+
+    #[test]
+    fn adaptive_row_with_an_empty_right_group_is_not_button_high() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut app = App::default();
+        let mut height = 0.0;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        let top = ui.cursor().top();
+                        app.adaptive_row(ui, |_, ui| drop(ui.label("DEVICES")), |_, _| {});
+                        height = ui.cursor().top() - top;
+                    });
+            });
+        }
+        assert!(
+            height < theme::BUTTON_HEIGHT - 4.0,
+            "heading row is {height} high"
+        );
+    }
+
+    /// Run `theme::split_row` (title on the left; buttons "A", "B", "C" in
+    /// reading order on the right) in a panel `width` wide. Returns the
+    /// panel's right edge, the buttons' rects and the title's rect.
+    fn split_row_rects(width: f32) -> (f32, Vec<egui::Rect>, egui::Rect) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut right_edge = 0.0;
+        let mut buttons = Vec::new();
+        let mut title = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let recorded = std::cell::RefCell::new(Vec::new());
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        right_edge = ui.max_rect().right();
+                        theme::split_row(
+                            ui,
+                            |ui| {
+                                title = ui
+                                    .label("A rather long row title that has to give way to the buttons")
+                                    .rect;
+                            },
+                            |ui| {
+                                for (i, label) in ["A", "B", "C"].into_iter().enumerate() {
+                                    if i > 0 {
+                                        ui.add_space(6.0);
+                                    }
+                                    let r = theme::button(ui, &palette, BtnKind::Default, label);
+                                    recorded.borrow_mut().push(r.rect);
+                                }
+                            },
+                        );
+                    });
+            });
+            let all = recorded.into_inner();
+            buttons = all[all.len() - 3..].to_vec();
+        }
+        (right_edge, buttons, title)
+    }
+
+    #[test]
+    fn split_row_keeps_group_in_reading_order_flush_right_and_truncates_left() {
+        let (edge, b, title) = split_row_rects(300.0);
+        assert!(
+            (b[0].min.y - b[2].min.y).abs() < 1.0,
+            "one line: {:?} {:?}",
+            b[0],
+            b[2]
+        );
+        assert!(
+            b[0].max.x <= b[1].min.x && b[1].max.x <= b[2].min.x,
+            "A, B, C in order"
+        );
+        assert!(
+            (b[2].max.x - edge).abs() < 1.0,
+            "flush right: {} vs {edge}",
+            b[2].max.x
+        );
+        assert!(
+            title.max.x <= b[0].min.x,
+            "title stops before the group: {title:?}"
+        );
+        let (_, _, wide_title) = split_row_rects(900.0);
+        assert!(title.width() < wide_title.width(), "the title gives way");
+    }
+
+    /// Hover `pos` for a few frames with a disabled button (and its
+    /// disabled-hover tooltip) in the right group of an `adaptive_row`.
+    /// Returns whether a tooltip layer was shown, and the disabled button's
+    /// and the title's rects.
+    fn adaptive_row_tooltip_at(over_button: bool) -> (bool, egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx.all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 0.0;
+            s.interaction.show_tooltips_only_when_still = false;
+        });
+        let mut app = App::default();
+        let (mut button, mut title) = (egui::Rect::NOTHING, egui::Rect::NOTHING);
+        let mut shown = false;
+        let mut pos = egui::pos2(5.0, 5.0);
+        for frame in 0..6 {
+            let mut events = Vec::new();
+            if frame > 0 {
+                events.push(egui::Event::PointerMoved(pos));
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 400.0),
+                )),
+                time: Some(f64::from(frame) * 0.1),
+                events,
+                ..Default::default()
+            };
+            ctx.test_frame(input, |ui| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        app.adaptive_row(
+                            ui,
+                            |_, ui| {
+                                title = ui.label("Management key").rect;
+                            },
+                            |_, ui| {
+                                button = ui
+                                    .add_enabled(false, egui::Button::new("Change"))
+                                    .on_disabled_hover_text("not compatible")
+                                    .rect;
+                            },
+                        );
+                    });
+            });
+            pos = if over_button {
+                button.center()
+            } else {
+                title.center()
+            };
+            shown = ctx.memory(|m| m.layer_ids().any(|l| l.order == egui::Order::Tooltip));
+        }
+        (shown, button, title)
+    }
+
+    #[test]
+    fn a_hint_on_a_disabled_button_shows_over_it_but_not_over_the_row_title() {
+        let (over_button, button, title) = adaptive_row_tooltip_at(true);
+        assert!(
+            over_button,
+            "the hint shows over the disabled button ({button:?})"
+        );
+        let (over_title, _, _) = adaptive_row_tooltip_at(false);
+        assert!(!over_title, "no hint over the row title ({title:?})");
     }
 
     /// A drag across a selectable label, as separate frames: press at the

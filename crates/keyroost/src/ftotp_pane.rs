@@ -884,12 +884,38 @@ impl App {
                         );
                     },
                     |ui| {
-                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
-                            delete = Some((row.slot, row.stored.clone()));
-                        }
-                        ui.add_space(8.0);
+                        // Reading order, left to right (the visible order is
+                        // the same as the old right-to-left group).
                         match &row.code {
                             Some(code) => {
+                                // A TOTP code shows the same countdown ring
+                                // and seconds as the other code panes.
+                                let totp = (!row.hotp)
+                                    .then(|| theme::totp_window(u64::from(row.period.max(1))));
+                                let code_color = match totp {
+                                    Some((secs, _)) if secs <= 5 => p.warn,
+                                    _ => p.txt,
+                                };
+                                if let Some((secs, pct)) = totp {
+                                    let ring_color = if secs <= 5 { p.warn } else { p.accent };
+                                    ui.label(
+                                        egui::RichText::new(format!("{secs}s"))
+                                            .font(theme::f_reg(11.0))
+                                            .color(p.txt3),
+                                    );
+                                    ui.add_space(6.0);
+                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
+                                    ui.add_space(8.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(code)
+                                        .font(theme::f_mono(16.0))
+                                        .color(code_color),
+                                );
+                                ui.add_space(8.0);
+                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
+                                    copy = Some(code.clone());
+                                }
                                 // An HOTP code is used once: offer the next.
                                 if row.hotp
                                     && theme::key_button(
@@ -903,34 +929,6 @@ impl App {
                                     .clicked()
                                 {
                                     read = Some((row.slot, row.stored.clone()));
-                                }
-                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                    copy = Some(code.clone());
-                                }
-                                ui.add_space(8.0);
-                                // A TOTP code shows the same countdown ring
-                                // and seconds as the other code panes.
-                                let totp = (!row.hotp)
-                                    .then(|| theme::totp_window(u64::from(row.period.max(1))));
-                                let code_color = match totp {
-                                    Some((secs, _)) if secs <= 5 => p.warn,
-                                    _ => p.txt,
-                                };
-                                ui.label(
-                                    egui::RichText::new(code)
-                                        .font(theme::f_mono(16.0))
-                                        .color(code_color),
-                                );
-                                if let Some((secs, pct)) = totp {
-                                    let ring_color = if secs <= 5 { p.warn } else { p.accent };
-                                    ui.add_space(8.0);
-                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(format!("{secs}s"))
-                                            .font(theme::f_reg(11.0))
-                                            .color(p.txt3),
-                                    );
                                 }
                             }
                             None => {
@@ -947,6 +945,10 @@ impl App {
                                     read = Some((row.slot, row.stored.clone()));
                                 }
                             }
+                        }
+                        ui.add_space(8.0);
+                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
+                            delete = Some((row.slot, row.stored.clone()));
                         }
                     },
                 );

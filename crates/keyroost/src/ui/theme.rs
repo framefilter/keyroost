@@ -709,29 +709,63 @@ pub fn segmented(
     clicked
 }
 
+/// Size a group of controls without drawing it or letting the pointer reach
+/// it: runs `add` once in an invisible sizing pass laid out by `layout` inside
+/// `room` and returns the space it took.
+///
+/// The measuring copy is a disabled UI, and egui shows a disabled widget's
+/// `on_disabled_hover_text` whenever the pointer is over its rect in the
+/// widget's layer. The copy sits at the room's left edge, over whatever the row
+/// shows there, so it lives in its own layer that no area ever registers: the
+/// pointer is never "in" that layer and no tooltip opens. `add` runs on a
+/// throwaway copy, so it must only record clicks.
+pub fn measure_group(
+    ui: &mut egui::Ui,
+    room: egui::Rect,
+    salt: &str,
+    layout: egui::Layout,
+    add: impl FnOnce(&mut egui::Ui),
+) -> egui::Vec2 {
+    let mut m = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(("measure-group", salt))
+            .layer_id(egui::LayerId::new(
+                egui::Order::Background,
+                egui::Id::unique("keyroost-measure-layer"),
+            ))
+            .max_rect(room)
+            .layout(layout)
+            .invisible()
+            .sizing_pass(),
+    );
+    m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    add(&mut m);
+    m.min_rect().size()
+}
+
 /// One list row: a name block on the left and a right-aligned group of
 /// controls (code, countdown, buttons). The group is measured first and keeps
 /// every part on one line; the name block gets only the width left over and
 /// truncates (its labels show the full text on hover) instead of running under
-/// the group at large text sizes. `right` runs twice (measure, then draw), so
-/// it must only record clicks.
+/// the group at large text sizes.
+///
+/// `right` adds its controls in reading order (left to right), as in
+/// `App::adaptive_row`; the group is placed flush right using its measured
+/// width. It runs twice (measure, then draw), so it must only record clicks.
 pub fn split_row(
     ui: &mut egui::Ui,
     left: impl FnOnce(&mut egui::Ui),
     mut right: impl FnMut(&mut egui::Ui),
 ) {
     let room = ui.available_rect_before_wrap();
-    let mut m = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt("split-row-measure")
-            .max_rect(room)
-            .layout(egui::Layout::right_to_left(egui::Align::Center))
-            .invisible()
-            .sizing_pass(),
-    );
-    m.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-    right(&mut m);
-    let right_w = m.min_rect().width();
+    let right_w = measure_group(
+        ui,
+        room,
+        "split-row",
+        egui::Layout::left_to_right(egui::Align::Min),
+        &mut right,
+    )
+    .x;
     let left_w = (room.width() - right_w - 2.0 * ui.spacing().item_spacing.x).max(0.0);
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
@@ -739,8 +773,11 @@ pub fn split_row(
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             left(ui);
         });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+            // Flush right: start where the group ends at the room's edge.
+            let start = ui.cursor().left();
+            ui.add_space((room.right() - right_w - start).max(0.0));
             right(ui);
         });
     });

@@ -1590,33 +1590,31 @@ impl App {
                 // "+ Add entry" is dropped entirely on a key that told us it has
                 // no on-device OTP function — there is nothing to add it to.
                 // Refresh stays, so the read can be retried.
-                if app.otp.totp_supported != Some(false)
-                    && theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked()
-                {
-                    if let Some(id) = app.selected_device.clone() {
-                        app.import_pick_file(crate::import_flow::Origin::View(
-                            crate::import_flow::DestKey {
-                                device: id,
-                                store: crate::import_flow::StoreKind::Token2Otp,
-                            },
-                        ));
+                if app.otp.totp_supported != Some(false) {
+                    if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked() {
+                        if let Some(id) = app.selected_device.clone() {
+                            app.import_pick_file(crate::import_flow::Origin::View(
+                                crate::import_flow::DestKey {
+                                    device: id,
+                                    store: crate::import_flow::StoreKind::Token2Otp,
+                                },
+                            ));
+                        }
                     }
+                    ui.add_space(6.0);
+                    if theme::button(ui, p, BtnKind::Primary, "+ Add entry").clicked() {
+                        // OtpAddDialog has a Drop impl (wipes the typed seed), so
+                        // `..Default` struct-update isn't allowed; build via default()
+                        // then flip `open`.
+                        let mut dlg = OtpAddDialog::default();
+                        dlg.open = true;
+                        app.otp.add = dlg;
+                        // A reopened dialog must default to masked, regardless of a
+                        // reveal toggle left set from a prior entry.
+                        app.secret_reveal.insert("otp-add-secret", false);
+                    }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
-                if app.otp.totp_supported != Some(false)
-                    && theme::button(ui, p, BtnKind::Primary, "+ Add entry").clicked()
-                {
-                    // OtpAddDialog has a Drop impl (wipes the typed seed), so
-                    // `..Default` struct-update isn't allowed; build via default()
-                    // then flip `open`.
-                    let mut dlg = OtpAddDialog::default();
-                    dlg.open = true;
-                    app.otp.add = dlg;
-                    // A reopened dialog must default to masked, regardless of a
-                    // reveal toggle left set from a prior entry.
-                    app.secret_reveal.insert("otp-add-secret", false);
-                }
-                ui.add_space(6.0);
 
                 // Secondary actions live in an overflow menu so the header row
                 // doesn't crowd: HID-HOTP configure, the interface toggle, and the
@@ -2006,16 +2004,11 @@ impl App {
                         );
                     },
                     |ui| {
-                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
-                            delete = Some((row.app_name.clone(), row.account_name.clone()));
-                        }
-                        ui.add_space(8.0);
+                        // Reading order, left to right (the visible order is
+                        // the same as the old right-to-left group).
+                        let rkey = (row.app_name.clone(), row.account_name.clone());
                         match &row.code {
                             Some(code) => {
-                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                    copy = Some(code.clone());
-                                }
-                                ui.add_space(8.0);
                                 let is_totp = row.type_str.eq_ignore_ascii_case("TOTP");
                                 // TOTP codes are time-based: show the same live
                                 // countdown ring + seconds the OATH pane uses, so
@@ -2033,38 +2026,41 @@ impl App {
                                     Some((secs, _)) if secs <= 5 => p.warn,
                                     _ => p.txt,
                                 };
-                                ui.label(
-                                    egui::RichText::new(code)
-                                        .font(theme::f_mono(16.0))
-                                        .color(code_color),
-                                );
                                 if let Some((secs, pct)) = totp {
                                     let ring_color = if secs <= 5 { p.warn } else { p.accent };
-                                    ui.add_space(8.0);
-                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
-                                    ui.add_space(6.0);
                                     ui.label(
                                         egui::RichText::new(format!("{secs}s"))
                                             .font(theme::f_reg(11.0))
                                             .color(p.txt3),
                                     );
+                                    ui.add_space(6.0);
+                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
+                                    ui.add_space(8.0);
+                                }
+                                ui.label(
+                                    egui::RichText::new(code)
+                                        .font(theme::f_mono(16.0))
+                                        .color(code_color),
+                                );
+                                ui.add_space(8.0);
+                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
+                                    copy = Some(code.clone());
                                 }
                             }
                             None => {
-                                let rkey = (row.app_name.clone(), row.account_name.clone());
                                 if let Some(code) = touch_codes.get(&rkey) {
                                     // Already read on touch this session — show it
                                     // (TOTP touch entries still have a window, but
                                     // the device gives no countdown for them here).
-                                    if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                        copy = Some(code.clone());
-                                    }
-                                    ui.add_space(8.0);
                                     ui.label(
                                         egui::RichText::new(code)
                                             .font(theme::f_mono(16.0))
                                             .color(p.txt),
                                     );
+                                    ui.add_space(8.0);
+                                    if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
+                                        copy = Some(code.clone());
+                                    }
                                 } else if row.button_required {
                                     if theme::key_button(
                                         ui,
@@ -2086,6 +2082,10 @@ impl App {
                                     );
                                 }
                             }
+                        }
+                        ui.add_space(8.0);
+                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
+                            delete = Some((row.app_name.clone(), row.account_name.clone()));
                         }
                     },
                 );
