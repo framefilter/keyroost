@@ -33,8 +33,8 @@ p384 = "0.14"
 ed25519-dalek = "3"
 x25519-dalek = "3"
 # Checks that an RSA key's parts agree before it can reach a card
-# (`PrivateKey::from_components` validates them). No features: neither the
-# key encodings nor the RNG are needed for that.
+# (`PrivateKey::from_components_with_wide_primes` validates them). No
+# features: neither the key encodings nor the RNG are needed for that.
 rsa = { version = "0.10", default-features = false }
 zeroize = "1"
 keyroost-oath = { path = "../keyroost-oath", version = "0.17.0" }

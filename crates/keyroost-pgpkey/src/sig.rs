@@ -67,16 +67,13 @@ impl Signer for HostSigner<'_> {
     fn sign_digest(&mut self, hash: Hash, digest: &[u8]) -> Result<Vec<Vec<u8>>> {
         match &self.0.material {
             Material::Rsa { n, e, d, p, q, .. } => {
-                use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey};
-                let b = BoxedUint::from_be_slice_vartime;
-                // Wide primes: any valid two-prime key signs, balanced or not.
-                let key = PrivateKey::from_components_with_wide_primes(
-                    b(n),
-                    b(e),
-                    b(d),
-                    vec![b(p), b(q)],
-                )
-                .map_err(crypto)?;
+                use crate::keys::{rsa_private_key, rsa_secret};
+                use rsa::Pkcs1v15Sign;
+                let secret =
+                    |x: &[u8]| rsa_secret(x, n).ok_or(Error::Malformed("RSA key part too long"));
+                let (d, p, q) = (secret(d)?, secret(p)?, secret(q)?);
+                // Any key `rsa` 0.9 took signs: unbalanced primes, d ≥ n.
+                let key = rsa_private_key(n, e, &d, &p, &q).map_err(crypto)?;
                 // The hash types come from `rsa`'s own `sha2` re-export, whose
                 // `oid` feature `Pkcs1v15Sign::new` needs.
                 let scheme = match hash {
@@ -549,6 +546,16 @@ mod tests {
             created: 1_700_000_000,
         };
         check_self_cert_by(&primary, "unbalanced RSA");
+    }
+
+    /// Host signing with an RSA key whose private exponent is d ≥ n.
+    #[test]
+    fn self_cert_rsa_private_exponent_above_the_modulus() {
+        let primary = KeyPart {
+            material: crate::keys::unbalanced::big_d_material(),
+            created: 1_700_000_000,
+        };
+        check_self_cert_by(&primary, "RSA with d ≥ n");
     }
 
     #[test]

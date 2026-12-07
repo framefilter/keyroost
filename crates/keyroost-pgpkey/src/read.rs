@@ -889,13 +889,25 @@ mod tests {
 
     /// A backup of an RSA key whose primes are unbalanced exports, restores
     /// (each secret key is checked against its public part) and takes an
-    /// expiry change signed with it on the host.
+    /// expiry change signed with it on the host. The same for one whose
+    /// private exponent is d ≥ n.
     #[test]
     fn unbalanced_rsa_backup_restores_and_changes_expiry() {
+        use crate::keys::unbalanced;
+        backup_restores_and_changes_expiry(unbalanced::material);
+    }
+
+    #[test]
+    fn rsa_private_exponent_above_the_modulus_backup_restores_and_changes_expiry() {
+        use crate::keys::unbalanced;
+        backup_restores_and_changes_expiry(unbalanced::big_d_material);
+    }
+
+    fn backup_restores_and_changes_expiry(material: fn() -> crate::keys::Material) {
         use crate::cert::{change_expiry_in_backup, verify_backup};
-        use crate::keys::{unbalanced, KeyPart};
+        use crate::keys::KeyPart;
         let part = |created| KeyPart {
-            material: unbalanced::material(),
+            material: material(),
             created,
         };
         let set = KeySet {

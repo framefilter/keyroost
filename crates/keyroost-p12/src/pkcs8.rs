@@ -300,11 +300,29 @@ fn check_rsa_consistent(
 ) -> Result<(), P12Error> {
     const DISAGREE: P12Error = P12Error::Malformed("RSA key parts don't agree");
     let int = BoxedUint::from_be_slice_vartime;
-    // Wide primes: any valid two-prime key passes, including one whose primes
-    // are not each at most half the modulus width.
-    let key =
-        PrivateKey::from_components_with_wide_primes(int(n), int(e), int(d), vec![int(p), int(q)])
-            .map_err(|_| DISAGREE)?;
+    // Secrets at the modulus width (the width the key keeps them at), so the
+    // constructor does not copy them into a wider buffer.
+    let bits = |v: &[u8]| u32::try_from(v.len()).ok()?.checked_mul(8);
+    let secret = |x: &[u8]| {
+        let width = bits(n)?.max(bits(x)?);
+        BoxedUint::from_be_slice(x, width).ok().map(Zeroizing::new)
+    };
+    let (Some(d), Some(p), Some(q)) = (secret(d), secret(p), secret(q)) else {
+        return Err(DISAGREE);
+    };
+    let n_int = int(n);
+    // Every key `rsa` 0.9 took passes: the wide-primes constructor takes
+    // primes that are not each at most half the modulus width, and a d ≥ n
+    // (which `rsa` 0.10 refuses) is checked as d mod φ(n); dp and dq are
+    // unchanged by that.
+    let d = usable_d(&d, &n_int, &p, &q);
+    let key = PrivateKey::from_components_with_wide_primes(
+        n_int,
+        int(e),
+        d,
+        vec![(*p).clone(), (*q).clone()],
+    )
+    .map_err(|_| DISAGREE)?;
     // Compared as numbers: the stored parts are minimal big-endian, the
     // derived ones fixed-width.
     let same = |derived: Option<&BoxedUint>, stored: &[u8]| {
@@ -319,6 +337,30 @@ fn check_rsa_consistent(
         Ok(())
     } else {
         Err(DISAGREE)
+    }
+}
+
+/// The private exponent to build the key with: `d` itself when `d < n`, else
+/// `d mod φ(n)`. `rsa` 0.10 refuses `d ≥ n`, which `rsa` 0.9 took; φ(n) =
+/// (p−1)(q−1) is a multiple of p−1 and q−1, so reducing mod φ(n) keeps
+/// `d mod (p−1)` and `d mod (q−1)`, and with them the CRT parts and every
+/// signature. If `p` or `q` is not above 1, `d` is left as it is for the
+/// constructor to refuse. Every intermediate is wiped.
+fn usable_d(d: &BoxedUint, n: &BoxedUint, p: &BoxedUint, q: &BoxedUint) -> BoxedUint {
+    if *d < *n {
+        return d.clone();
+    }
+    let one = BoxedUint::one();
+    let p1 = Zeroizing::new(p.wrapping_sub(&one));
+    let q1 = Zeroizing::new(q.wrapping_sub(&one));
+    match p1.wrapping_mul(&*q1).into_nz().into_option() {
+        Some(phi) => {
+            let phi = Zeroizing::new(phi);
+            let (quotient, rem) = d.div_rem(&phi);
+            drop(Zeroizing::new(quotient));
+            rem
+        }
+        None => d.clone(),
     }
 }
 
@@ -603,5 +645,70 @@ mod rsa_tests {
         assert_eq!(*e, [0x01, 0x00, 0x01]);
         assert_eq!(*p, unhex(UNBALANCED_P));
         assert_eq!(*q, unhex(UNBALANCED_Q));
+    }
+
+    /// A private exponent d ≥ n (`rsa` 0.9 took it, `rsa` 0.10 refuses it)
+    /// passes the consistency check and parses, with dp, dq and qinv as
+    /// stored; a wrong dp is still caught.
+    #[test]
+    fn rsa_private_exponent_above_the_modulus_parses() {
+        use rsa::pkcs1::der::{asn1::OctetStringRef, Encode};
+        use rsa::pkcs1::UintRef;
+        use rsa::traits::PrivateKeyParts;
+        let wide = |h: &str| BoxedUint::from_be_slice(&unhex(h), 2048 + 64).unwrap();
+        let one = BoxedUint::one();
+        let phi = wide(UNBALANCED_P)
+            .wrapping_sub(&one)
+            .wrapping_mul(wide(UNBALANCED_Q).wrapping_sub(&one));
+        let big_d = wide(UNBALANCED_D).wrapping_add(&phi);
+        assert!(big_d >= wide(UNBALANCED_N));
+        let big_d = big_d.to_be_bytes_trimmed_vartime();
+        let int = |h: &str| BoxedUint::from_be_slice_vartime(&unhex(h));
+        let key = PrivateKey::from_components_with_wide_primes(
+            int(UNBALANCED_N),
+            int("010001"),
+            int(UNBALANCED_D),
+            vec![int(UNBALANCED_P), int(UNBALANCED_Q)],
+        )
+        .expect("the fixture is a valid key");
+        let t = |x: &BoxedUint| x.to_be_bytes_trimmed_vartime();
+        let (dp, dq) = (t(key.dp().unwrap()), t(key.dq().unwrap()));
+        let qinv = t(&key.crt_coefficient().unwrap());
+        let (n, p, q) = (
+            unhex(UNBALANCED_N),
+            unhex(UNBALANCED_P),
+            unhex(UNBALANCED_Q),
+        );
+        let e = [0x01, 0x00, 0x01];
+        let check = |dp: &[u8]| check_rsa_consistent(&n, &e, &big_d, &p, &q, dp, &dq, &qinv);
+        assert!(check(&dp).is_ok(), "d ≥ n passes");
+        let mut wrong = dp.to_vec();
+        *wrong.last_mut().unwrap() ^= 2;
+        assert!(check(&wrong).is_err(), "a wrong dp is still caught");
+
+        let pkcs1 = rsa::pkcs1::RsaPrivateKeyRef {
+            modulus: UintRef::new(&n).unwrap(),
+            public_exponent: UintRef::new(&e).unwrap(),
+            private_exponent: UintRef::new(&big_d).unwrap(),
+            prime1: UintRef::new(&p).unwrap(),
+            prime2: UintRef::new(&q).unwrap(),
+            exponent1: UintRef::new(&dp).unwrap(),
+            exponent2: UintRef::new(&dq).unwrap(),
+            coefficient: UintRef::new(&qinv).unwrap(),
+            other_prime_infos: None,
+        }
+        .to_der()
+        .unwrap();
+        let der = rsa::pkcs8::PrivateKeyInfoRef::new(
+            rsa::pkcs1::ALGORITHM_ID,
+            OctetStringRef::new(&pkcs1).unwrap(),
+        )
+        .to_der()
+        .unwrap();
+        let parts = parse(&der);
+        let Ok(KeyParts::Rsa { n: got_n, .. }) = &parts else {
+            panic!("d ≥ n key refused: {:?}", parts.err());
+        };
+        assert_eq!(*got_n, n);
     }
 }

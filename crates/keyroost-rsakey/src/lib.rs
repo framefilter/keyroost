@@ -128,16 +128,22 @@ fn parts_from_encoded(bytes: &[u8]) -> Result<RsaKeyParts, RsaKeyError> {
 /// An RSA private key decoded from PKCS#1 or PKCS#8 and built with
 /// [`rsa::PrivateKey::from_components_with_wide_primes`].
 ///
-/// `rsa`'s own decoders refuse a key whose primes are not each at most half
-/// the modulus width; this one takes every valid two-prime key, as `rsa` 0.9
-/// did. The decoding steps are `rsa`'s own (the `pkcs1`/`pkcs8` structures
-/// and their PEM handling, the same algorithm check, the same errors); only
-/// the constructor differs. Every key goes through it, whatever its primes.
+/// It accepts exactly the keys `rsa` 0.9 accepted, where `rsa` 0.10's own
+/// decoders differ:
+/// - a key whose primes are not each at most half the modulus width loads
+///   (the wide-primes constructor, used for every key);
+/// - a private exponent `d ≥ n` loads, reduced mod φ(n) first (see
+///   [`usable_d`]); a key with `d < n` is built from `d` as it is;
+/// - PKCS#8 takes only the rsaEncryption algorithm, not RSASSA-PSS.
+///
+/// The decoding steps are otherwise `rsa`'s own (the `pkcs1`/`pkcs8`
+/// structures and their PEM handling, the same errors).
 struct WideKey(rsa::PrivateKey);
 
 impl WideKey {
     fn from_pkcs1(key: &rsa::pkcs1::RsaPrivateKeyRef<'_>) -> rsa::pkcs1::Result<Self> {
         use rsa::pkcs1::Error::KeyMalformed;
+        use zeroize::Zeroizing;
         // Multi-prime keys are not supported.
         if key.version() != rsa::pkcs1::Version::TwoPrime {
             return Err(rsa::pkcs1::Error::Version);
@@ -151,18 +157,52 @@ impl WideKey {
         let int = |b: &[u8], width: u32| {
             rsa::BoxedUint::from_be_slice(b, width).map_err(|_| KeyMalformed)
         };
+        // Secrets are decoded at the modulus width, the width the key keeps
+        // them at, so the constructor does not copy them into a wider buffer.
         let width = bits(key.modulus.as_bytes())?;
         let n = int(key.modulus.as_bytes(), width)?;
         let e = int(
             key.public_exponent.as_bytes(),
             bits(key.public_exponent.as_bytes())?,
         )?;
-        let d = int(key.private_exponent.as_bytes(), width)?;
-        let p = int(key.prime1.as_bytes(), width)?;
-        let q = int(key.prime2.as_bytes(), width)?;
-        rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![p, q])
+        let d_bytes = key.private_exponent.as_bytes();
+        let d = Zeroizing::new(int(d_bytes, width.max(bits(d_bytes)?))?);
+        let p = Zeroizing::new(int(key.prime1.as_bytes(), width)?);
+        let q = Zeroizing::new(int(key.prime2.as_bytes(), width)?);
+        let d = usable_d(&d, &n, &p, &q);
+        rsa::PrivateKey::from_components_with_wide_primes(n, e, d, vec![(*p).clone(), (*q).clone()])
             .map(WideKey)
             .map_err(|_| KeyMalformed)
+    }
+}
+
+/// The private exponent to build the key with: `d` itself when `d < n`, else
+/// `d mod φ(n)`. `rsa` 0.10 refuses `d ≥ n`, which `rsa` 0.9 took; φ(n) =
+/// (p−1)(q−1) is a multiple of p−1 and q−1, so reducing mod φ(n) keeps
+/// `d mod (p−1)` and `d mod (q−1)`, and with them the CRT parts and every
+/// signature. If `p` or `q` is not above 1, `d` is left as it is for the
+/// constructor to refuse. Every intermediate is wiped.
+fn usable_d(
+    d: &rsa::BoxedUint,
+    n: &rsa::BoxedUint,
+    p: &rsa::BoxedUint,
+    q: &rsa::BoxedUint,
+) -> rsa::BoxedUint {
+    use zeroize::Zeroizing;
+    if *d < *n {
+        return d.clone();
+    }
+    let one = rsa::BoxedUint::one();
+    let p1 = Zeroizing::new(p.wrapping_sub(&one));
+    let q1 = Zeroizing::new(q.wrapping_sub(&one));
+    match p1.wrapping_mul(&*q1).into_nz().into_option() {
+        Some(phi) => {
+            let phi = Zeroizing::new(phi);
+            let (quotient, rem) = d.div_rem(&phi);
+            drop(Zeroizing::new(quotient));
+            rem
+        }
+        None => d.clone(),
     }
 }
 
@@ -173,25 +213,16 @@ impl rsa::pkcs1::DecodeRsaPrivateKey for WideKey {
     }
 }
 
-/// `id-RSASSA-PSS`, the other algorithm `rsa` accepts for an RSA private key.
-const RSASSA_PSS_OID: rsa::pkcs8::ObjectIdentifier =
-    rsa::pkcs8::ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.10");
-
 impl TryFrom<rsa::pkcs8::PrivateKeyInfoRef<'_>> for WideKey {
     type Error = rsa::pkcs8::Error;
 
     fn try_from(info: rsa::pkcs8::PrivateKeyInfoRef<'_>) -> rsa::pkcs8::Result<Self> {
         use rsa::pkcs8::spki;
-        // The algorithm check `rsa` applies: rsaEncryption with NULL
-        // parameters, or RSASSA-PSS with none.
+        // rsaEncryption with NULL parameters only, as in `rsa` 0.9: a key
+        // tagged RSASSA-PSS is refused like any other algorithm.
         match info.algorithm.oid {
             rsa::pkcs1::ALGORITHM_OID => {
                 if info.algorithm.parameters_any()? != rsa::pkcs8::der::asn1::Null.into() {
-                    return Err(spki::Error::KeyMalformed.into());
-                }
-            }
-            RSASSA_PSS_OID => {
-                if info.algorithm.parameters.is_some() {
                     return Err(spki::Error::KeyMalformed.into());
                 }
             }
@@ -468,5 +499,164 @@ mod tests {
                 Err(e) => assert_eq!(e.to_string(), rsa_error(bad)),
             }
         }
+    }
+
+    /// `x` plus φ(n) = (p−1)(q−1): the same key with a private exponent
+    /// d ≥ n, which `rsa` 0.9 took and `rsa` 0.10 refuses.
+    fn d_plus_phi(d: &[u8], p: &[u8], q: &[u8], n_bytes: usize) -> Vec<u8> {
+        let width = u32::try_from(n_bytes * 8 + 64).unwrap();
+        let int = |x: &[u8]| rsa::BoxedUint::from_be_slice(x, width).unwrap();
+        let one = rsa::BoxedUint::one();
+        let phi = int(p)
+            .wrapping_sub(&one)
+            .wrapping_mul(int(q).wrapping_sub(&one));
+        int(d)
+            .wrapping_add(&phi)
+            .to_be_bytes_trimmed_vartime()
+            .into_vec()
+    }
+
+    /// PKCS#1 DER of `key` with `d` replaced by `d + φ(n)`.
+    fn pkcs1_with_big_d(key: &rsa::PrivateKey) -> Vec<u8> {
+        use rsa::pkcs1::der::Encode;
+        use rsa::pkcs1::UintRef;
+        use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+        let t = |x: &rsa::BoxedUint| x.to_be_bytes_trimmed_vartime();
+        let (n, e, p, q) = (
+            t(key.n()),
+            t(key.e()),
+            t(&key.primes()[0]),
+            t(&key.primes()[1]),
+        );
+        let d = d_plus_phi(&t(key.d()), &p, &q, n.len());
+        assert!(
+            rsa::BoxedUint::from_be_slice_vartime(&d) >= rsa::BoxedUint::from_be_slice_vartime(&n)
+        );
+        let (dp, dq) = (t(key.dp().unwrap()), t(key.dq().unwrap()));
+        let u = t(&key.crt_coefficient().unwrap());
+        rsa::pkcs1::RsaPrivateKeyRef {
+            modulus: UintRef::new(&n).unwrap(),
+            public_exponent: UintRef::new(&e).unwrap(),
+            private_exponent: UintRef::new(&d).unwrap(),
+            prime1: UintRef::new(&p).unwrap(),
+            prime2: UintRef::new(&q).unwrap(),
+            exponent1: UintRef::new(&dp).unwrap(),
+            exponent2: UintRef::new(&dq).unwrap(),
+            coefficient: UintRef::new(&u).unwrap(),
+            other_prime_infos: None,
+        }
+        .to_der()
+        .unwrap()
+    }
+
+    /// A key file whose private exponent is d ≥ n loads, as with `rsa` 0.9,
+    /// as PKCS#1 and as PKCS#8, and gives the same parts as the same key with
+    /// its usual d. Checked for a balanced key and for the unbalanced one.
+    #[test]
+    fn private_exponent_above_the_modulus_loads() {
+        use rsa::pkcs1::der::{asn1::OctetStringRef, Encode};
+        use rsa::pkcs1::{DecodeRsaPrivateKey, EncodeRsaPrivateKey};
+        let balanced = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("keygen");
+        for (label, key) in [("balanced", balanced), ("unbalanced", unbalanced_key())] {
+            let usual = parts_from_encoded(key.to_pkcs1_der().unwrap().as_bytes()).unwrap();
+            let pkcs1 = pkcs1_with_big_d(&key);
+            assert!(rsa::PrivateKey::from_pkcs1_der(&pkcs1).is_err(), "{label}");
+            let pkcs8 = rsa::pkcs8::PrivateKeyInfoRef::new(
+                rsa::pkcs1::ALGORITHM_ID,
+                OctetStringRef::new(&pkcs1).unwrap(),
+            )
+            .to_der()
+            .unwrap();
+            for (form, bytes) in [("PKCS#1", &pkcs1), ("PKCS#8", &pkcs8)] {
+                let parts = match parts_from_encoded(bytes) {
+                    Ok(parts) => parts,
+                    Err(e) => panic!("{label} {form}: {e}"),
+                };
+                assert_eq!(parts.n, usual.n, "{label} {form}");
+                assert_eq!(parts.e, usual.e, "{label} {form}");
+                assert_eq!(parts.p, usual.p, "{label} {form}");
+                assert_eq!(parts.q, usual.q, "{label} {form}");
+                assert_eq!(parts.u, usual.u, "{label} {form}");
+                assert_eq!(parts.dp, usual.dp, "{label} {form}");
+                assert_eq!(parts.dq, usual.dq, "{label} {form}");
+            }
+        }
+    }
+
+    /// A throwaway RSA-2048 key made with `openssl genpkey -algorithm RSA-PSS`:
+    /// PKCS#8 with the id-RSASSA-PSS algorithm and no parameters.
+    const PSS_KEY_PKCS8: &str = concat!(
+        "-----BEGIN PRIVATE KEY-----\n",
+        "MIIEugIBADALBgkqhkiG9w0BAQoEggSmMIIEogIBAAKCAQEAkrmM6RYq/eCkhS5R\n",
+        "noz0MDllBDXu/hpbFWQiTasHUBHhmkBhWG7/z6knDEXMNM7URRWi8HeE9RLXOuXY\n",
+        "um3jztrWdDMsX9bAsru1oSxEKzwGPHEZ4COAoAQ5Y7K1+xz6g4xYmrvobCuQhFw2\n",
+        "6eve3u97GdIZLyrVJxrDjGH8nZc40enbEj97E1O8vLzhioKBR1Q3c2Q1Adm+rMip\n",
+        "cp5wasbsfxTOZA130Hb2d4UOU52tQAHO3xZcDL4zniylPJk1bCHWSQBpcd1tSXIT\n",
+        "dd6ADmpUXfKDBA3OrdEcua06O63kO8qci8TXJx9Pvx1wZ9gX6ISnYVw0h24ZbWQx\n",
+        "ZfTKmwIDAQABAoIBAC4ndxd1NTXiXe5VCTC2RzQKQegGrTS6hq9ebdn/tE+wKEb0\n",
+        "/IosdITWwWU/aYKtEyHeMgCxoB3VfOXWmoveeHw/45ju5gUJ0VkH6hUWjyUIfy+x\n",
+        "JkIW+OWdHo5pj4w76+PImLCn7m9kbtPsDAweed+n9pHDQM/RCfcAmMXGpwfNKXgt\n",
+        "y3x7bNAXx1DNvwVZpHl+TFmHyiJP+Vecaz9vzZM9mXJig8JXj5XzN0zFSrWl5XMS\n",
+        "hYRNeZytTBlaSSxMzHVIpXNLnboDMagaeRQFKNewn3dccffPMK+vAwdcvTahDBNu\n",
+        "n9ekrx2H0wT4uctH3cTglyc+b1ClL5LXyGWLkrECgYEAyZ8YRXTN3/4PccK/NVlu\n",
+        "uONcV70fuKV+sWHyf9PO6cIZMFjj7wetqTkzA/A8IokbcPoSVg/QcX4j9eKAYBhu\n",
+        "meRk8uodKvu9j5OzPxSpmqn13n2eq20aV4M8rDcC+fjufXXRN/ZI7Z+uhCG7LjWl\n",
+        "1SveaLEg+co0i08r/0mRnxECgYEAukwhEajbW9H1/+DsuwxnxeSQZEl3hWS67ASG\n",
+        "BQOshrOqkOqqnX+WV0Fa5Hclj76a29rxlPNfMzSq2+dKwjgKonVW6olWVQ9vpgl9\n",
+        "X3dAZY13HBba+BC7GEIiT4lRU299+1JvpQRLV8QKWPnOiFtXQk/KRl1cHHUO++wl\n",
+        "d3d3ZusCgYBJPCW3zOafDwyTGNcVTMfgFo3LPOIR0uNDET3hWpFU7XDy08bvYw2c\n",
+        "Yy95pcBiFwVFs0AHzLS9FMGBJeXVgepischNR+aSX2CKj27TYfD9QfESAPUqdXXV\n",
+        "BdF7CHxnShluruXw+t+gmJjuW8Y+0bPLy6R8yKIeuWj+lSJ5F0Ly0QKBgFZyeynh\n",
+        "rCCYdkmNSuylHgZjQGl4+eBJVL+ufa4X/VfoSS7D5fX9vXqx1gaMDz77mIqKt22B\n",
+        "3Vw6hUpTsoobTTwDrRhaMFh6ODnYz3ecM6KsGWhMZsGTqe3gymET/Ev2QYR8xVfS\n",
+        "fU+1pYOSL7dwgzY/JkKukc6WtyRJeT1Nj3ePAoGABSABJyRuNvpnc3+5iPSLl6Su\n",
+        "ScnL6rLb5nN2WWspMtlb7anWy4zDp8ZgzJjv6Et08zLho6CyZrXiT91EuzQaBwqW\n",
+        "pAPXf7LpbCY+CBx6ebmvr0/CLXzWGCiE/56Tc82DNzLxnP/APc0RZT3CG/Lvj85J\n",
+        "s0h8hCfgvc504CNA/Ac=\n",
+        "-----END PRIVATE KEY-----\n",
+    );
+
+    /// RSASSA-PSS keys are refused as `rsa` 0.9 refused them (an unknown
+    /// algorithm), PEM and DER, though `rsa` 0.10's own PKCS#8 decoder takes
+    /// them. As before, the message shown is the PKCS#1 attempt's, the same
+    /// `rsa` 0.9 gave up to the `der` crate's wording (0.9 added "at DER byte
+    /// 5" to the DER one).
+    #[test]
+    fn rsassa_pss_keys_are_refused() {
+        use rsa::pkcs1::DecodeRsaPrivateKey;
+        use rsa::pkcs8::DecodePrivateKey;
+        assert!(rsa::PrivateKey::from_pkcs8_pem(PSS_KEY_PKCS8).is_ok());
+        let der = rsa::pkcs8::SecretDocument::from_pem(PSS_KEY_PKCS8)
+            .unwrap()
+            .1;
+        let pkcs8 = |b: &[u8]| match WideKey::from_pkcs8_der(b) {
+            Ok(_) => panic!("an RSASSA-PSS key decoded"),
+            Err(e) => e.to_string(),
+        };
+        assert_eq!(
+            pkcs8(der.as_bytes()),
+            "public key error: unknown/unsupported algorithm OID: 1.2.840.113549.1.1.10"
+        );
+        let pem_err = rsa::PrivateKey::from_pkcs1_pem(PSS_KEY_PKCS8).unwrap_err();
+        let der_err = rsa::PrivateKey::from_pkcs1_der(der.as_bytes()).unwrap_err();
+        for (bytes, want) in [
+            (PSS_KEY_PKCS8.as_bytes(), pem_err.to_string()),
+            (der.as_bytes(), der_err.to_string()),
+        ] {
+            match parts_from_encoded(bytes) {
+                Ok(_) => panic!("an RSASSA-PSS key loaded"),
+                Err(e) => {
+                    assert_eq!(
+                        e.to_string(),
+                        format!("could not parse RSA private key: {want}")
+                    )
+                }
+            }
+        }
+        assert_eq!(
+            pem_err.to_string(),
+            "PKCS#1 ASN.1 error: PEM error: unexpected PEM type label: \
+             expecting \"BEGIN RSA PRIVATE KEY\""
+        );
     }
 }
