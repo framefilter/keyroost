@@ -887,6 +887,40 @@ mod tests {
         check_round_trip(KeyType::Rsa4096);
     }
 
+    /// A backup of an RSA key whose primes are unbalanced exports, restores
+    /// (each secret key is checked against its public part) and takes an
+    /// expiry change signed with it on the host.
+    #[test]
+    fn unbalanced_rsa_backup_restores_and_changes_expiry() {
+        use crate::cert::{change_expiry_in_backup, verify_backup};
+        use crate::keys::{unbalanced, KeyPart};
+        let part = |created| KeyPart {
+            material: unbalanced::material(),
+            created,
+        };
+        let set = KeySet {
+            parts: [part(NOW), part(NOW + 1), part(NOW + 2)],
+            user_id: "Ada <ada@example.org>".into(),
+            expiry: Expiry::default().seconds_after(NOW).unwrap(),
+            created: NOW,
+        };
+        let out = export(&set, b"pw", NOW).unwrap();
+        verify_backup(&out.secret, b"pw", &set).unwrap();
+        let got = open_at(out.secret.as_bytes(), Some(b"pw"), NOW).unwrap();
+        assert_eq!(got.primary_fpr, set.parts[0].fingerprint());
+        assert_eq!(got.expiry, set.expiry);
+
+        let (backup, public) =
+            change_expiry_in_backup(out.secret.as_bytes(), b"pw", Expiry::Never, NOW + 60).unwrap();
+        let got = open_at(backup.as_bytes(), Some(b"pw"), NOW + 60).unwrap();
+        assert_eq!(got.expiry, None);
+        assert_eq!(got.keys.len(), 3);
+        assert_eq!(
+            open_public(public.as_bytes()).unwrap().primary.fpr,
+            got.primary_fpr
+        );
+    }
+
     #[test]
     fn never_expiry_reads_back_as_none() {
         let (_, text) = make(KeyType::Cv25519, Expiry::Never);

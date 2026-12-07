@@ -69,8 +69,14 @@ impl Signer for HostSigner<'_> {
             Material::Rsa { n, e, d, p, q, .. } => {
                 use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey};
                 let b = BoxedUint::from_be_slice_vartime;
-                let key = PrivateKey::from_components(b(n), b(e), b(d), vec![b(p), b(q)])
-                    .map_err(crypto)?;
+                // Wide primes: any valid two-prime key signs, balanced or not.
+                let key = PrivateKey::from_components_with_wide_primes(
+                    b(n),
+                    b(e),
+                    b(d),
+                    vec![b(p), b(q)],
+                )
+                .map_err(crypto)?;
                 // The hash types come from `rsa`'s own `sha2` re-export, whose
                 // `oid` feature `Pkcs1v15Sign::new` needs.
                 let scheme = match hash {
@@ -507,7 +513,10 @@ mod tests {
 
     fn check_self_cert(t: KeyType) {
         let parts = generate(t, 1_700_000_000).unwrap();
-        let primary = &parts[0];
+        check_self_cert_by(&parts[0], &format!("{t:?}"));
+    }
+
+    fn check_self_cert_by(primary: &KeyPart, what: &str) {
         let hash = hash_for(primary);
         let (hashed, unhashed) = cert_subpackets(primary);
         let mut data = signed_key(&primary.public_body());
@@ -528,8 +537,18 @@ mod tests {
         assert_eq!(p.hashed, hashed.as_bytes());
         assert_eq!(p.unhashed, unhashed.as_bytes());
         let d = recompute(&body, &p, &data);
-        assert_eq!(p.left16, [d[0], d[1]], "{t:?} left16");
+        assert_eq!(p.left16, [d[0], d[1]], "{what} left16");
         verify(primary, p.hash, &d, &p.mpis);
+    }
+
+    /// Host signing with an RSA key whose primes are unbalanced.
+    #[test]
+    fn self_cert_unbalanced_rsa() {
+        let primary = KeyPart {
+            material: crate::keys::unbalanced::material(),
+            created: 1_700_000_000,
+        };
+        check_self_cert_by(&primary, "unbalanced RSA");
     }
 
     #[test]

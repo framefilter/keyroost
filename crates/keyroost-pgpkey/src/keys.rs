@@ -355,9 +355,16 @@ fn rsa_material(n: &[u8], e: &[u8], d: &[u8], a: &[u8], b: &[u8]) -> Result<Mate
     let (a, b) = (Zeroizing::new(int(a)), Zeroizing::new(int(b)));
     let (p, q) = if *a < *b { (a, b) } else { (b, a) };
     // Checks n = p*q and that d inverts e modulo each prime minus one, and
-    // precomputes dp, dq and the CRT coefficient.
-    let key = PrivateKey::from_components(int(n), int(e), int(d), vec![(*p).clone(), (*q).clone()])
-        .map_err(|_| mismatch())?;
+    // precomputes dp, dq and the CRT coefficient. The wide-primes constructor
+    // takes every valid two-prime key, including ones whose primes are not
+    // each at most half the modulus width, which the plain one refuses.
+    let key = PrivateKey::from_components_with_wide_primes(
+        int(n),
+        int(e),
+        int(d),
+        vec![(*p).clone(), (*q).clone()],
+    )
+    .map_err(|_| mismatch())?;
     key.validate().map_err(|_| mismatch())?;
     // The key keeps the primes in the order given: `[p, q]`.
     let primes = key.primes();
@@ -775,6 +782,69 @@ fn ecc_material(
     }
 }
 
+/// Test fixture for this crate's tests: an RSA key `rsa`'s plain
+/// constructor refuses but every valid-key path here must take.
+#[cfg(test)]
+pub(crate) mod unbalanced {
+    /// A valid RSA-2048 key (e = 65537) whose primes are 900 and 1148 bits, so
+    /// they are not each at most half the modulus width (an unbalanced key).
+    /// `rsa` 0.9 accepted such keys; keyroost must keep accepting them. Made
+    /// once with a seeded Miller-Rabin search, d = e^-1 mod lcm(p-1, q-1).
+    pub(crate) const N: &str = concat!(
+        "e7a4948232aacee9d8e421089c9f7724b5acd39de97959674840ca8e87f4887a",
+        "ca32fc87b33da3ed99352632ddffd0a3fdbd9cd05bf061bfdfcd4a6f0c8c00a6",
+        "afca86ed715671b9b819e07e55636a6389fac64b523c500bafb7e6af27e12592",
+        "012f99561e1933fdd856acfa5e1d8ff22b75bdbbd248853136fbbbc0ee7594c9",
+        "c24bf2490779b2e148d18bea72be8471dfe58c59bd70b9c9e8e5450f98f917e2",
+        "7925b027240098778ff59ca3fbafe36c6d2b9ba62bea60c2a1de776dcba6a759",
+        "188c93d9f621fbc63acb6aac36c84248964819aa01a60c0f7d16f166f984a332",
+        "7e39f0183d00643c34eb52837f008019bf5a08e3013d90791e24769cd8987999",
+    );
+    pub(crate) const D: &str = concat!(
+        "1ac56170f5265ab4b9bf6ec66a247f5e679d3655461803523d8e586295d997e2",
+        "da06bfbaf6a70170aa9fd2fef6bb738b5a5e4d36e2e34286cc7893394791d01a",
+        "f38ed45e7176703d0aa6f9f41bcdfa2c1014a2916eab0004c3bd7d1c81df424a",
+        "7016e651a6b79ab3c40a8b620199c8caae53a4295daed1538f83209ad272c41d",
+        "f0f1ceb4494fb016d0f71b813d9ba02c925d3b56b93b3107d398aa748c1d4546",
+        "7d97a4656c3bf586a5eaec9a873094d6cfdc56cba74594bb0b26a6fd9771930e",
+        "7242f68ce8110e01dc15c0189c54d6b90e2fc0fb433265a6dae49c27fbd82b79",
+        "e540f0862cd59a910dfe884c5dd3e5d08fdf40f14f6fc9c529bdde41eeed1a01",
+    );
+    pub(crate) const P: &str = concat!(
+        "0fccec5c688fbbeb520f2abc05f78f39624d6706994736e24216b5f822f406b3",
+        "27a737a1bda0dda924de56aacb9a5a7a95152a6470432f62dc431d019c776b43",
+        "185e12664b888d2c33730d6fb6771056f168cb72a6da5ae382dcd12d75456b0f",
+        "90fbf8c825df6d88c1cb88f0ad78725e01",
+    );
+    pub(crate) const Q: &str = concat!(
+        "0ea9163db7a2819f40f91e53a4d88044e8a798bb1c15dad4a444f14a0a9cf638",
+        "8abd456c4d8068a5afbde35cfc53bd12a2d72be1ca451994520f63a0beaf3deb",
+        "30a07dacd59eb01550dc1a4778148ff743681b3f60dbe3e1214e3ca315d3e8c9",
+        "882e5c4c1c19fb75f6bf5403d9a3799d694f62a1c95610afcb360a5734bcbf60",
+        "6bf28749d5897796d303a00042b44b99",
+    );
+
+    pub(crate) fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// The fixture as key material. The primes go in larger first, so the
+    /// `p < q` ordering is exercised too.
+    pub(crate) fn material() -> super::Material {
+        super::rsa_material(
+            &unhex(N),
+            &[0x01, 0x00, 0x01],
+            &unhex(D),
+            &unhex(Q),
+            &unhex(P),
+        )
+        .expect("an unbalanced RSA key is accepted")
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -939,6 +1009,28 @@ mod tests {
                 assert_eq!(back.fingerprint(), p.fingerprint());
             }
         }
+    }
+
+    /// An RSA key whose primes are not each at most half the modulus width
+    /// (900 and 1148 bits here) makes key material and round-trips through
+    /// the secret-key packet, as with `rsa` 0.9.
+    #[test]
+    fn unbalanced_rsa_key_is_accepted() {
+        use super::unbalanced::{unhex, P, Q};
+        let material = unbalanced::material();
+        let Material::Rsa { p, q, .. } = &material else {
+            panic!("not RSA");
+        };
+        assert_eq!(*p, unhex(P), "p is the smaller prime");
+        assert_eq!(*q, unhex(Q));
+        let part = KeyPart {
+            material,
+            created: 1,
+        };
+        let back = KeyPart::from_secret(part.algo_id(), &part.public_body(), &part.secret_mpis())
+            .expect("restores");
+        assert_eq!(back.fingerprint(), part.fingerprint());
+        assert_eq!(*back.secret_mpis(), *part.secret_mpis());
     }
 
     #[test]
