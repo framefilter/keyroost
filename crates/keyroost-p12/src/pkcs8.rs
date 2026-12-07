@@ -8,7 +8,7 @@ use core::fmt;
 
 use keyroost_piv::{KeyAlg, PublicKey};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::{BigUint, RsaPrivateKey};
+use rsa::{BoxedUint, PrivateKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::ber::{children, read_tlv, Tlv};
@@ -299,20 +299,19 @@ fn check_rsa_consistent(
     qinv: &[u8],
 ) -> Result<(), P12Error> {
     const DISAGREE: P12Error = P12Error::Malformed("RSA key parts don't agree");
-    let key = RsaPrivateKey::from_components(
-        BigUint::from_bytes_be(n),
-        BigUint::from_bytes_be(e),
-        BigUint::from_bytes_be(d),
-        vec![BigUint::from_bytes_be(p), BigUint::from_bytes_be(q)],
-    )
-    .map_err(|_| DISAGREE)?;
-    let same = |derived: Option<BigUint>, stored: &[u8]| {
-        derived.is_some_and(|v| v.to_bytes_be() == stored)
+    let int = BoxedUint::from_be_slice_vartime;
+    let key = PrivateKey::from_components(int(n), int(e), int(d), vec![int(p), int(q)])
+        .map_err(|_| DISAGREE)?;
+    // Compared as numbers: the stored parts are minimal big-endian, the
+    // derived ones fixed-width.
+    let same = |derived: Option<&BoxedUint>, stored: &[u8]| {
+        derived.is_some_and(|v| *v == *Zeroizing::new(int(stored)))
     };
-    if same(key.dp().cloned(), dp)
-        && same(key.dq().cloned(), dq)
-        && same(key.crt_coefficient(), qinv)
-        && key.n().to_bytes_be() == n
+    let derived_qinv = key.crt_coefficient().map(Zeroizing::new);
+    if same(key.dp(), dp)
+        && same(key.dq(), dq)
+        && same(derived_qinv.as_deref(), qinv)
+        && *key.n().as_ref() == int(n)
     {
         Ok(())
     } else {

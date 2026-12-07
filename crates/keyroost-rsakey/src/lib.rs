@@ -28,7 +28,7 @@ pub struct RsaKeyParts {
     pub n: Vec<u8>,
 }
 
-/// The `rsa` crate zeroizes its own `RsaPrivateKey` on drop; these extracted
+/// The `rsa` crate zeroizes its own `PrivateKey` on drop; these extracted
 /// copies deserve the same so a full private key doesn't linger in freed heap
 /// pages (or swap / core dumps) after the card import finishes. `e` and `n`
 /// are public but wiping them too costs nothing.
@@ -113,13 +113,13 @@ fn parts_from_encoded(bytes: &[u8]) -> Result<RsaKeyParts, RsaKeyError> {
         let text = std::str::from_utf8(bytes)
             .map_err(|_| RsaKeyError::Parse("key file is not valid PEM/UTF-8".into()))?;
         // PKCS#8 ("BEGIN PRIVATE KEY") vs PKCS#1 ("BEGIN RSA PRIVATE KEY").
-        rsa::RsaPrivateKey::from_pkcs8_pem(text)
-            .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(text))
+        rsa::PrivateKey::from_pkcs8_pem(text)
+            .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(text))
             .map_err(|e| RsaKeyError::Parse(e.to_string()))?
     } else {
         // Raw DER: try PKCS#8 then PKCS#1.
-        rsa::RsaPrivateKey::from_pkcs8_der(bytes)
-            .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_der(bytes))
+        rsa::PrivateKey::from_pkcs8_der(bytes)
+            .or_else(|_| rsa::PrivateKey::from_pkcs1_der(bytes))
             .map_err(|e| RsaKeyError::Parse(e.to_string()))?
     };
     parts_from_key(key)
@@ -128,15 +128,15 @@ fn parts_from_encoded(bytes: &[u8]) -> Result<RsaKeyParts, RsaKeyError> {
 /// Validate the key is 2048, 3072 or 4096 bits, ensure the CRT values are
 /// precomputed, and extract the components (e, p, q, u, dp, dq, n) as minimal
 /// big-endian bytes.
-fn parts_from_key(mut key: rsa::RsaPrivateKey) -> Result<RsaKeyParts, RsaKeyError> {
+fn parts_from_key(mut key: rsa::PrivateKey) -> Result<RsaKeyParts, RsaKeyError> {
     use rsa::traits::{PrivateKeyParts, PublicKeyParts};
 
-    let bits = key.n().bits();
+    let bits = key.n().bit_width() as usize;
     if !matches!(bits, 2048 | 3072 | 4096) {
         return Err(RsaKeyError::WrongSize(bits));
     }
-    // `from_*` decoders do not precompute the CRT values; `new` does. Calling
-    // precompute unconditionally is cheap and makes dp/dq/qinv always present.
+    // The decoders already precompute the CRT values; calling precompute again
+    // is a no-op then, and guarantees dp/dq/qinv are present either way.
     key.precompute()
         .map_err(|e| RsaKeyError::Crypto(e.to_string()))?;
 
@@ -144,29 +144,36 @@ fn parts_from_key(mut key: rsa::RsaPrivateKey) -> Result<RsaKeyParts, RsaKeyErro
     if primes.len() != 2 {
         return Err(RsaKeyError::Crypto("expected a 2-prime RSA key".into()));
     }
-    let dp = key
-        .dp()
-        .ok_or(RsaKeyError::MissingComponent("dp"))?
-        .to_bytes_be();
-    let dq = key
-        .dq()
-        .ok_or(RsaKeyError::MissingComponent("dq"))?
-        .to_bytes_be();
-    // qinv = q⁻¹ mod p is positive; take its big-endian magnitude (drop sign).
-    let u = key
-        .qinv()
-        .ok_or(RsaKeyError::MissingComponent("qinv"))?
-        .to_bytes_be()
-        .1;
+    let dp = minimal_be(key.dp().ok_or(RsaKeyError::MissingComponent("dp"))?);
+    let dq = minimal_be(key.dq().ok_or(RsaKeyError::MissingComponent("dq"))?);
+    // qinv = q⁻¹ mod p, held in Montgomery form; take its plain value.
+    let u = zeroize::Zeroizing::new(
+        key.qinv()
+            .ok_or(RsaKeyError::MissingComponent("qinv"))?
+            .retrieve(),
+    );
     Ok(RsaKeyParts {
-        e: key.e().to_bytes_be(),
-        n: key.n().to_bytes_be(),
-        p: primes[0].to_bytes_be(),
-        q: primes[1].to_bytes_be(),
-        u,
+        e: minimal_be(key.e()),
+        n: minimal_be(key.n()),
+        p: minimal_be(&primes[0]),
+        q: minimal_be(&primes[1]),
+        u: minimal_be(&u),
         dp,
         dq,
     })
+}
+
+/// `x` as minimal big-endian bytes (a single `0x00` for zero). The `rsa`
+/// integers are fixed-width, so the full-width serialization is wiped once
+/// the leading zero bytes are cut off: for p, q, dp, dq and u it is key
+/// material.
+fn minimal_be(x: &rsa::BoxedUint) -> Vec<u8> {
+    let full = zeroize::Zeroizing::new(x.to_be_bytes());
+    let start = full
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(full.len().saturating_sub(1));
+    full[start..].to_vec()
 }
 
 #[cfg(test)]
@@ -178,19 +185,40 @@ mod tests {
     fn load_round_trips_through_der() {
         // Make a key, serialize it to PKCS#8 DER, parse it back, and confirm
         // the public modulus survives the round trip.
-        let mut rng = rand::thread_rng();
-        let key = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("keygen");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("keygen");
         let der = key.to_pkcs8_der().expect("encode der");
         let parsed = parts_from_encoded(der.as_bytes()).expect("parse der");
         use rsa::traits::PublicKeyParts;
-        assert_eq!(parsed.n, key.n().to_bytes_be());
-        assert_eq!(parsed.e, key.e().to_bytes_be());
+        assert_eq!(*parsed.n, *key.n_bytes());
+        assert_eq!(*parsed.e, *key.e_bytes());
+    }
+
+    #[test]
+    fn crt_parts_agree_with_the_key() {
+        use rsa::traits::PrivateKeyParts;
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("keygen");
+        let der = key.to_pkcs8_der().expect("encode der");
+        let parsed = parts_from_encoded(der.as_bytes()).expect("parse der");
+        let int = |b: &[u8]| rsa::BoxedUint::from_be_slice_vartime(b);
+        let (p, q, u) = (int(&parsed.p), int(&parsed.q), int(&parsed.u));
+        assert_eq!(p, *key.primes()[0]);
+        assert_eq!(q, *key.primes()[1]);
+        // u = q⁻¹ mod p, checked against the crate's separate inversion and
+        // by multiplying back.
+        assert_eq!(u, key.crt_coefficient().expect("coefficient"));
+        let p_nz = p.to_nz().expect("p is non-zero");
+        assert_eq!(u.mul_mod(&q, &p_nz), rsa::BoxedUint::one());
+        // Minimal encoding: no leading zero byte on any part.
+        for part in [
+            &parsed.p, &parsed.q, &parsed.u, &parsed.dp, &parsed.dq, &parsed.n,
+        ] {
+            assert_ne!(part[0], 0);
+        }
     }
 
     #[test]
     fn accepts_3072() {
-        let mut rng = rand::thread_rng();
-        let key = rsa::RsaPrivateKey::new(&mut rng, 3072).expect("keygen");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 3072).expect("keygen");
         let der = key.to_pkcs8_der().expect("encode der");
         let parsed = parts_from_encoded(der.as_bytes()).expect("parse der");
         assert_eq!(parsed.n.len(), 384);
@@ -199,8 +227,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_sizes() {
         // A 1024-bit key (faster to generate) must be size-rejected.
-        let mut rng = rand::thread_rng();
-        let key = rsa::RsaPrivateKey::new(&mut rng, 1024).expect("keygen");
+        let key = rsa::PrivateKey::new(&mut getrandom::SysRng, 1024).expect("keygen");
         let der = key.to_pkcs8_der().expect("encode der");
         // Avoid `{:?}` on the Ok value — RsaKeyParts deliberately isn't Debug
         // (it holds private-key bytes). Match on the error via Display.

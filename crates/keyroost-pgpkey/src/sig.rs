@@ -67,11 +67,12 @@ impl Signer for HostSigner<'_> {
     fn sign_digest(&mut self, hash: Hash, digest: &[u8]) -> Result<Vec<Vec<u8>>> {
         match &self.0.material {
             Material::Rsa { n, e, d, p, q, .. } => {
-                use rsa::{BigUint, Pkcs1v15Sign, RsaPrivateKey};
-                let b = BigUint::from_bytes_be;
-                let key = RsaPrivateKey::from_components(b(n), b(e), b(d), vec![b(p), b(q)])
+                use rsa::{BoxedUint, Pkcs1v15Sign, PrivateKey};
+                let b = BoxedUint::from_be_slice_vartime;
+                let key = PrivateKey::from_components(b(n), b(e), b(d), vec![b(p), b(q)])
                     .map_err(crypto)?;
-                // `rsa` 0.9 takes the hash types of its own `sha2` generation.
+                // The hash types come from `rsa`'s own `sha2` re-export, whose
+                // `oid` feature `Pkcs1v15Sign::new` needs.
                 let scheme = match hash {
                     Hash::Sha256 => Pkcs1v15Sign::new::<rsa::sha2::Sha256>(),
                     Hash::Sha384 => Pkcs1v15Sign::new::<rsa::sha2::Sha384>(),
@@ -446,9 +447,9 @@ mod tests {
     fn verify(key: &KeyPart, hash: u8, digest: &[u8], mpis: &[Vec<u8>]) {
         match &key.material {
             Material::Rsa { n, e, .. } => {
-                use rsa::{BigUint, Pkcs1v15Sign, RsaPublicKey};
-                let pk = RsaPublicKey::new(BigUint::from_bytes_be(n), BigUint::from_bytes_be(e))
-                    .unwrap();
+                use rsa::{BoxedUint, Pkcs1v15Sign, PublicKey};
+                let b = BoxedUint::from_be_slice_vartime;
+                let pk = PublicKey::new(b(n), b(e)).unwrap();
                 assert_eq!(hash, 8);
                 assert_eq!(mpis.len(), 1);
                 let s = pad(&mpis[0], n.len());

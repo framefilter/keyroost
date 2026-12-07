@@ -22,7 +22,9 @@ keyroost-piv = { path = "../keyroost-piv", version = "0.17.0" }
 # RustCrypto crate, not a `p384` feature — NIST curves each get their own
 # crate in that family) was added for EccP521; same `ecdh` feature, same
 # default-on `ecdsa` feature as `p384`.
-rsa = "0.9"
+# `pkcs1v15` for the signature check; no `getrandom` (default in rsa 0.10),
+# since verification needs no randomness.
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15"] }
 p256 = { version = "0.14", features = ["ecdh"] }
 p384 = { version = "0.14", features = ["ecdh"] }
 p521 = { version = "0.14", features = ["ecdh"] }
@@ -30,3 +32,6 @@ ed25519-dalek = "3"
 x25519-dalek = "3"
 zeroize = "1"
 
+[dev-dependencies]
+# The tests read their fixed RSA "card" key from PKCS#8.
+rsa = { version = "0.10", default-features = false, features = ["pkcs1v15", "encoding"] }

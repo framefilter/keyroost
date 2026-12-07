@@ -8,7 +8,7 @@
 
 use keyroost_openpgp::{ecdh_kdf_params, AlgorithmInformation, Curve, EccKind, KeyAlg, KeyCrt};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::{BigUint, RsaPrivateKey};
+use rsa::{BoxedUint, PrivateKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::packet::{push_mpi, Reader};
@@ -351,41 +351,42 @@ fn ec_random(curve: Curve) -> Result<Zeroizing<Vec<u8>>> {
 /// RSA material from `n, e, d` and the two primes in any order: orders them
 /// `p < q`, checks they make a valid key, and derives both CRT coefficients.
 fn rsa_material(n: &[u8], e: &[u8], d: &[u8], a: &[u8], b: &[u8]) -> Result<Material> {
-    let (a, b) = (
-        Zeroizing::new(BigUint::from_bytes_be(a)),
-        Zeroizing::new(BigUint::from_bytes_be(b)),
-    );
+    let int = BoxedUint::from_be_slice_vartime;
+    let (a, b) = (Zeroizing::new(int(a)), Zeroizing::new(int(b)));
     let (p, q) = if *a < *b { (a, b) } else { (b, a) };
-    let n_big = BigUint::from_bytes_be(n);
-    let e_big = BigUint::from_bytes_be(e);
-    let d_big = Zeroizing::new(BigUint::from_bytes_be(d));
-    let key = RsaPrivateKey::from_components(
-        n_big,
-        e_big,
-        (*d_big).clone(),
-        vec![(*p).clone(), (*q).clone()],
-    )
-    .map_err(|_| mismatch())?;
-    // Checks n = p*q and that d inverts e modulo each prime minus one.
+    // Checks n = p*q and that d inverts e modulo each prime minus one, and
+    // precomputes dp, dq and the CRT coefficient.
+    let key = PrivateKey::from_components(int(n), int(e), int(d), vec![(*p).clone(), (*q).clone()])
+        .map_err(|_| mismatch())?;
     key.validate().map_err(|_| mismatch())?;
-    let one = BigUint::from(1u32);
-    let two = BigUint::from(2u32);
-    // Both moduli are prime, so a⁻¹ = a^(m-2) mod m (Fermat).
-    let u_pgp = Zeroizing::new(p.modpow(&(&*q - &two), &q));
-    let u_card = Zeroizing::new(q.modpow(&(&*p - &two), &p));
-    let dp = Zeroizing::new(&*d_big % (&*p - &one));
-    let dq = Zeroizing::new(&*d_big % (&*q - &one));
+    // The key keeps the primes in the order given: `[p, q]`.
+    let primes = key.primes();
+    let u_pgp =
+        Zeroizing::new(Option::from(primes[0].invert_odd_mod(&primes[1])).ok_or_else(mismatch)?);
+    let u_card = Zeroizing::new(key.crt_coefficient().ok_or_else(mismatch)?);
     Ok(Material::Rsa {
-        n: key.n().to_bytes_be(),
-        e: key.e().to_bytes_be(),
-        d: d_big.to_bytes_be(),
-        p: p.to_bytes_be(),
-        q: q.to_bytes_be(),
-        u_pgp: u_pgp.to_bytes_be(),
-        u_card: u_card.to_bytes_be(),
-        dp: dp.to_bytes_be(),
-        dq: dq.to_bytes_be(),
+        n: minimal_be(key.n()),
+        e: minimal_be(key.e()),
+        d: minimal_be(key.d()),
+        p: minimal_be(&p),
+        q: minimal_be(&q),
+        u_pgp: minimal_be(&u_pgp),
+        u_card: minimal_be(&u_card),
+        dp: minimal_be(key.dp().ok_or_else(mismatch)?),
+        dq: minimal_be(key.dq().ok_or_else(mismatch)?),
     })
+}
+
+/// `x` as minimal big-endian bytes (a single `0x00` for zero), the form
+/// OpenPGP MPIs and the card take. The `rsa` integers are fixed-width; the
+/// full-width serialization is wiped once the leading zeros are cut off.
+fn minimal_be(x: &BoxedUint) -> Vec<u8> {
+    let full = Zeroizing::new(x.to_be_bytes());
+    let start = full
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(full.len().saturating_sub(1));
+    full[start..].to_vec()
 }
 
 /// Fill `buf` from the operating system's random source.
@@ -394,24 +395,21 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> Result<()> {
         .map_err(|e| Error::Crypto(format!("the system's random number source failed: {e}")))
 }
 
-/// Generate an RSA key of `bits`. A random source that is already down is
-/// an error; one that fails partway through the prime search still panics
-/// inside the `rsa` crate, which offers no fallible API for this.
+/// Generate an RSA key of `bits`. A failing random source is an error.
 fn rsa_generate(bits: usize) -> Result<Material> {
-    // `rsa` 0.9 takes the RNG of its own `rand_core` generation, whose
-    // `OsRng` panics if the OS source fails mid-search. Probe the source
-    // first so a source that is already down is an error, not a panic.
+    // Probe the source first so a source that is already down reports the
+    // same error as everywhere else in this crate; one that fails partway
+    // through the prime search comes back as an `rsa` error.
     fill_random(&mut [0u8; 1])?;
-    let mut key = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, bits)
-        .map_err(|e| Error::Crypto(e.to_string()))?;
-    key.precompute().map_err(|e| Error::Crypto(e.to_string()))?;
+    let key =
+        PrivateKey::new(&mut getrandom::SysRng, bits).map_err(|e| Error::Crypto(e.to_string()))?;
     let primes = key.primes();
     let (a, b) = (
-        Zeroizing::new(primes[0].to_bytes_be()),
-        Zeroizing::new(primes[1].to_bytes_be()),
+        Zeroizing::new(minimal_be(&primes[0])),
+        Zeroizing::new(minimal_be(&primes[1])),
     );
-    let d = Zeroizing::new(key.d().to_bytes_be());
-    rsa_material(&key.n().to_bytes_be(), &key.e().to_bytes_be(), &d, &a, &b)
+    let d = Zeroizing::new(minimal_be(key.d()));
+    rsa_material(&minimal_be(key.n()), &minimal_be(key.e()), &d, &a, &b)
 }
 
 fn weierstrass(curve: Curve, ecdh: bool) -> Result<Material> {
@@ -891,8 +889,8 @@ mod tests {
 
     #[test]
     fn rsa_parts_satisfy_both_crt_conventions() {
-        use rsa::BigUint;
-        let one = BigUint::from(1u32);
+        let one = BoxedUint::one();
+        let int = BoxedUint::from_be_slice_vartime;
         for part in generate(KeyType::Rsa2048, 1).unwrap() {
             let Material::Rsa {
                 p,
@@ -907,17 +905,17 @@ mod tests {
             else {
                 panic!("RSA key type gave non-RSA material");
             };
-            let (p, q) = (BigUint::from_bytes_be(p), BigUint::from_bytes_be(q));
-            let (u_pgp, u_card) = (
-                BigUint::from_bytes_be(u_pgp),
-                BigUint::from_bytes_be(u_card),
-            );
-            let d = BigUint::from_bytes_be(d);
+            let (p, q) = (int(p), int(q));
+            let (u_pgp, u_card) = (int(u_pgp), int(u_card));
+            let d = int(d);
             assert!(p < q, "OpenPGP wants p < q");
-            assert_eq!((&u_pgp * &p) % &q, one, "u_pgp = p^-1 mod q");
-            assert_eq!((&u_card * &q) % &p, one, "u_card = q^-1 mod p");
-            assert_eq!(BigUint::from_bytes_be(dp), &d % (&p - &one));
-            assert_eq!(BigUint::from_bytes_be(dq), &d % (&q - &one));
+            let (p_nz, q_nz) = (p.to_nz().unwrap(), q.to_nz().unwrap());
+            assert_eq!(u_pgp.mul_mod(&p, &q_nz), one, "u_pgp = p^-1 mod q");
+            assert_eq!(u_card.mul_mod(&q, &p_nz), one, "u_card = q^-1 mod p");
+            let p1 = p.wrapping_sub(&one).to_nz().unwrap();
+            let q1 = q.wrapping_sub(&one).to_nz().unwrap();
+            assert_eq!(int(dp), d.rem(&p1));
+            assert_eq!(int(dq), d.rem(&q1));
         }
     }
 

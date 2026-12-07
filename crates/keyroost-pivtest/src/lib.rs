@@ -415,11 +415,7 @@ fn prepare_sign(alg: KeyAlg, pubkey: &PublicKey) -> Result<Challenge, TestError>
 }
 
 fn verify_rsa_sig(modulus: &[u8], exponent: &[u8], sig: &[u8]) -> Result<(), TestError> {
-    let key = rsa::RsaPublicKey::new(
-        rsa::BigUint::from_bytes_be(modulus),
-        rsa::BigUint::from_bytes_be(exponent),
-    )
-    .map_err(|_| TestError::BadPublicKey("invalid RSA public key"))?;
+    let key = rsa_public_key(modulus, exponent)?;
     let scheme = rsa::Pkcs1v15Sign {
         hash_len: Some(64),
         prefix: SHA512_DIGESTINFO_PREFIX.to_vec().into_boxed_slice(),
@@ -491,20 +487,37 @@ fn ecc_point(pk: &PublicKey) -> Result<&[u8], TestError> {
     }
 }
 
+/// The largest RSA modulus the self-test accepts, in bits: the largest PIV
+/// RSA key, and the limit the checks have always had.
+const RSA_MAX_BITS: usize = 4096;
+
+/// The card's RSA public key, checked for shape: an odd modulus of at most
+/// [`RSA_MAX_BITS`] bits and a valid public exponent. No lower size bound —
+/// the padding steps above already refuse a modulus too small to hold the
+/// test block.
+fn rsa_public_key(modulus: &[u8], exponent: &[u8]) -> Result<rsa::PublicKey, TestError> {
+    rsa::PublicKey::new_with_size_limits(
+        rsa::BoxedUint::from_be_slice_vartime(modulus),
+        rsa::BoxedUint::from_be_slice_vartime(exponent),
+        0..=RSA_MAX_BITS,
+    )
+    .map_err(|_| TestError::BadPublicKey("invalid RSA public key"))
+}
+
 /// `m^e mod n`, left-padded to `k` bytes. Validates the key shape through
-/// [`rsa::RsaPublicKey::new`] first.
+/// [`rsa_public_key`] first.
 fn rsa_public_op(
     modulus: &[u8],
     exponent: &[u8],
     m: &[u8],
     k: usize,
 ) -> Result<Vec<u8>, TestError> {
-    let n = rsa::BigUint::from_bytes_be(modulus);
-    let e = rsa::BigUint::from_bytes_be(exponent);
-    rsa::RsaPublicKey::new(n.clone(), e.clone())
-        .map_err(|_| TestError::BadPublicKey("invalid RSA public key"))?;
-    let c = rsa::BigUint::from_bytes_be(m).modpow(&e, &n);
-    let be = c.to_bytes_be();
+    use rsa::traits::PublicKeyParts;
+    let key = rsa_public_key(modulus, exponent)?;
+    // Reduce first: Montgomery form wants a base below the modulus, at its width.
+    let base = rsa::BoxedUint::from_be_slice_vartime(m).rem(key.n());
+    let c = base.pow_mod(key.e(), key.n_params().modulus());
+    let be = c.to_be_bytes_trimmed_vartime().into_vec();
     Ok(if be.len() >= k {
         be
     } else {

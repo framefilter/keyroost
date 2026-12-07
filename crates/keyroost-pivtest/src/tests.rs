@@ -48,22 +48,23 @@ BtVqYRn838qTnnlTryNJ4D4djKEftqgTCyQeZHjJ5293fy/zAkUrfrDqHm+ueeY9
 O/jnL7juIyD8/g==
 -----END PRIVATE KEY-----";
 
-fn card_rsa() -> rsa::RsaPrivateKey {
-    rsa::RsaPrivateKey::from_pkcs8_pem(CARD_RSA_1024_PKCS8).expect("fixed test RSA key parses")
+fn card_rsa() -> rsa::PrivateKey {
+    rsa::PrivateKey::from_pkcs8_pem(CARD_RSA_1024_PKCS8).expect("fixed test RSA key parses")
 }
 
-fn rsa_pub(key: &rsa::RsaPrivateKey) -> PublicKey {
+fn rsa_pub(key: &rsa::PrivateKey) -> PublicKey {
     PublicKey::Rsa {
-        modulus: key.n().to_bytes_be(),
-        exponent: key.e().to_bytes_be(),
+        modulus: key.n_bytes().into_vec(),
+        exponent: key.e_bytes().into_vec(),
     }
 }
 
-/// Raw RSA primitive `x^exp mod n`, left-padded to `k` — the operation a PIV
-/// card performs for both decrypt and sign.
-fn rsa_raw(x: &[u8], exp: &rsa::BigUint, n: &rsa::BigUint, k: usize) -> Vec<u8> {
-    let y = rsa::BigUint::from_bytes_be(x).modpow(exp, n);
-    let be = y.to_bytes_be();
+/// Raw RSA primitive `x^d mod n` with the card key, left-padded to `k` — the
+/// operation a PIV card performs for both decrypt and sign.
+fn rsa_raw(x: &[u8], key: &rsa::PrivateKey, k: usize) -> Vec<u8> {
+    let base = rsa::BoxedUint::from_be_slice_vartime(x).rem(key.n());
+    let y = base.pow_mod(key.d(), key.n_params().modulus());
+    let be = y.to_be_bytes_trimmed_vartime().into_vec();
     if be.len() >= k {
         be
     } else {
@@ -73,12 +74,30 @@ fn rsa_raw(x: &[u8], exp: &rsa::BigUint, n: &rsa::BigUint, k: usize) -> Vec<u8> 
     }
 }
 
+/// The RSA key-shape window: odd modulus up to 4096 bits, no lower bound
+/// (the padding checks refuse a modulus too small for the test block).
+#[test]
+fn rsa_public_key_size_window() {
+    let e = [0x01, 0x00, 0x01];
+    let odd = |bits: usize| vec![0xFF; bits / 8];
+    assert!(rsa_public_key(&odd(512), &e).is_ok());
+    assert!(rsa_public_key(&odd(4096), &e).is_ok());
+    assert!(matches!(
+        rsa_public_key(&odd(4104), &e),
+        Err(TestError::BadPublicKey("invalid RSA public key"))
+    ));
+    let mut even = odd(2048);
+    *even.last_mut().unwrap() = 0xFE;
+    assert!(rsa_public_key(&even, &e).is_err());
+    assert!(rsa_public_key(&odd(2048), &[0x02]).is_err());
+}
+
 #[test]
 fn decrypt_round_trips_rsa() {
     let key = card_rsa();
-    let k = key.n().to_bytes_be().len();
+    let k = key.size();
     let ch = prepare(SelfTest::Decrypt, KeyAlg::Rsa1024, &rsa_pub(&key)).unwrap();
-    let reply = rsa_raw(&ch.card_input, key.d(), key.n(), k);
+    let reply = rsa_raw(&ch.card_input, &key, k);
     ch.verify(&reply).unwrap();
 
     let mut bad = reply.clone();
@@ -92,9 +111,9 @@ fn decrypt_round_trips_rsa() {
 #[test]
 fn sign_round_trips_rsa() {
     let key = card_rsa();
-    let k = key.n().to_bytes_be().len();
+    let k = key.size();
     let ch = prepare(SelfTest::Sign, KeyAlg::Rsa1024, &rsa_pub(&key)).unwrap();
-    let sig = rsa_raw(&ch.card_input, key.d(), key.n(), k);
+    let sig = rsa_raw(&ch.card_input, &key, k);
     ch.verify(&sig).unwrap();
 
     let mut bad = sig.clone();
@@ -265,13 +284,11 @@ fn prepare_rejects_unsupported_combo() {
 #[test]
 fn run_rsa_covers_decrypt_and_sign_skips_key_agree() {
     let key = card_rsa();
-    let n = key.n().clone();
-    let d = key.d().clone();
-    let k = key.n().to_bytes_be().len();
+    let k = key.size();
     let results = run(
         KeyAlg::Rsa1024,
         &rsa_pub(&key),
-        |_op, input| -> Result<Vec<u8>, String> { Ok(rsa_raw(input, &d, &n, k)) },
+        |_op, input| -> Result<Vec<u8>, String> { Ok(rsa_raw(input, &key, k)) },
     );
     assert_eq!(
         results,
