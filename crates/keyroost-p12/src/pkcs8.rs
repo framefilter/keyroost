@@ -344,8 +344,11 @@ fn check_rsa_consistent(
 /// `d mod φ(n)`. `rsa` 0.10 refuses `d ≥ n`, which `rsa` 0.9 took; φ(n) =
 /// (p−1)(q−1) is a multiple of p−1 and q−1, so reducing mod φ(n) keeps
 /// `d mod (p−1)` and `d mod (q−1)`, and with them the CRT parts and every
-/// signature. If `p` or `q` is not above 1, `d` is left as it is for the
-/// constructor to refuse. Every intermediate is wiped.
+/// signature. Nothing here checks the key; the constructor does. If `p` or
+/// `q` is 1, φ is 0 and `d` is passed on as it is. If `p` or `q` is 0, the
+/// subtraction wraps and the reduction still runs on a meaningless φ. In
+/// both cases the constructor refuses the key, as p·q ≠ n or d ≥ n. Every
+/// intermediate is wiped.
 fn usable_d(d: &BoxedUint, n: &BoxedUint, p: &BoxedUint, q: &BoxedUint) -> BoxedUint {
     if *d < *n {
         return d.clone();

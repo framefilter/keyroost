@@ -379,12 +379,27 @@ fn rsa_material(n: &[u8], e: &[u8], d: &[u8], a: &[u8], b: &[u8]) -> Result<Mate
 
 /// A secret RSA integer (`d`, `p`, `q`) decoded at the width of the modulus
 /// `n`, the width the key keeps it at, so building the key does not copy it
-/// into a wider buffer and leave the first one unwiped. A value with more
-/// bytes than `n` keeps its own width. `None` only for an absurd length.
+/// into a buffer of another size and leave the first one unwiped. Leading
+/// zero bytes of both are ignored: an MPI may overstate its bit count (a
+/// hand-made backup), and the constructor sizes everything by `n`'s real
+/// width. A value longer than `n` keeps its own width. `None` only for an
+/// absurd length.
 pub(crate) fn rsa_secret(x: &[u8], n: &[u8]) -> Option<Zeroizing<BoxedUint>> {
+    let (x, n) = (trim_zeros(x), trim_zeros(n));
     let bits = |v: &[u8]| u32::try_from(v.len()).ok()?.checked_mul(8);
-    let width = bits(n)?.max(bits(x)?);
+    // At least one byte's width, so an empty MPI still makes an integer.
+    let width = bits(n)?.max(bits(x)?).max(8);
     BoxedUint::from_be_slice(x, width).ok().map(Zeroizing::new)
+}
+
+/// `x` without its leading zero bytes; zero keeps one byte, as in
+/// [`minimal_be`].
+fn trim_zeros(x: &[u8]) -> &[u8] {
+    let start = x
+        .iter()
+        .position(|&b| b != 0)
+        .unwrap_or(x.len().saturating_sub(1));
+    &x[start..]
 }
 
 /// The RSA private key from `n, e, d` and the primes in the order given,
@@ -398,7 +413,7 @@ pub(crate) fn rsa_private_key(
     p: &BoxedUint,
     q: &BoxedUint,
 ) -> core::result::Result<PrivateKey, rsa::Error> {
-    let n = BoxedUint::from_be_slice_vartime(n);
+    let n = BoxedUint::from_be_slice_vartime(trim_zeros(n));
     let d = usable_d(d, &n, p, q);
     PrivateKey::from_components_with_wide_primes(
         n,
@@ -412,8 +427,11 @@ pub(crate) fn rsa_private_key(
 /// `d mod φ(n)`. `rsa` 0.10 refuses `d ≥ n`, which `rsa` 0.9 took; φ(n) =
 /// (p−1)(q−1) is a multiple of p−1 and q−1, so reducing mod φ(n) keeps
 /// `d mod (p−1)` and `d mod (q−1)`, and with them the CRT parts and every
-/// signature. If `p` or `q` is not above 1, `d` is left as it is for the
-/// constructor to refuse. Every intermediate is wiped.
+/// signature. Nothing here checks the key; the constructor does. If `p` or
+/// `q` is 1, φ is 0 and `d` is passed on as it is. If `p` or `q` is 0, the
+/// subtraction wraps and the reduction still runs on a meaningless φ. In
+/// both cases the constructor refuses the key, as p·q ≠ n or d ≥ n. Every
+/// intermediate is wiped.
 fn usable_d(d: &BoxedUint, n: &BoxedUint, p: &BoxedUint, q: &BoxedUint) -> BoxedUint {
     if *d < *n {
         return d.clone();
@@ -1107,6 +1125,69 @@ mod tests {
             .expect("restores");
         assert_eq!(back.fingerprint(), part.fingerprint());
         assert_eq!(*back.secret_mpis(), *part.secret_mpis());
+    }
+
+    /// MPIs that overstate their bit count (leading zero bytes, as a
+    /// hand-made backup might have) restore to the same key. The secrets are
+    /// decoded at exactly the width the key keeps them at, so the `rsa`
+    /// constructor makes no resized copy of them. The padding covers one
+    /// extra byte (one more limb) and nine (two more limbs).
+    #[test]
+    fn zero_padded_rsa_mpis_restore_to_the_same_key() {
+        use super::unbalanced::{unhex, D, N, P, Q};
+        // An MPI of `v` with `pad` leading zero bytes, its bit count
+        // counting them.
+        let padded = |v: &[u8], pad: usize| {
+            let v = trim_zeros(v);
+            let bits = u16::try_from((v.len() + pad) * 8).unwrap();
+            let mut out = bits.to_be_bytes().to_vec();
+            out.resize(2 + pad, 0);
+            out.extend_from_slice(v);
+            out
+        };
+        let generated = match &generate(KeyType::Rsa2048, 1).unwrap()[0].material {
+            Material::Rsa { n, d, p, q, .. } => [n.clone(), d.clone(), p.clone(), q.clone()],
+            _ => panic!("not RSA"),
+        };
+        for [n, d, p, q] in [[unhex(N), unhex(D), unhex(P), unhex(Q)], generated] {
+            let part = KeyPart {
+                material: rsa_material(&n, &[1, 0, 1], &d, &p, &q).unwrap(),
+                created: 1,
+            };
+            let Material::Rsa { u_pgp, .. } = &part.material else {
+                panic!("not RSA");
+            };
+            let mut body = part.public_body()[..6].to_vec();
+            body.extend(padded(&n, 3));
+            body.extend(padded(&[1, 0, 1], 0));
+            for pad in [1, 9] {
+                let mut secret = padded(&d, pad);
+                for v in [&p, &q, u_pgp] {
+                    secret.extend(padded(v, pad));
+                }
+                let back = KeyPart::from_secret(part.algo_id(), &body, &secret)
+                    .expect("padded MPIs restore");
+                assert_eq!(back.fingerprint(), part.fingerprint(), "pad {pad}");
+                assert_eq!(*back.secret_mpis(), *part.secret_mpis(), "pad {pad}");
+
+                let padded_n = [vec![0; 3], n.clone()].concat();
+                let width = |v: &[u8]| {
+                    let v = [vec![0; pad], v.to_vec()].concat();
+                    rsa_secret(&v, &padded_n).unwrap().bits_precision()
+                };
+                let key = rsa_private_key(
+                    &padded_n,
+                    &[1, 0, 1],
+                    &rsa_secret(&d, &n).unwrap(),
+                    &rsa_secret(&p, &n).unwrap(),
+                    &rsa_secret(&q, &n).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(width(&d), key.d().bits_precision(), "pad {pad}");
+                assert_eq!(width(&p), key.primes()[0].bits_precision(), "pad {pad}");
+                assert_eq!(width(&q), key.primes()[1].bits_precision(), "pad {pad}");
+            }
+        }
     }
 
     /// A private exponent d ≥ n loads (as with `rsa` 0.9) and is kept as
