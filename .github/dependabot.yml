@@ -59,15 +59,12 @@ updates:
         versions: ['>=0.13']
       - dependency-name: getrandom
         versions: ['>=0.5']
-      # rsa 0.9 (the scoped RSA exception) still takes the rand 0.8 /
-      # rand_core 0.6 interfaces; keyroost-rsakey's tests feed it rand 0.8.
-      # Drop when a stable rsa 0.10 ships (only release candidates so far).
-      - dependency-name: rand
-        versions: ['>=0.9']
-      # rsa itself: keyroost-pgpkey signs and generates through rsa 0.9's own
-      # sha2 / rand_core re-exports, so 0.10 is a deliberate upgrade too.
+      # rsa (the scoped RSA exception) moved to 0.10 with the RustCrypto
+      # generation above (crypto-bigint, rand_core 0.10, sha2 0.11); its
+      # 0.10.x patches are welcome, a next breaking release is a deliberate
+      # upgrade like the rest.
       - dependency-name: rsa
-        versions: ['>=0.10']
+        versions: ['>=0.11']
       # p256, p384, p521 and k256 moved to elliptic-curve 0.14 together
       # (#212); their 0.14.x patches are welcome. They share one
       # `ToSec1Point` trait (from p256's re-export) in keyroost-pivtest and
