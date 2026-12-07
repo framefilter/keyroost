@@ -15,13 +15,14 @@ workspace = true
 # exception: RSA PKCS#1/PKCS#8 parsing and CRT math are security-critical
 # and not something to hand-roll. Confining `rsa` here keeps the protocol
 # crates dependency-free and lets both front-ends (keyroostctl, keyroost) share the
-# exact same key path. `rsa` re-exports the pkcs1/pkcs8 decoders we use.
-rsa = "0.9"
+# exact same key path. `rsa` re-exports the pkcs1/pkcs8 decoders we use
+# (its `encoding` feature); nothing here needs its RNG.
+rsa = { version = "0.10", default-features = false, features = ["encoding"] }
 # Part of the same scoped exception: `rsa` already pulls zeroize in, and the
 # workspace-wide forbid(unsafe_code) rules out a hand-rolled volatile wipe.
 # Used to scrub the extracted CRT components on drop.
 zeroize = "1"
 
 [dev-dependencies]
-# The tests make throwaway keys to parse back.
-rand = "0.8"
+# The tests make throwaway keys to parse back, drawing on the OS RNG.
+getrandom = { version = "0.4", features = ["sys_rng"] }

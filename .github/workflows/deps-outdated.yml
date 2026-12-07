@@ -2,10 +2,10 @@ name: Outdated dependencies
 
 # A monthly DRIFT report — not a gate. Surfaces how far behind each direct
 # dependency is, including the dependabot-ignored ones (egui/eframe, the
-# RustCrypto cipher/digest stack, rsa/rand). Dependabot is silenced for those on
+# RustCrypto cipher/digest stack, rsa). Dependabot is silenced for those on
 # purpose (they need deliberate, lock-step upgrades), so nothing else tells you
-# when a bump becomes possible — e.g. a rand-0.9-compatible `rsa`, or an `egui`
-# release carrying the #48 Wayland input fix. This is where you'll see it.
+# when a bump becomes possible — e.g. the next RustCrypto generation, or an
+# `egui` release carrying the #48 Wayland input fix. This is where you'll see it.
 on:
   schedule:
     - cron: '0 9 1 * *' # 09:00 UTC, 1st of each month

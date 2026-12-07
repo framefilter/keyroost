@@ -8,7 +8,7 @@ use core::fmt;
 
 use keyroost_piv::{KeyAlg, PublicKey};
 use rsa::traits::{PrivateKeyParts, PublicKeyParts};
-use rsa::{BigUint, RsaPrivateKey};
+use rsa::{BoxedUint, PrivateKey};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::ber::{children, read_tlv, Tlv};
@@ -299,24 +299,71 @@ fn check_rsa_consistent(
     qinv: &[u8],
 ) -> Result<(), P12Error> {
     const DISAGREE: P12Error = P12Error::Malformed("RSA key parts don't agree");
-    let key = RsaPrivateKey::from_components(
-        BigUint::from_bytes_be(n),
-        BigUint::from_bytes_be(e),
-        BigUint::from_bytes_be(d),
-        vec![BigUint::from_bytes_be(p), BigUint::from_bytes_be(q)],
+    let int = BoxedUint::from_be_slice_vartime;
+    // Secrets at the modulus width (the width the key keeps them at), so the
+    // constructor does not copy them into a wider buffer.
+    let bits = |v: &[u8]| u32::try_from(v.len()).ok()?.checked_mul(8);
+    let secret = |x: &[u8]| {
+        let width = bits(n)?.max(bits(x)?);
+        BoxedUint::from_be_slice(x, width).ok().map(Zeroizing::new)
+    };
+    let (Some(d), Some(p), Some(q)) = (secret(d), secret(p), secret(q)) else {
+        return Err(DISAGREE);
+    };
+    let n_int = int(n);
+    // Every key `rsa` 0.9 took passes: the wide-primes constructor takes
+    // primes that are not each at most half the modulus width, and a d ≥ n
+    // (which `rsa` 0.10 refuses) is checked as d mod φ(n); dp and dq are
+    // unchanged by that.
+    let d = usable_d(&d, &n_int, &p, &q);
+    let key = PrivateKey::from_components_with_wide_primes(
+        n_int,
+        int(e),
+        d,
+        vec![(*p).clone(), (*q).clone()],
     )
     .map_err(|_| DISAGREE)?;
-    let same = |derived: Option<BigUint>, stored: &[u8]| {
-        derived.is_some_and(|v| v.to_bytes_be() == stored)
+    // Compared as numbers: the stored parts are minimal big-endian, the
+    // derived ones fixed-width.
+    let same = |derived: Option<&BoxedUint>, stored: &[u8]| {
+        derived.is_some_and(|v| *v == *Zeroizing::new(int(stored)))
     };
-    if same(key.dp().cloned(), dp)
-        && same(key.dq().cloned(), dq)
-        && same(key.crt_coefficient(), qinv)
-        && key.n().to_bytes_be() == n
+    let derived_qinv = key.crt_coefficient().map(Zeroizing::new);
+    if same(key.dp(), dp)
+        && same(key.dq(), dq)
+        && same(derived_qinv.as_deref(), qinv)
+        && *key.n().as_ref() == int(n)
     {
         Ok(())
     } else {
         Err(DISAGREE)
+    }
+}
+
+/// The private exponent to build the key with: `d` itself when `d < n`, else
+/// `d mod φ(n)`. `rsa` 0.10 refuses `d ≥ n`, which `rsa` 0.9 took; φ(n) =
+/// (p−1)(q−1) is a multiple of p−1 and q−1, so reducing mod φ(n) keeps
+/// `d mod (p−1)` and `d mod (q−1)`, and with them the CRT parts and every
+/// signature. Nothing here checks the key; the constructor does. If `p` or
+/// `q` is 1, φ is 0 and `d` is passed on as it is. If `p` or `q` is 0, the
+/// subtraction wraps and the reduction still runs on a meaningless φ. In
+/// both cases the constructor refuses the key, as p·q ≠ n or d ≥ n. Every
+/// intermediate is wiped.
+fn usable_d(d: &BoxedUint, n: &BoxedUint, p: &BoxedUint, q: &BoxedUint) -> BoxedUint {
+    if *d < *n {
+        return d.clone();
+    }
+    let one = BoxedUint::one();
+    let p1 = Zeroizing::new(p.wrapping_sub(&one));
+    let q1 = Zeroizing::new(q.wrapping_sub(&one));
+    match p1.wrapping_mul(&*q1).into_nz().into_option() {
+        Some(phi) => {
+            let phi = Zeroizing::new(phi);
+            let (quotient, rem) = d.div_rem(&phi);
+            drop(Zeroizing::new(quotient));
+            rem
+        }
+        None => d.clone(),
     }
 }
 
@@ -532,5 +579,139 @@ mod rsa_tests {
             parse(&der).err(),
             Some(P12Error::Unsupported("multi-prime RSA"))
         );
+    }
+
+    /// A valid RSA-2048 key (e = 65537) whose primes are 900 and 1148 bits, so
+    /// they are not each at most half the modulus width (an unbalanced key).
+    /// `rsa` 0.9 accepted such keys; keyroost must keep accepting them. Made
+    /// once with a seeded Miller-Rabin search, d = e^-1 mod lcm(p-1, q-1).
+    const UNBALANCED_N: &str = concat!(
+        "e7a4948232aacee9d8e421089c9f7724b5acd39de97959674840ca8e87f4887a",
+        "ca32fc87b33da3ed99352632ddffd0a3fdbd9cd05bf061bfdfcd4a6f0c8c00a6",
+        "afca86ed715671b9b819e07e55636a6389fac64b523c500bafb7e6af27e12592",
+        "012f99561e1933fdd856acfa5e1d8ff22b75bdbbd248853136fbbbc0ee7594c9",
+        "c24bf2490779b2e148d18bea72be8471dfe58c59bd70b9c9e8e5450f98f917e2",
+        "7925b027240098778ff59ca3fbafe36c6d2b9ba62bea60c2a1de776dcba6a759",
+        "188c93d9f621fbc63acb6aac36c84248964819aa01a60c0f7d16f166f984a332",
+        "7e39f0183d00643c34eb52837f008019bf5a08e3013d90791e24769cd8987999",
+    );
+    const UNBALANCED_D: &str = concat!(
+        "1ac56170f5265ab4b9bf6ec66a247f5e679d3655461803523d8e586295d997e2",
+        "da06bfbaf6a70170aa9fd2fef6bb738b5a5e4d36e2e34286cc7893394791d01a",
+        "f38ed45e7176703d0aa6f9f41bcdfa2c1014a2916eab0004c3bd7d1c81df424a",
+        "7016e651a6b79ab3c40a8b620199c8caae53a4295daed1538f83209ad272c41d",
+        "f0f1ceb4494fb016d0f71b813d9ba02c925d3b56b93b3107d398aa748c1d4546",
+        "7d97a4656c3bf586a5eaec9a873094d6cfdc56cba74594bb0b26a6fd9771930e",
+        "7242f68ce8110e01dc15c0189c54d6b90e2fc0fb433265a6dae49c27fbd82b79",
+        "e540f0862cd59a910dfe884c5dd3e5d08fdf40f14f6fc9c529bdde41eeed1a01",
+    );
+    const UNBALANCED_P: &str = concat!(
+        "0fccec5c688fbbeb520f2abc05f78f39624d6706994736e24216b5f822f406b3",
+        "27a737a1bda0dda924de56aacb9a5a7a95152a6470432f62dc431d019c776b43",
+        "185e12664b888d2c33730d6fb6771056f168cb72a6da5ae382dcd12d75456b0f",
+        "90fbf8c825df6d88c1cb88f0ad78725e01",
+    );
+    const UNBALANCED_Q: &str = concat!(
+        "0ea9163db7a2819f40f91e53a4d88044e8a798bb1c15dad4a444f14a0a9cf638",
+        "8abd456c4d8068a5afbde35cfc53bd12a2d72be1ca451994520f63a0beaf3deb",
+        "30a07dacd59eb01550dc1a4778148ff743681b3f60dbe3e1214e3ca315d3e8c9",
+        "882e5c4c1c19fb75f6bf5403d9a3799d694f62a1c95610afcb360a5734bcbf60",
+        "6bf28749d5897796d303a00042b44b99",
+    );
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).expect("hex"))
+            .collect()
+    }
+
+    /// A valid key whose primes are not each at most half the modulus width
+    /// passes the consistency check and parses, from a full PKCS#8.
+    #[test]
+    fn unbalanced_rsa_key_parses() {
+        use rsa::pkcs8::EncodePrivateKey;
+        let int = |h: &str| BoxedUint::from_be_slice_vartime(&unhex(h));
+        let key = PrivateKey::from_components_with_wide_primes(
+            int(UNBALANCED_N),
+            int("010001"),
+            int(UNBALANCED_D),
+            vec![int(UNBALANCED_P), int(UNBALANCED_Q)],
+        )
+        .expect("the fixture is a valid key");
+        let der = key.to_pkcs8_der().expect("encode");
+        let parts = parse(der.as_bytes());
+        let Ok(KeyParts::Rsa { n, e, p, q, .. }) = &parts else {
+            panic!("unbalanced key refused: {:?}", parts.err());
+        };
+        assert_eq!(*n, unhex(UNBALANCED_N));
+        assert_eq!(*e, [0x01, 0x00, 0x01]);
+        assert_eq!(*p, unhex(UNBALANCED_P));
+        assert_eq!(*q, unhex(UNBALANCED_Q));
+    }
+
+    /// A private exponent d ≥ n (`rsa` 0.9 took it, `rsa` 0.10 refuses it)
+    /// passes the consistency check and parses, with dp, dq and qinv as
+    /// stored; a wrong dp is still caught.
+    #[test]
+    fn rsa_private_exponent_above_the_modulus_parses() {
+        use rsa::pkcs1::der::{asn1::OctetStringRef, Encode};
+        use rsa::pkcs1::UintRef;
+        use rsa::traits::PrivateKeyParts;
+        let wide = |h: &str| BoxedUint::from_be_slice(&unhex(h), 2048 + 64).unwrap();
+        let one = BoxedUint::one();
+        let phi = wide(UNBALANCED_P)
+            .wrapping_sub(&one)
+            .wrapping_mul(wide(UNBALANCED_Q).wrapping_sub(&one));
+        let big_d = wide(UNBALANCED_D).wrapping_add(&phi);
+        assert!(big_d >= wide(UNBALANCED_N));
+        let big_d = big_d.to_be_bytes_trimmed_vartime();
+        let int = |h: &str| BoxedUint::from_be_slice_vartime(&unhex(h));
+        let key = PrivateKey::from_components_with_wide_primes(
+            int(UNBALANCED_N),
+            int("010001"),
+            int(UNBALANCED_D),
+            vec![int(UNBALANCED_P), int(UNBALANCED_Q)],
+        )
+        .expect("the fixture is a valid key");
+        let t = |x: &BoxedUint| x.to_be_bytes_trimmed_vartime();
+        let (dp, dq) = (t(key.dp().unwrap()), t(key.dq().unwrap()));
+        let qinv = t(&key.crt_coefficient().unwrap());
+        let (n, p, q) = (
+            unhex(UNBALANCED_N),
+            unhex(UNBALANCED_P),
+            unhex(UNBALANCED_Q),
+        );
+        let e = [0x01, 0x00, 0x01];
+        let check = |dp: &[u8]| check_rsa_consistent(&n, &e, &big_d, &p, &q, dp, &dq, &qinv);
+        assert!(check(&dp).is_ok(), "d ≥ n passes");
+        let mut wrong = dp.to_vec();
+        *wrong.last_mut().unwrap() ^= 2;
+        assert!(check(&wrong).is_err(), "a wrong dp is still caught");
+
+        let pkcs1 = rsa::pkcs1::RsaPrivateKeyRef {
+            modulus: UintRef::new(&n).unwrap(),
+            public_exponent: UintRef::new(&e).unwrap(),
+            private_exponent: UintRef::new(&big_d).unwrap(),
+            prime1: UintRef::new(&p).unwrap(),
+            prime2: UintRef::new(&q).unwrap(),
+            exponent1: UintRef::new(&dp).unwrap(),
+            exponent2: UintRef::new(&dq).unwrap(),
+            coefficient: UintRef::new(&qinv).unwrap(),
+            other_prime_infos: None,
+        }
+        .to_der()
+        .unwrap();
+        let der = rsa::pkcs8::PrivateKeyInfoRef::new(
+            rsa::pkcs1::ALGORITHM_ID,
+            OctetStringRef::new(&pkcs1).unwrap(),
+        )
+        .to_der()
+        .unwrap();
+        let parts = parse(&der);
+        let Ok(KeyParts::Rsa { n: got_n, .. }) = &parts else {
+            panic!("d ≥ n key refused: {:?}", parts.err());
+        };
+        assert_eq!(*got_n, n);
     }
 }

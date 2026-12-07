@@ -26,7 +26,7 @@ fn rsa_parts_match_openssl() {
         let c = open_fixture(name);
         assert_eq!(c.entries.len(), 1, "{name}");
         let reference =
-            rsa::RsaPrivateKey::from_pkcs8_der(&fixture(&format!("{name}.key.der"))).unwrap();
+            rsa::PrivateKey::from_pkcs8_der(&fixture(&format!("{name}.key.der"))).unwrap();
         let KeyParts::Rsa {
             n,
             e,
@@ -40,13 +40,14 @@ fn rsa_parts_match_openssl() {
         else {
             panic!("{name}: not RSA");
         };
-        assert_eq!(*n, reference.n().to_bytes_be());
-        assert_eq!(*e, reference.e().to_bytes_be());
-        assert_eq!(*p, reference.primes()[0].to_bytes_be());
-        assert_eq!(*q, reference.primes()[1].to_bytes_be());
-        assert_eq!(*dp, reference.dp().unwrap().to_bytes_be());
-        assert_eq!(*dq, reference.dq().unwrap().to_bytes_be());
-        assert_eq!(*qinv, reference.crt_coefficient().unwrap().to_bytes_be());
+        let be = |v: &rsa::BoxedUint| v.to_be_bytes_trimmed_vartime().into_vec();
+        assert_eq!(*n, be(reference.n()));
+        assert_eq!(*e, be(reference.e()));
+        assert_eq!(*p, be(&reference.primes()[0]));
+        assert_eq!(*q, be(&reference.primes()[1]));
+        assert_eq!(*dp, be(reference.dp().unwrap()));
+        assert_eq!(*dq, be(reference.dq().unwrap()));
+        assert_eq!(*qinv, be(&reference.crt_coefficient().unwrap()));
         assert_ne!(n[0], 0);
         assert_ne!(p[0], 0);
     }
