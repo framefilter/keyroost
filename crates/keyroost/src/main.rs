@@ -11713,6 +11713,11 @@ impl App {
 
     /// Reset confirmation: wiping a key is irreversible, so require the user to
     /// type `reset` before the button activates, then a physical touch.
+    /// The FIDO2 reset dialog's line, on a key with large-blob storage, saying
+    /// what the reset takes with it besides the passkeys and the PIN.
+    const FIDO_RESET_STORAGE_NOTE: &str = "The reset also erases the key's storage, including \
+                                            a name stored on the key and any password vault.";
+
     fn render_reset_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.security_keys.reset.open {
             return;
@@ -11725,9 +11730,11 @@ impl App {
             })
             .unwrap_or_else(|| "this key".into());
 
-        // A reset wipes credentials + the PIN but leaves the large-blob array
-        // intact, so warn when this key supports it. Computed up front to avoid
-        // borrowing `self` inside the window closure.
+        // A reset wipes the large-blob array along with the credentials and
+        // the PIN (CTAP 2.1; seen on hardware), so on a key that has one say
+        // what else goes: a name stored on the key and any password vault.
+        // Computed up front to avoid borrowing `self` inside the window
+        // closure.
         let has_large_blobs = self
             .security_keys
             .info
@@ -11769,12 +11776,7 @@ impl App {
                 ui.label("This cannot be undone.");
                 if has_large_blobs {
                     ui.add_space(6.0);
-                    let muted = egui::Color32::from_rgb(150, 150, 150);
-                    ui.colored_label(
-                        muted,
-                        "Note: a reset does not erase large-blob storage. Open the Storage tab \
-                         and use \u{201c}Clear all storage\u{201d} to wipe every entry there.",
-                    );
+                    ui.label(Self::FIDO_RESET_STORAGE_NOTE);
                 }
                 ui.add_space(6.0);
                 if waiting {
