@@ -582,6 +582,7 @@ impl App {
                         app.otp.pin_required = false;
                         app.otp.loaded = true;
                         app.otp.error = None;
+                        app.note_otp_listed(for_device.as_ref());
                     }
                     // Touch failed / wrong finger: keep the prompt up with the
                     // message; the user can retry the sensor or type the PIN.
@@ -593,6 +594,15 @@ impl App {
                 }
             })
         });
+    }
+
+    /// The OTP tab listed the entries on `id`: from now on this session its
+    /// OTP capability reads as verified, in the tab and the sidebar pill.
+    pub(crate) fn note_otp_listed(&mut self, id: Option<&crate::DeviceId>) {
+        if let Some(id) = id {
+            self.otp_verified.insert(id.clone());
+            crate::mark_otp_verified(&mut self.devices, &self.otp_verified);
+        }
     }
 
     /// Read the pane again from scratch: forget the transport and serial the
@@ -779,6 +789,7 @@ impl App {
                 }
                 match result {
                     Ok(load) => {
+                        app.note_otp_listed(for_device.as_ref());
                         app.otp.rows = load.rows;
                         app.otp.loaded = true;
                         app.otp.active = Some(load.active);
