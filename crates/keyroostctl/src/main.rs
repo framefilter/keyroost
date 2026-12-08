@@ -17003,15 +17003,7 @@ fn large_blob_bad_index(index: usize, len: usize) -> Box<dyn std::error::Error> 
 /// [`keyroost_keyring::is_spoofing_char`]) become spaces; character count is
 /// preserved so column alignment is unaffected.
 pub(crate) fn sanitize_terminal(s: &str) -> String {
-    s.chars()
-        .map(|c| {
-            if keyroost_keyring::is_spoofing_char(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
+    keyroost_resolve::report::sanitize_text(s)
 }
 
 /// Like [`sanitize_terminal`] but preserves newlines and tabs — for multi-line
