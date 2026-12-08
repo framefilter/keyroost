@@ -10047,7 +10047,7 @@ impl App {
                     "This key refused the reset. Most security keys (YubiKey \
                      included) only allow a FIDO reset within about 10 seconds \
                      of being plugged in. Unplug the key, plug it back in, then \
-                     click \u{201C}Reset key\u{201D} again right away."
+                     click \u{201C}Reset FIDO2\u{201D} again right away."
                         .to_string()
                 } else {
                     format!("reset failed: {e}")
@@ -11849,14 +11849,14 @@ impl App {
                 } else {
                     if card_reader.is_some() {
                         ui.label(
-                            "A key only accepts a reset just after power-up. This one \
+                            "Most keys only accept a reset just after power-up. This one \
                              sits in a card reader, so there is nothing to unplug \u{2014} \
                              the card is power-cycled in place and the wipe sent \
                              immediately. Keep the card on the reader.",
                         );
                     } else {
                         ui.label(
-                            "A key only accepts a reset within ~10 seconds of being \
+                            "Most keys only accept a reset within ~10 seconds of being \
                              plugged in, so after you confirm you'll re-insert it.",
                         );
                         if !blockers.is_empty() {
@@ -12371,7 +12371,7 @@ impl App {
                     Severity::Warn,
                     LogKind::User,
                     "the armed reset was cancelled \u{2014} the key it was armed for is no longer \
-                     the one selected. Re-open \u{201C}Reset key\u{201D} on the key you want to \
+                     the one selected. Re-open \u{201C}Reset FIDO2\u{201D} on the key you want to \
                      wipe.",
                 );
             }
@@ -14393,7 +14393,7 @@ impl App {
                 Severity::Warn,
                 LogKind::User,
                 "the armed reset was cancelled \u{2014} selecting another key ends the ceremony. \
-                 Re-open \u{201C}Reset key\u{201D} on the key you want to wipe.",
+                 Re-open \u{201C}Reset FIDO2\u{201D} on the key you want to wipe.",
             );
         }
         self.factory_reset_report.clear();
@@ -30453,7 +30453,7 @@ impl App {
                         );
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "piv-generate");
-                        // Same warn-triangle convention as Move/Delete/Reset key below:
+                        // Same warn-triangle convention as Move/Delete/Reset applet below:
                         // sits right after the help dot rather than a printed line, so
                         // "support unverified" reads the same way everywhere in this
                         // pane instead of being the one section that just prints it.
@@ -44963,7 +44963,7 @@ mod key_usage_tests {
             })
             .0;
         }
-        let sentence = "A key only accepts a reset within ~10 seconds of being plugged in, so \
+        let sentence = "Most keys only accept a reset within ~10 seconds of being plugged in, so \
                         after you confirm you'll re-insert it.";
         assert!(
             texts.iter().any(|(t, _)| t == sentence),
