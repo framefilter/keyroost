@@ -22116,6 +22116,25 @@ impl App {
         .inner
     }
 
+    /// The Retired keys pane's first line: what the slots are for, then its
+    /// help dot. The dot sits here rather than on the tab strip, so opening
+    /// the tab never changes the strip's labels; the sentence wraps in a
+    /// narrow pane and the dot follows its last word. Returns the line's
+    /// rect.
+    fn piv_retired_caption(&mut self, ui: &mut egui::Ui, p: &Palette) -> egui::Rect {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new("Twenty extra slots for decryption keys you've rotated out")
+                    .font(theme::f_reg(12.5))
+                    .color(p.txt2),
+            );
+            ui.add_space(6.0);
+            self.help_dot(ui, p, "piv-retired");
+        })
+        .response
+        .rect
+    }
+
     /// Device hero strip at the top of a key's pane.
     fn device_hero(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
         let waiting = self.waiting_for().map(str::to_owned);
@@ -30055,18 +30074,7 @@ impl App {
         // the card about each of the twenty in turn, which is not worth doing
         // on every status refresh.
         if matches!(selected, PivSlotSel::Retired(_)) {
-            // What the slots are for, with the help dot on the pane's own
-            // first line rather than on the tab strip, so opening this tab
-            // never changes the strip's labels.
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Twenty extra slots for decryption keys you've rotated out")
-                        .font(theme::f_reg(12.5))
-                        .color(p.txt2),
-                );
-                ui.add_space(6.0);
-                self.help_dot(ui, p, "piv-retired");
-            });
+            self.piv_retired_caption(ui, p);
             ui.add_space(8.0);
             match self.piv.retired_occupancy.clone() {
                 Some(occ) => {
@@ -38217,6 +38225,41 @@ mod tests {
         // A short name is drawn whole, with the link right after it.
         let (right, link_right) = key_title_row_edges(700.0, "Solo 2", "Rename");
         assert!(link_right < right - 300.0);
+    }
+
+    /// The Retired keys caption wraps in a narrow pane, so its help dot is
+    /// never pushed past the card's edge.
+    #[test]
+    fn piv_retired_caption_wraps_inside_the_pane() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        for width in [160.0, 240.0, 400.0, 800.0] {
+            let (mut right_edge, mut line) = (0.0, egui::Rect::NOTHING);
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 400.0),
+                    )),
+                    ..Default::default()
+                };
+                ctx.test_frame(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            right_edge = ui.max_rect().right();
+                            line = app.piv_retired_caption(ui, &palette);
+                        });
+                });
+            }
+            assert!(
+                line.right() <= right_edge + 0.5,
+                "at {width}: line ends at {}, pane at {right_edge}",
+                line.right()
+            );
+        }
     }
 
     /// A sub-tab strip keeps its full labels only while every tab, the gaps
