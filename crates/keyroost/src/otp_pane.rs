@@ -432,7 +432,7 @@ pub struct OtpState {
     /// confirmation phrase. `Some` while the confirm dialog is open.
     pub kbd_confirm: Option<KbdToggle>,
     /// Codes read on-demand for touch-required TOTP entries, keyed by
-    /// `(app_name, account_name)`. Populated when the user presses "Read" and
+    /// `(app_name, account_name)`. Populated when the user presses "Read code" and
     /// touches the key; shown in place of "touch to view" until the list reloads.
     pub touch_codes: std::collections::HashMap<(String, String), String>,
     /// Cached button-HOTP slot status from the device config: whether a seed is

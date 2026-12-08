@@ -37316,9 +37316,6 @@ mod tests {
         assert!(d.validate(OathFamily::Solo2).is_ok());
     }
 
-    /// Every code list colors a code alike: the accent, the warning color
-    /// in a TOTP code's last 5 seconds, and the accent for a code with no
-    /// countdown.
     /// The copy check shows until its end and is over from then on.
     #[test]
     fn copy_check_left_counts_down_to_its_end() {
@@ -37330,6 +37327,9 @@ mod tests {
         assert_eq!(copy_check_left(100.0, 100.5), None);
     }
 
+    /// Every code list colors a code alike: the accent, the warning color
+    /// in a TOTP code's last 5 seconds, and the accent for a code with no
+    /// countdown.
     #[test]
     fn code_row_color_warns_in_the_last_five_seconds() {
         let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
