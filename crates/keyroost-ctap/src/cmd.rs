@@ -291,8 +291,8 @@ impl From<cbor::CborError> for CtapError {
 }
 
 /// Decoded `authenticatorGetInfo` response. Fields cover the keys that
-/// matter for Phase 1's "show what's there" GUI; other keys (algorithms,
-/// uvModality, etc.) are added on demand.
+/// matter for Phase 1's "show what's there" GUI; other keys (uvModality,
+/// etc.) are added on demand.
 #[derive(Debug, Clone, Default)]
 pub struct AuthenticatorInfo {
     pub versions: Vec<String>,
@@ -304,6 +304,10 @@ pub struct AuthenticatorInfo {
     pub max_credential_count_in_list: Option<u64>,
     pub max_credential_id_length: Option<u64>,
     pub transports: Vec<String>,
+    /// `algorithms` (getInfo key 0x0A): the COSE algorithm IDs the key
+    /// offers for new credentials, in its order of preference (`-7` ES256,
+    /// `-8` EdDSA, …). Empty when the key leaves the field out.
+    pub algorithms: Vec<i64>,
     pub force_pin_change: Option<bool>,
     pub min_pin_length: Option<u64>,
     pub firmware_version: Option<u64>,
@@ -391,6 +395,7 @@ pub fn parse_authenticator_info(v: &Value) -> Result<AuthenticatorInfo, CtapErro
             0x07 => info.max_credential_count_in_list = val.as_uint(),
             0x08 => info.max_credential_id_length = val.as_uint(),
             0x09 => info.transports = collect_strings(val),
+            0x0A => info.algorithms = collect_algorithms(val),
             0x0b => info.max_serialized_large_blob_array = val.as_uint(),
             0x0C => info.force_pin_change = val.as_bool(),
             0x0D => info.min_pin_length = val.as_uint(),
@@ -409,6 +414,25 @@ fn collect_strings(v: &Value) -> Vec<String> {
                 .filter_map(|x| x.as_text().map(|s| s.to_owned()))
                 .collect()
         })
+        .unwrap_or_default()
+}
+
+/// The `alg` of each `PublicKeyCredentialParameters` map in getInfo's
+/// `algorithms` list; an entry without an integer `alg` is skipped.
+fn collect_algorithms(v: &Value) -> Vec<i64> {
+    let alg = |entry: &Value| -> Option<i64> {
+        let (_, value) = entry
+            .as_map()?
+            .iter()
+            .find(|(k, _)| k.as_text() == Some("alg"))?;
+        match *value {
+            Value::UInt(n) => i64::try_from(n).ok(),
+            Value::NInt(n) => i64::try_from(n).ok().map(|n| -1 - n),
+            _ => None,
+        }
+    };
+    v.as_array()
+        .map(|a| a.iter().filter_map(alg).collect())
         .unwrap_or_default()
 }
 
@@ -468,6 +492,32 @@ mod tests {
         let mut bytes = vec![0u8]; // status byte
         bytes.extend(encode(&v));
         bytes
+    }
+
+    #[test]
+    fn parse_getinfo_reads_the_algorithm_list() {
+        let param = |alg: Value| {
+            Value::Map(vec![
+                (Value::Text("alg".into()), alg),
+                (Value::Text("type".into()), Value::Text("public-key".into())),
+            ])
+        };
+        let v = Value::Map(vec![
+            (
+                Value::UInt(1),
+                Value::Array(vec![Value::Text("FIDO_2_1".into())]),
+            ),
+            (
+                Value::UInt(0x0A),
+                Value::Array(vec![param(Value::NInt(6)), param(Value::NInt(7))]),
+            ),
+        ]);
+        let info = parse_authenticator_info(&v).unwrap();
+        assert_eq!(info.algorithms, vec![-7, -8]);
+
+        let (val, _) = cbor::decode(&synth_getinfo_response()[1..]).unwrap();
+        let info = parse_authenticator_info(&val).unwrap();
+        assert!(info.algorithms.is_empty());
     }
 
     #[test]

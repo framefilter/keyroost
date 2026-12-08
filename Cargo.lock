@@ -2153,6 +2153,7 @@ dependencies = [
  "keyroost-hid",
  "keyroost-keyring",
  "keyroost-openpgp",
+ "keyroost-piv",
  "keyroost-proto",
  "keyroost-token2otp",
  "keyroost-token2prog",

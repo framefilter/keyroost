@@ -23,6 +23,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use keyroost_keyring::Keyring;
+use keyroost_resolve::report::{cose_algorithm_name, fido_info_rows};
 use keyroost_resolve::{ccid_readers_if_needed, ccid_serials_for, Need};
 
 /// `println!`, `print!` and `eprintln!` for the CLI's own text: on Windows,
@@ -17087,29 +17088,15 @@ fn hex_ascii_dump(bytes: &[u8]) -> String {
     out
 }
 
-/// What keyroost knows about `aaguid`, the facts the app's metadata card
-/// shows: the model name ([`keyroost_resolve::aaguid`], else the metadata's
-/// description) and the FIDO Alliance's metadata ([`keyroost_resolve::mds`]).
-/// `None` when neither knows the AAGUID.
+/// What keyroost knows about `aaguid` ([`keyroost_resolve::mds::fido_metadata`]),
+/// in `fido info --json`'s shape. `None` when nothing knows the AAGUID.
 fn fido_metadata(aaguid: &[u8; 16]) -> Option<json_out::FidoMetadataJson> {
-    let db = keyroost_resolve::mds::MdsDb::load_bundled();
-    let entry = db.get(aaguid);
-    let model = keyroost_resolve::aaguid::model_for_aaguid(aaguid)
-        .map(str::to_owned)
-        .or_else(|| {
-            entry
-                .map(|e| e.description.clone())
-                .filter(|d| !d.is_empty())
-        });
-    if model.is_none() && entry.is_none() {
-        return None;
-    }
-    Some(json_out::FidoMetadataJson {
-        model,
-        certification: entry.and_then(|e| e.certification_label()),
-        status: entry.and_then(|e| e.status.clone()),
-        since: entry.and_then(|e| e.status_date()).map(str::to_owned),
-        protocol_family: entry.and_then(|e| e.protocol_family.clone()),
+    keyroost_resolve::mds::fido_metadata(aaguid).map(|m| json_out::FidoMetadataJson {
+        model: m.model,
+        certification: m.certification,
+        status: m.status,
+        since: m.since,
+        protocol_family: m.protocol_family,
     })
 }
 
@@ -17257,71 +17244,6 @@ fn run_fido_info(
     outln!();
     outln!("{}", output::kv_block(&fido_info_rows(&info)));
     Ok(())
-}
-
-/// `fido info`'s CTAP2 block, one `(label, value)` row per field the
-/// authenticator reported; a field it left out has no row.
-fn fido_info_rows(info: &keyroost_ctap::AuthenticatorInfo) -> Vec<(&'static str, String)> {
-    // versions/extensions/option-keys come from the device's getInfo CBOR;
-    // flatten any control bytes before they reach the terminal.
-    let mut rows = vec![("Versions", sanitize_terminal(&info.versions.join(", ")))];
-    if !info.extensions.is_empty() {
-        rows.push(("Extensions", sanitize_terminal(&info.extensions.join(", "))));
-    }
-    rows.push((
-        "AAGUID",
-        keyroost_resolve::aaguid::format_aaguid(&info.aaguid),
-    ));
-    if let Some(m) = fido_metadata(&info.aaguid) {
-        if let Some(model) = m.model {
-            rows.push(("Model", sanitize_terminal(&model)));
-        }
-        if let Some(cert) = m.certification {
-            let cert = match m.since {
-                Some(since) => format!("{cert}, since {since}"),
-                None => cert,
-            };
-            rows.push(("Certification", sanitize_terminal(&cert)));
-        }
-        if let Some(family) = m.protocol_family {
-            rows.push(("Protocol family", sanitize_terminal(&family)));
-        }
-    }
-    if !info.options.is_empty() {
-        let opts: Vec<String> = info
-            .options
-            .iter()
-            .map(|(k, v)| format!("{}={}", sanitize_terminal(k), v))
-            .collect();
-        rows.push(("Options", opts.join(", ")));
-    }
-    if let Some(n) = info.max_msg_size {
-        rows.push(("Max message size", n.to_string()));
-    }
-    if !info.pin_uv_auth_protocols.is_empty() {
-        let v: Vec<String> = info
-            .pin_uv_auth_protocols
-            .iter()
-            .map(|n| n.to_string())
-            .collect();
-        rows.push(("PIN/UV protocols", v.join(", ")));
-    }
-    if !info.transports.is_empty() {
-        rows.push(("Transports", sanitize_terminal(&info.transports.join(", "))));
-    }
-    if let Some(n) = info.min_pin_length {
-        rows.push(("Min PIN length", n.to_string()));
-    }
-    if info.force_pin_change == Some(true) {
-        rows.push(("Force PIN change", "yes".to_owned()));
-    }
-    if info.long_touch_for_reset == Some(true) {
-        rows.push(("Reset", "needs a long touch".to_owned()));
-    }
-    if let Some(v) = info.firmware_version {
-        rows.push(("CTAP firmware version", v.to_string()));
-    }
-    rows
 }
 
 /// How `fido info` and `fido reset` reach the selected key's FIDO2 applet.
@@ -18462,22 +18384,6 @@ fn hex_short(bytes: &[u8]) -> String {
         s.push('…');
     }
     s
-}
-
-fn cose_algorithm_name(alg: i64) -> &'static str {
-    // Just the common FIDO2 algorithm IDs; unknown values get a generic label.
-    match alg {
-        -7 => "ES256",
-        -8 => "EdDSA",
-        -47 => "ES256K",
-        -48 => "ML-DSA-44",
-        -49 => "ML-DSA-65",
-        -50 => "ML-DSA-87",
-        -35 => "ES384",
-        -36 => "ES512",
-        -257 => "RS256",
-        _ => "unknown",
-    }
 }
 
 /// INS bytes whose effect is known to be destructive or mutating.
