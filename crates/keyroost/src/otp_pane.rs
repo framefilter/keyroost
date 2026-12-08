@@ -1985,9 +1985,11 @@ impl App {
             return;
         }
 
-        let mut copy: Option<String> = None;
+        let mut copy: Option<(String, String)> = None;
         let mut delete: Option<(String, String)> = None;
         let mut read_touch: Option<(String, String)> = None;
+        // Which row shows the check after a copy, as the Authenticator rows do.
+        let copied = self.copied.as_ref().map(|(k, _)| k.clone());
         // Snapshot on-demand-read codes so the row loop (which borrows
         // `self.otp.rows`) can look them up without also borrowing `self.otp`.
         let touch_codes = self.otp.touch_codes.clone();
@@ -2008,92 +2010,81 @@ impl App {
                         }
                         ui.label(
                             egui::RichText::new(meta)
-                                .font(theme::f_reg(11.0))
+                                .font(theme::f_reg(12.0))
                                 .color(p.txt3),
                         );
                     },
                     |ui| {
-                        // Reading order, left to right (the visible order is
-                        // the same as the old right-to-left group).
+                        // Reading order, left to right: the code (or the
+                        // way to read it), its countdown, copy, then delete;
+                        // the same pieces, sizes and gaps as the
+                        // Authenticator rows.
                         let rkey = (row.app_name.clone(), row.account_name.clone());
-                        match &row.code {
-                            Some(code) => {
+                        let copy_key = otp_copy_key(row);
+                        let is_copied = copied.as_ref().is_some_and(|k| k == &copy_key);
+                        // A code read now, or one read on touch earlier this
+                        // session (the key gives no countdown for those).
+                        let shown = row
+                            .code
+                            .as_ref()
+                            .map(|c| (c, true))
+                            .or_else(|| touch_codes.get(&rkey).map(|c| (c, false)));
+                        match shown {
+                            Some((code, live)) => {
+                                // TOTP codes are time-based: show the live
+                                // countdown, on the entry's own time-step (30
+                                // or 60s, etc.; 30 if the record reported 0).
+                                // HOTP codes are counter-based and have no
+                                // window.
                                 let is_totp = row.type_str.eq_ignore_ascii_case("TOTP");
-                                // TOTP codes are time-based: show the same live
-                                // countdown ring + seconds the OATH pane uses, so
-                                // the user can see how long the code stays valid.
-                                // HOTP codes are counter-based and have no window.
-                                // Use the entry's own time-step (30 or 60s, etc.);
-                                // fall back to 30 if the record reported 0.
                                 let period = if row.period == 0 {
                                     30
                                 } else {
                                     row.period as u64
                                 };
-                                let totp = is_totp.then(|| theme::totp_window(period));
-                                let code_color = match totp {
-                                    Some((secs, _)) if secs <= 5 => p.warn,
-                                    _ => p.txt,
-                                };
+                                let totp = (live && is_totp).then(|| theme::totp_window(period));
+                                let code_color =
+                                    crate::code_row_color(p, totp.map(|(secs, _)| secs));
+                                crate::code_row_code(ui, code, code_color);
+                                ui.add_space(crate::CODE_ROW_CODE_GAP);
                                 if let Some((secs, pct)) = totp {
-                                    let ring_color = if secs <= 5 { p.warn } else { p.accent };
-                                    ui.label(
-                                        egui::RichText::new(format!("{secs}s"))
-                                            .font(theme::f_reg(11.0))
-                                            .color(p.txt3),
+                                    crate::code_row_countdown(
+                                        ui,
+                                        p,
+                                        &format!("{secs}s"),
+                                        pct,
+                                        code_color,
                                     );
-                                    ui.add_space(6.0);
-                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
-                                    ui.add_space(8.0);
                                 }
-                                ui.label(
-                                    egui::RichText::new(code)
-                                        .font(theme::f_mono(16.0))
-                                        .color(code_color),
-                                );
-                                ui.add_space(8.0);
-                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                    copy = Some(code.clone());
+                                ui.add_space(crate::CODE_ROW_COPY_GAP);
+                                if crate::code_row_copy(ui, p, is_copied) {
+                                    copy = Some((copy_key, code.clone()));
+                                }
+                            }
+                            None if row.button_required => {
+                                if theme::key_button(
+                                    ui,
+                                    p,
+                                    BtnKind::Ghost,
+                                    "Read code",
+                                    waiting.as_deref(),
+                                )
+                                .on_hover_text("Touch the key to read this code")
+                                .clicked()
+                                {
+                                    read_touch = Some(rkey);
                                 }
                             }
                             None => {
-                                if let Some(code) = touch_codes.get(&rkey) {
-                                    // Already read on touch this session — show it
-                                    // (TOTP touch entries still have a window, but
-                                    // the device gives no countdown for them here).
-                                    ui.label(
-                                        egui::RichText::new(code)
-                                            .font(theme::f_mono(16.0))
-                                            .color(p.txt),
-                                    );
-                                    ui.add_space(8.0);
-                                    if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                        copy = Some(code.clone());
-                                    }
-                                } else if row.button_required {
-                                    if theme::key_button(
-                                        ui,
-                                        p,
-                                        BtnKind::Default,
-                                        "Read",
-                                        waiting.as_deref(),
-                                    )
-                                    .on_hover_text("Touch the key to read this code")
-                                    .clicked()
-                                    {
-                                        read_touch = Some(rkey);
-                                    }
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new("\u{2014}")
-                                            .font(theme::f_reg(11.5))
-                                            .color(p.txt3),
-                                    );
-                                }
+                                ui.label(
+                                    egui::RichText::new("\u{2014}")
+                                        .font(theme::f_reg(13.0))
+                                        .color(p.txt3),
+                                );
                             }
                         }
-                        ui.add_space(8.0);
-                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
+                        ui.add_space(crate::CODE_ROW_DELETE_GAP);
+                        if crate::code_row_delete(ui, p) {
                             delete = Some((row.app_name.clone(), row.account_name.clone()));
                         }
                     },
@@ -2111,14 +2102,22 @@ impl App {
             }
         });
 
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::button(ui, p, BtnKind::Danger, "Erase all\u{2026}").clicked() {
-                self.otp.confirm_delete = Some((String::new(), String::new())); // sentinel = erase-all
-            }
-        });
+        // Erasing everything: a danger card under the list, shaped like the
+        // Authenticator tab's "Reset applet" card.
+        ui.add_space(14.0);
+        if self.danger_card(
+            ui,
+            p,
+            "otp-erase",
+            "Erase all entries",
+            "Erase all\u{2026}",
+            "Deletes every OTP entry on this key. Cannot be undone.",
+        ) {
+            self.otp.confirm_delete = Some((String::new(), String::new())); // sentinel = erase-all
+        }
 
-        if let Some(code) = copy {
+        if let Some((key, code)) = copy {
+            self.copied = Some((key, crate::now_secs_f64() + 1.2));
             self.copy_secret(ui.ctx(), code);
         }
         if let Some((a, acct)) = delete {
@@ -2534,6 +2533,12 @@ impl App {
             self.otp.confirm_delete = None;
         }
     }
+}
+
+/// The key a copied OTP code's check is shown under: apart from the
+/// Authenticator rows' names, so a same-named account there shows no check.
+fn otp_copy_key(row: &OtpRow) -> String {
+    format!("otp\u{1f}{}\u{1f}{}", row.app_name, row.account_name)
 }
 
 /// SHA label for an OTP algorithm (the byte layer has only SHA1/SHA256).

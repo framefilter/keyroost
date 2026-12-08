@@ -24,7 +24,7 @@ pub struct Help {
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
 ///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
-///   molto, custkey, reset, fido-reset, oath-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
+///   molto, custkey, reset, fido-reset, oath-reset, otp-erase, feitian-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
 ///   piv-retired, vault
 pub fn help(topic: &str) -> Option<&'static Help> {
@@ -193,6 +193,16 @@ pub fn help(topic: &str) -> Option<&'static Help> {
             title: "Resetting the authenticator",
             body: "Removes every stored TOTP/HOTP account and clears the applet password; the key's other applets are not touched, and it cannot be undone. It needs no password, which makes it the way back from a forgotten one; a Nitrokey 3 also asks for a touch, and a CanoKey resets it through its Admin applet and asks for its Admin PIN.",
             slug: "/reset",
+        },
+        "otp-erase" => &Help {
+            title: "Erasing on-device OTP",
+            body: "Deletes every OTP entry on this key, and it cannot be undone. After you confirm, you touch the key's sensor to complete the erase.",
+            slug: "/otp",
+        },
+        "feitian-reset" => &Help {
+            title: "Resetting Feitian OTP",
+            body: "Wipes every account in this key's Feitian OTP applet, and it cannot be undone. After you confirm, you touch the key: it wipes the accounts once it is touched.",
+            slug: "",
         },
         "factory-reset" => &Help {
             title: "Factory reset",

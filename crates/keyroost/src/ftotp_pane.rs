@@ -288,6 +288,13 @@ impl FtotpAddDialog {
     }
 }
 
+/// The key a copied Feitian OTP code's check is shown under: apart from the
+/// Authenticator and On-device OTP rows, so a same-named account there shows
+/// no check.
+fn ftotp_copy_key(slot: fotp::Slot, stored: &str) -> String {
+    format!("ftotp\u{1f}{slot:?}\u{1f}{stored}")
+}
+
 /// Why the add form refuses `app` / `account`: the default slot (where it
 /// writes) already holds that account, under any type or period. The words
 /// of `keyroostctl feitian add`, pointing at the list's Delete button.
@@ -867,7 +874,9 @@ impl App {
             return;
         }
 
-        let mut copy: Option<String> = None;
+        let mut copy: Option<(String, String)> = None;
+        // Which row shows the check after a copy, as the Authenticator rows do.
+        let copied = self.copied.as_ref().map(|(k, _)| k.clone());
         let mut delete: Option<(fotp::Slot, String)> = None;
         let mut read: Option<(fotp::Slot, String)> = None;
         theme::card_frame(p).show(ui, |ui| {
@@ -883,63 +892,60 @@ impl App {
                         );
                         ui.label(
                             egui::RichText::new(row.meta())
-                                .font(theme::f_reg(11.0))
+                                .font(theme::f_reg(12.0))
                                 .color(p.txt3),
                         );
                     },
                     |ui| {
-                        // Reading order, left to right (the visible order is
-                        // the same as the old right-to-left group).
+                        // Reading order, left to right: the code (or the
+                        // way to read it), its countdown, copy, then delete;
+                        // the same pieces, sizes and gaps as the
+                        // Authenticator rows.
                         match &row.code {
                             Some(code) => {
-                                // A TOTP code shows the same countdown ring
-                                // and seconds as the other code panes.
+                                let copy_key = ftotp_copy_key(row.slot, &row.stored);
+                                let is_copied = copied.as_ref().is_some_and(|k| k == &copy_key);
                                 let totp = (!row.hotp)
                                     .then(|| theme::totp_window(u64::from(row.period.max(1))));
-                                let code_color = match totp {
-                                    Some((secs, _)) if secs <= 5 => p.warn,
-                                    _ => p.txt,
-                                };
+                                let code_color =
+                                    crate::code_row_color(p, totp.map(|(secs, _)| secs));
+                                crate::code_row_code(ui, code, code_color);
+                                ui.add_space(crate::CODE_ROW_CODE_GAP);
                                 if let Some((secs, pct)) = totp {
-                                    let ring_color = if secs <= 5 { p.warn } else { p.accent };
-                                    ui.label(
-                                        egui::RichText::new(format!("{secs}s"))
-                                            .font(theme::f_reg(11.0))
-                                            .color(p.txt3),
-                                    );
-                                    ui.add_space(6.0);
-                                    theme::ring(ui, pct, 18.0, ring_color, p.line);
-                                    ui.add_space(8.0);
-                                }
-                                ui.label(
-                                    egui::RichText::new(code)
-                                        .font(theme::f_mono(16.0))
-                                        .color(code_color),
-                                );
-                                ui.add_space(8.0);
-                                if theme::button(ui, p, BtnKind::Default, "Copy").clicked() {
-                                    copy = Some(code.clone());
-                                }
-                                // An HOTP code is used once: offer the next.
-                                if row.hotp
-                                    && theme::key_button(
+                                    crate::code_row_countdown(
                                         ui,
                                         p,
-                                        BtnKind::Default,
+                                        &format!("{secs}s"),
+                                        pct,
+                                        code_color,
+                                    );
+                                }
+                                ui.add_space(crate::CODE_ROW_COPY_GAP);
+                                if crate::code_row_copy(ui, p, is_copied) {
+                                    copy = Some((copy_key, code.clone()));
+                                }
+                                // An HOTP code is used once: offer the next.
+                                if row.hotp {
+                                    ui.add_space(crate::CODE_ROW_DELETE_GAP);
+                                    if theme::key_button(
+                                        ui,
+                                        p,
+                                        BtnKind::Ghost,
                                         "Next code",
                                         waiting.as_deref(),
                                     )
                                     .on_hover_text("Touch the key to read the next code")
                                     .clicked()
-                                {
-                                    read = Some((row.slot, row.stored.clone()));
+                                    {
+                                        read = Some((row.slot, row.stored.clone()));
+                                    }
                                 }
                             }
                             None => {
                                 if theme::key_button(
                                     ui,
                                     p,
-                                    BtnKind::Default,
+                                    BtnKind::Ghost,
                                     "Read code",
                                     waiting.as_deref(),
                                 )
@@ -950,8 +956,8 @@ impl App {
                                 }
                             }
                         }
-                        ui.add_space(8.0);
-                        if theme::button(ui, p, BtnKind::Default, "Delete").clicked() {
+                        ui.add_space(crate::CODE_ROW_DELETE_GAP);
+                        if crate::code_row_delete(ui, p) {
                             delete = Some((row.slot, row.stored.clone()));
                         }
                     },
@@ -969,14 +975,22 @@ impl App {
             }
         });
 
-        ui.add_space(10.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::button(ui, p, BtnKind::Danger, "Reset\u{2026}").clicked() {
-                self.ftotp.confirm_reset = true;
-            }
-        });
+        // Resetting the applet: a danger card under the list, shaped like
+        // the Authenticator tab's "Reset applet" card.
+        ui.add_space(14.0);
+        if self.danger_card(
+            ui,
+            p,
+            "feitian-reset",
+            "Reset Feitian OTP",
+            "Reset\u{2026}",
+            "Wipes every account in this applet. Cannot be undone.",
+        ) {
+            self.ftotp.confirm_reset = true;
+        }
 
-        if let Some(code) = copy {
+        if let Some((key, code)) = copy {
+            self.copied = Some((key, crate::now_secs_f64() + 1.2));
             self.copy_secret(ui.ctx(), code);
         }
         if let Some(target) = delete {

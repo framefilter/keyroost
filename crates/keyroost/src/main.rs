@@ -20064,6 +20064,14 @@ impl eframe::App for App {
             None => self.oath_last_window = None,
         }
 
+        // The copy icon's check lasts its moment, then the icon is back.
+        if self
+            .copied
+            .as_ref()
+            .is_some_and(|(_, until)| *until <= now_secs_f64())
+        {
+            self.copied = None;
+        }
         let animating = self.copied.is_some()
             || matches!(self.cap_tab, CapTab::Oath)
             || (matches!(self.cap_tab, CapTab::Overview)
@@ -20556,6 +20564,49 @@ mod sidebar_fit_tests {
 
 // --- Device-centric rendering ------------------------------------------------
 impl App {
+    /// A red-bordered danger card: `title` in red with the `help` dot, the
+    /// red `button` flush right (or under the title when the row runs
+    /// short), and `line` saying what it does. True when the button was
+    /// clicked; the caller arms its own confirmation.
+    fn danger_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        help: &'static str,
+        title: &str,
+        button: &str,
+        line: &str,
+    ) -> bool {
+        let mut clicked = false;
+        theme::card_frame(p)
+            .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
+            .show(ui, |ui| {
+                self.adaptive_row(
+                    ui,
+                    |app, ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .font(theme::f_sb(14.5))
+                                .color(p.err),
+                        );
+                        ui.add_space(6.0);
+                        app.help_dot(ui, p, help);
+                    },
+                    |_, ui| {
+                        if theme::button(ui, p, BtnKind::Danger, button).clicked() {
+                            clicked = true;
+                        }
+                    },
+                );
+                ui.label(
+                    egui::RichText::new(line)
+                        .font(theme::f_reg(12.5))
+                        .color(p.txt2),
+                );
+            });
+        clicked
+    }
+
     /// Toggle the help popover for `topic`, anchored under the clicked "?" button.
     fn help_dot(&mut self, ui: &mut egui::Ui, p: &Palette, topic: &'static str) {
         let r = ui::help_button(ui, p, self.help_open == Some(topic));
@@ -24047,35 +24098,14 @@ impl App {
     /// for a forgotten/blocked one, so it must never hide behind unlock
     /// (see [`show_standalone_reset`]).
     fn render_fido_reset_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let mut arm_reset = false;
-        theme::card_frame(p)
-            .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
-            .show(ui, |ui| {
-                self.adaptive_row(
-                    ui,
-                    |app, ui| {
-                        ui.label(
-                            egui::RichText::new("Reset FIDO2")
-                                .font(theme::f_sb(14.5))
-                                .color(p.err),
-                        );
-                        ui.add_space(6.0);
-                        app.help_dot(ui, p, "fido-reset");
-                    },
-                    |_, ui| {
-                        if theme::button(ui, p, BtnKind::Danger, "Reset FIDO2\u{2026}").clicked() {
-                            arm_reset = true;
-                        }
-                    },
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Wipes every passkey and the PIN on this key. Cannot be undone.",
-                    )
-                    .font(theme::f_reg(12.5))
-                    .color(p.txt2),
-                );
-            });
+        let arm_reset = self.danger_card(
+            ui,
+            p,
+            "fido-reset",
+            "Reset FIDO2",
+            "Reset FIDO2\u{2026}",
+            "Wipes every passkey and the PIN on this key. Cannot be undone.",
+        );
         if arm_reset {
             self.security_keys.reset = ResetDialog {
                 open: true,
@@ -28832,37 +28862,16 @@ impl App {
     /// forgotten one, so it must never hide behind the unlock (the same
     /// principle as the standalone FIDO reset card, 0.7.6).
     fn render_oath_reset_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        let mut arm = false;
-        theme::card_frame(p)
-            .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
-            .show(ui, |ui| {
-                self.adaptive_row(
-                    ui,
-                    |app, ui| {
-                        ui.label(
-                            egui::RichText::new("Reset applet")
-                                .font(theme::f_sb(14.5))
-                                .color(p.err),
-                        );
-                        ui.add_space(6.0);
-                        app.help_dot(ui, p, "oath-reset");
-                    },
-                    |_, ui| {
-                        if theme::button(ui, p, BtnKind::Danger, "Reset applet\u{2026}").clicked() {
-                            arm = true;
-                        }
-                    },
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "Wipes every authenticator credential and clears the password. \
-                         Works without the password — this is the recovery for a \
-                         forgotten one. Cannot be undone.",
-                    )
-                    .font(theme::f_reg(12.5))
-                    .color(p.txt2),
-                );
-            });
+        let arm = self.danger_card(
+            ui,
+            p,
+            "oath-reset",
+            "Reset applet",
+            "Reset applet\u{2026}",
+            "Wipes every authenticator credential and clears the password. \
+             Works without the password — this is the recovery for a \
+             forgotten one. Cannot be undone.",
+        );
         if arm {
             self.oath.confirm_reset = self.selected_device.clone();
         }
@@ -32220,13 +32229,9 @@ fn oath_row(
         oath_wait_secs(now, u64::from(row.period), row.valid_until).filter(|_| code.is_some());
     let code_color = if wait.is_some() {
         p.txt3
-    } else if hotp {
-        // HOTP codes don't expire — no about-to-roll warning color.
-        p.accent
-    } else if secs <= 5 {
-        p.warn
     } else {
-        p.accent
+        // HOTP codes don't expire: no countdown, no about-to-roll color.
+        code_row_color(p, (!hotp).then_some(secs))
     };
     let mut copy = None;
     let mut delete = false;
@@ -32257,13 +32262,8 @@ fn oath_row(
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if with_delete {
-                let (xr, xresp) =
-                    ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
-                paint_x_icon(ui, xr.center(), p.txt3);
-                if xresp.on_hover_text("Delete").clicked() {
-                    delete = true;
-                }
-                ui.add_space(8.0);
+                delete = code_row_delete(ui, p);
+                ui.add_space(CODE_ROW_DELETE_GAP);
             }
             if (hotp || row.touch) && code.is_none() {
                 // No code yet: reading one advances the card's counter (HOTP)
@@ -32284,18 +32284,12 @@ fn oath_row(
                 }
                 return;
             }
-            let (cr, cresp) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
-            if is_copied {
-                paint_check_icon(ui, cr.center(), p.ok);
-            } else {
-                paint_copy_icon(ui, cr.center(), p.txt3);
-            }
-            if cresp.on_hover_text("Copy code").clicked() {
+            if code_row_copy(ui, p, is_copied) {
                 if let Some(c) = code {
                     copy = Some(c.to_string());
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(CODE_ROW_COPY_GAP);
             if let Some(left) = wait {
                 // Before the code's window: what to do, and a full gray ring.
                 // The compact overview card has no help dot to click.
@@ -32303,33 +32297,15 @@ fn oath_row(
                     wait_help = Some(ui::help_button(ui, p, wait_help_open));
                     ui.add_space(6.0);
                 }
-                ui.label(
-                    egui::RichText::new(format!("wait {left}s"))
-                        .font(theme::f_reg(11.0))
-                        .color(p.txt3),
-                );
-                ui.add_space(5.0);
-                theme::ring(ui, 1.0, 20.0, code_color, p.line);
+                code_row_countdown(ui, p, &format!("wait {left}s"), 1.0, code_color);
             } else if !hotp {
                 // The countdown is a TOTP concept; an HOTP code stays valid
                 // until used.
-                ui.label(
-                    egui::RichText::new(format!("{secs}s"))
-                        .font(theme::f_reg(11.0))
-                        .color(p.txt3),
-                );
-                ui.add_space(5.0);
-                theme::ring(ui, pct, 20.0, code_color, p.line);
+                code_row_countdown(ui, p, &format!("{secs}s"), pct, code_color);
             }
-            ui.add_space(14.0);
+            ui.add_space(CODE_ROW_CODE_GAP);
             match code {
-                Some(c) => {
-                    ui.label(
-                        egui::RichText::new(c)
-                            .font(theme::f_mono(19.0))
-                            .color(code_color),
-                    );
-                }
+                Some(c) => code_row_code(ui, c, code_color),
                 None => {
                     ui.label(
                         egui::RichText::new("touch")
@@ -32346,6 +32322,75 @@ fn oath_row(
         read,
         wait_help,
     }
+}
+
+/// Gap between a code row's code and its countdown ring.
+const CODE_ROW_CODE_GAP: f32 = 14.0;
+/// Gap between the ring and the seconds beside it.
+const CODE_ROW_RING_GAP: f32 = 5.0;
+/// Gap between the seconds (or the code, with no countdown) and the copy icon.
+const CODE_ROW_COPY_GAP: f32 = 10.0;
+/// Gap between the copy icon (or the code's place) and the delete icon.
+const CODE_ROW_DELETE_GAP: f32 = 8.0;
+
+/// The color of a code and its ring: the accent, the warning color in a
+/// TOTP code's last 5 seconds. `secs_left` is `None` for a code with no
+/// countdown (HOTP, or a code the key gives without its window).
+fn code_row_color(p: &Palette, secs_left: Option<u64>) -> egui::Color32 {
+    match secs_left {
+        Some(secs) if secs <= 5 => p.warn,
+        _ => p.accent,
+    }
+}
+
+/// A code row's code: large monospace, in [`code_row_color`].
+fn code_row_code(ui: &mut egui::Ui, code: &str, color: egui::Color32) {
+    ui.label(
+        egui::RichText::new(code)
+            .font(theme::f_mono(19.0))
+            .color(color),
+    );
+}
+
+/// A code row's countdown: the ring, then `text` ("11s", "wait 3s") beside
+/// it. Reads ring-then-text in a left-to-right group and in a right-to-left
+/// one alike.
+fn code_row_countdown(ui: &mut egui::Ui, p: &Palette, text: &str, pct: f32, color: egui::Color32) {
+    let label = |ui: &mut egui::Ui| {
+        ui.label(
+            egui::RichText::new(text)
+                .font(theme::f_reg(11.0))
+                .color(p.txt3),
+        );
+    };
+    if ui.layout().prefer_right_to_left() {
+        label(ui);
+        ui.add_space(CODE_ROW_RING_GAP);
+        theme::ring(ui, pct, 20.0, color, p.line);
+    } else {
+        theme::ring(ui, pct, 20.0, color, p.line);
+        ui.add_space(CODE_ROW_RING_GAP);
+        label(ui);
+    }
+}
+
+/// A code row's copy icon (a check for a moment after a copy). True when
+/// clicked.
+fn code_row_copy(ui: &mut egui::Ui, p: &Palette, copied: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(20.0, 18.0), egui::Sense::click());
+    if copied {
+        paint_check_icon(ui, r.center(), p.ok);
+    } else {
+        paint_copy_icon(ui, r.center(), p.txt3);
+    }
+    resp.on_hover_text("Copy code").clicked()
+}
+
+/// A code row's × delete icon. True when clicked.
+fn code_row_delete(ui: &mut egui::Ui, p: &Palette) -> bool {
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+    paint_x_icon(ui, r.center(), p.txt3);
+    resp.on_hover_text("Delete").clicked()
 }
 
 /// What a click on one [`oath_row`] asked for.
@@ -37098,6 +37143,19 @@ mod tests {
         assert!(d.validate(OathFamily::Solo2).is_ok());
     }
 
+    /// Every code list colors a code alike: the accent, the warning color
+    /// in a TOTP code's last 5 seconds, and the accent for a code with no
+    /// countdown.
+    #[test]
+    fn code_row_color_warns_in_the_last_five_seconds() {
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        assert_eq!(code_row_color(&p, Some(30)), p.accent);
+        assert_eq!(code_row_color(&p, Some(6)), p.accent);
+        assert_eq!(code_row_color(&p, Some(5)), p.warn);
+        assert_eq!(code_row_color(&p, Some(0)), p.warn);
+        assert_eq!(code_row_color(&p, None), p.accent);
+    }
+
     #[test]
     fn oath_row_period_from_prefix() {
         assert_eq!(
@@ -41669,6 +41727,15 @@ mod tests {
                     assert!(crate::ui::help::help(topic).is_some(), "{topic}");
                     seen += 1;
                 }
+            }
+            // A danger card's dot: its first string argument. (Split so the
+            // pattern doesn't find this line.)
+            for (at, _) in src.match_indices(concat!(".danger", "_card(")) {
+                let rest = &src[at..];
+                let rest = &rest[rest.find('"').expect("help id") + 1..];
+                let topic = &rest[..rest.find('"').expect("closing quote")];
+                assert!(crate::ui::help::help(topic).is_some(), "{topic}");
+                seen += 1;
             }
         }
         assert!(seen > 20, "{seen}");
