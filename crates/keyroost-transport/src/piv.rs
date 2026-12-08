@@ -5185,6 +5185,25 @@ impl<'tx> PivSession<'tx> {
             .map_err(|reason| TransportError::PivCertUnreadable { slot, reason })
     }
 
+    /// Read a PIV data object by its BER-TLV tag (for example, NIST SP 800-73
+    /// tags such as `[0x5F, 0xC1, 0x02]` for CHUID or `[0x5F, 0xC1, 0x21]` for
+    /// Cardholder Iris Images, or vendor/application-defined object tags).
+    ///
+    /// Wraps `GET DATA` (`keyroost_piv::get_data(tag)`) and strips the outer
+    /// `0x53` data-object template (`keyroost_piv::unwrap_data_object`),
+    /// returning `Ok(None)` when the card answers `SW=6A82` (`SW_NOT_FOUND`).
+    /// PIN-protected objects that are queried without a verified PIN return
+    /// `Err(TransportError::PivSecurityNotSatisfied)` (`SW=6982`).
+    pub fn read_data_object(&mut self, tag: &[u8]) -> Result<Option<Vec<u8>>, TransportError> {
+        if tag.is_empty() || tag.len() > 0x7F {
+            return Err(TransportError::MalformedResponse(
+                "PIV data object tag must be 1..=127 bytes",
+            ));
+        }
+        let (data, sw) = self.transmit_full(&piv::get_data(tag))?;
+        decode_data_object_reply(&data, sw)
+    }
+
     /// One GET DATA of `slot`'s certificate object, decoded: the outer
     /// `Result` is the card exchange, the inner one whether a certificate
     /// that is there can be read. Status views use this directly so one
@@ -7494,6 +7513,18 @@ fn ok_or_write(label: &'static str, sw: u16) -> Result<(), TransportError> {
     } else {
         ok_or_apdu(label, sw)
     }
+}
+
+/// Decode a `GET DATA` reply: `6A82` (`SW_NOT_FOUND`) means absent (`Ok(None)`),
+/// `6982` maps to `PivSecurityNotSatisfied`, other errors map to `Apdu`, and
+/// `9000` unwraps the outer `0x53` template.
+fn decode_data_object_reply(data: &[u8], sw: u16) -> Result<Option<Vec<u8>>, TransportError> {
+    if sw == piv::SW_NOT_FOUND {
+        return Ok(None);
+    }
+    ok_or_write("piv get data", sw)?;
+    let inner = piv::unwrap_data_object(data).map_err(TransportError::PivParse)?;
+    Ok(Some(inner.to_vec()))
 }
 
 /// Map a PIN/PUK-verification status word: `9000` ok, `63 Cx` / `6983` rejected
@@ -10177,5 +10208,33 @@ mod canokey_algorithms {
         ];
         assert!(!crate::is_canokey_ccid_atr(&yubikey));
         assert!(!crate::is_canokey_ccid_atr(&[]));
+    }
+
+    #[test]
+    fn decode_data_object_reply_handles_found_absent_and_errors() {
+        assert_eq!(
+            decode_data_object_reply(&[0x53, 0x03, 0xAA, 0xBB, 0xCC], piv::SW_OK).unwrap(),
+            Some(vec![0xAA, 0xBB, 0xCC])
+        );
+        assert_eq!(
+            decode_data_object_reply(&[], piv::SW_NOT_FOUND).unwrap(),
+            None
+        );
+        assert!(matches!(
+            decode_data_object_reply(&[], piv::SW_SECURITY_NOT_SATISFIED),
+            Err(TransportError::PivSecurityNotSatisfied)
+        ));
+        assert!(matches!(
+            decode_data_object_reply(&[], 0x6F00),
+            Err(TransportError::Apdu {
+                label: "piv get data",
+                sw1: 0x6F,
+                sw2: 0x00,
+            })
+        ));
+        assert!(matches!(
+            decode_data_object_reply(&[0x70, 0x01, 0x00], piv::SW_OK),
+            Err(TransportError::PivParse(_))
+        ));
     }
 }
