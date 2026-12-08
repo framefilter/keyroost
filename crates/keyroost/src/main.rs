@@ -16939,6 +16939,12 @@ fn activity_log_viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("activity-log")
 }
 
+/// Seconds a copy icon's check still shows at `now`, for a check that
+/// ends at `until` (unix seconds); `None` once it is over.
+fn copy_check_left(until: f64, now: f64) -> Option<f64> {
+    (until > now).then_some(until - now)
+}
+
 /// Current unix time as a float (for the OATH "copied" flash window).
 fn now_secs_f64() -> f64 {
     SystemTime::now()
@@ -19948,6 +19954,18 @@ impl eframe::App for App {
             surrender_text_focus(ctx);
         }
 
+        // The copy icon's check lasts its moment: gone before this frame is
+        // drawn once it is up, and one repaint asked for when it ends, so
+        // it clears on a page with nothing else moving too.
+        match self
+            .copied
+            .as_ref()
+            .and_then(|(_, until)| copy_check_left(*until, now_secs_f64()))
+        {
+            Some(left) => ctx.request_repaint_after(std::time::Duration::from_secs_f64(left)),
+            None => self.copied = None,
+        }
+
         self.top_bar(root_ui, &p);
         // Before the sidebar, so it spans the whole window's width.
         self.status_bar(root_ui, &p);
@@ -19994,8 +20012,8 @@ impl eframe::App for App {
 
         // Keep OATH rings / Molto2 time ticking while a device is selected.
         // Only keep ticking when something actually animates (OATH countdown
-        // rings, the Molto2 view, or the "copied" flash) — not on every static
-        // pane, which would burn frames and feel sluggish.
+        // rings, the Molto2 view) — not on every static pane, which would
+        // burn frames and feel sluggish.
         // Auto-refresh on-device TOTP codes when their time window rolls over.
         // The device returns codes only at read time, so once the window flips
         // the shown codes are stale; reload them (like clicking Refresh). Keyed
@@ -20064,16 +20082,7 @@ impl eframe::App for App {
             None => self.oath_last_window = None,
         }
 
-        // The copy icon's check lasts its moment, then the icon is back.
-        if self
-            .copied
-            .as_ref()
-            .is_some_and(|(_, until)| *until <= now_secs_f64())
-        {
-            self.copied = None;
-        }
-        let animating = self.copied.is_some()
-            || matches!(self.cap_tab, CapTab::Oath)
+        let animating = matches!(self.cap_tab, CapTab::Oath)
             || (matches!(self.cap_tab, CapTab::Overview)
                 && self.oath.loaded
                 && !self.oath.creds.is_empty())
@@ -32272,7 +32281,15 @@ fn oath_row(
                 // overview card doesn't handle the click, so it gets a passive
                 // label instead of a button.
                 if with_delete {
-                    if theme::key_button(ui, p, BtnKind::Ghost, "Read code", waiting).clicked() {
+                    let resp = theme::key_button(ui, p, BtnKind::Ghost, "Read code", waiting);
+                    // Only a touch account waits for a touch; a plain HOTP
+                    // read doesn't.
+                    let resp = if row.touch {
+                        resp.on_hover_text("Touch the key to read this code")
+                    } else {
+                        resp
+                    };
+                    if resp.clicked() {
                         read = true;
                     }
                 } else {
@@ -37146,6 +37163,17 @@ mod tests {
     /// Every code list colors a code alike: the accent, the warning color
     /// in a TOTP code's last 5 seconds, and the accent for a code with no
     /// countdown.
+    /// The copy check shows until its end and is over from then on.
+    #[test]
+    fn copy_check_left_counts_down_to_its_end() {
+        assert_eq!(
+            copy_check_left(101.2, 100.0).map(|s| (s * 10.0).round()),
+            Some(12.0)
+        );
+        assert_eq!(copy_check_left(100.0, 100.0), None);
+        assert_eq!(copy_check_left(100.0, 100.5), None);
+    }
+
     #[test]
     fn code_row_color_warns_in_the_last_five_seconds() {
         let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
