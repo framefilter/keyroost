@@ -24,7 +24,7 @@ pub struct Help {
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
 ///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
-///   molto, custkey, reset, piv-generate, piv-certificate,
+///   molto, custkey, reset, fido-reset, oath-reset, otp-erase, feitian-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
 ///   piv-retired, vault
 pub fn help(topic: &str) -> Option<&'static Help> {
@@ -180,9 +180,39 @@ pub fn help(topic: &str) -> Option<&'static Help> {
             slug: "/molto2#customer-key",
         },
         "reset" => &Help {
-            title: "Resetting a key",
-            body: "A factory reset wipes every credential and PIN on the applet. It cannot be undone — keyroost asks you to type a confirmation and touch the key first.",
+            title: "Resetting an applet",
+            body: "A reset wipes every credential and PIN on the applet. It cannot be undone, so keyroost asks you to type a confirmation first.",
             slug: "/reset",
+        },
+        "fido-reset" => &Help {
+            title: "Resetting FIDO2",
+            body: "Wipes this key's passkeys, its FIDO2 PIN and its storage (with a name stored on the key and any password vault); its other applets are not touched, and it cannot be undone. After you type a confirmation you unplug and replug a USB key, because most keys only accept a reset within about 10 seconds of plug-in, then touch it (some keys want the touch held); most cards on a reader are reset in place instead.",
+            slug: "/reset",
+        },
+        "oath-reset" => &Help {
+            title: "Resetting the authenticator",
+            body: "Removes every stored TOTP/HOTP account and clears the applet password; the key's other applets are not touched, and it cannot be undone. It needs no password, which makes it the way back from a forgotten one; a Nitrokey 3 also asks for a touch, and a CanoKey resets it through its Admin applet and asks for its Admin PIN.",
+            slug: "/reset",
+        },
+        "otp-erase" => &Help {
+            title: "Erasing on-device OTP",
+            body: "Deletes every OTP entry on this key, and it cannot be undone. After you confirm, you touch the key's sensor to complete the erase.",
+            slug: "/otp",
+        },
+        "feitian-reset" => &Help {
+            title: "Resetting Feitian OTP",
+            body: "Wipes every account in this key's Feitian OTP applet, and it cannot be undone. After you confirm, you touch the key: it wipes the accounts once it is touched.",
+            slug: "",
+        },
+        "factory-reset" => &Help {
+            title: "Factory reset",
+            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped and, when FIDO2 is among them, the key's FIDO2 storage, with a name stored on the key and any password vault. It cannot be undone, and each applet reports its own outcome.",
+            slug: "/reset#whole-key",
+        },
+        "policy" => &Help {
+            title: "Security policy",
+            body: "The rules this key enforces, read without the PIN: for example whether it always asks for user verification and the shortest PIN it accepts. On keys that let you change them, unlock the key and use the Settings tab.",
+            slug: "/settings",
         },
         "settings" => &Help {
             title: "Security policy",
