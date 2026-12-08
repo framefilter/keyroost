@@ -6574,6 +6574,9 @@ struct App {
     sidebar_tight: bool,
     /// The full list is open over the page (from the rail). Never saved.
     sidebar_overlay: bool,
+    /// Short window: key headers draw compact (see [`header_compact`]).
+    /// Last frame's answer, fed back for the hysteresis. Never saved.
+    header_compact: bool,
     /// The overlay just opened: move keyboard focus into it next frame.
     sidebar_overlay_focus: bool,
     /// Whether the activity-log drawer is open.
@@ -20338,6 +20341,72 @@ mod top_bar_fit_tests {
     }
 }
 
+// --- Short windows: the compact header -----------------------------------------
+
+/// The key header turns compact once the central area (below the top bar,
+/// above the status bar and a docked activity log) is shorter than this...
+const HEADER_COMPACT_BELOW: f32 = 720.0;
+/// ...and back to the full header only once it is at least this tall, so a
+/// window edge resting on the line never makes the header flicker.
+const HEADER_FULL_ABOVE: f32 = 736.0;
+/// The device tile in the full header, in points.
+const HEADER_TILE: f32 = 46.0;
+/// The device tile in the compact header: as tall as the name's line, so
+/// the header is one line.
+const HEADER_TILE_COMPACT: f32 = 28.0;
+
+/// Height of one row in the Molto2 view's slot list, in points.
+const MOLTO_SLOT_ROW_H: f32 = 30.0;
+/// The slot list never shows fewer rows than this; in a short window the
+/// page scrolls instead.
+const MOLTO_SLOT_MIN_ROWS: f32 = 6.0;
+
+/// Whether a key's header is compact this frame: one line (a smaller tile,
+/// the name, its "?" and naming link, "Connected"), the details line moved
+/// into the name's hover text. Decided from the central area's `height` in
+/// points (so a larger text size counts), with `was_compact` from last
+/// frame for the hysteresis. Pure so the thresholds can be tested.
+fn header_compact(height: f32, was_compact: bool) -> bool {
+    if was_compact {
+        height < HEADER_FULL_ABOVE
+    } else {
+        height < HEADER_COMPACT_BELOW
+    }
+}
+
+#[cfg(test)]
+mod header_compact_tests {
+    use super::*;
+
+    #[test]
+    fn short_windows_get_the_compact_header() {
+        // 900x560, and 1100x900 at 200% text (about 450pt tall).
+        for h in [480.0, 400.0, 719.0] {
+            assert!(header_compact(h, false), "{h}");
+            assert!(header_compact(h, true), "{h}");
+        }
+    }
+
+    #[test]
+    fn tall_windows_keep_the_full_header() {
+        // 900x900 and taller.
+        for h in [HEADER_FULL_ABOVE, 820.0, 1200.0] {
+            assert!(!header_compact(h, false), "{h}");
+            assert!(!header_compact(h, true), "{h}");
+        }
+    }
+
+    #[test]
+    fn the_band_between_keeps_the_last_choice() {
+        // Inside the band the header stays as it was, both ways, so a
+        // window edge resting on the line never flickers.
+        for h in [HEADER_COMPACT_BELOW, 728.0, HEADER_FULL_ABOVE - 1.0] {
+            assert!(!header_compact(h, false), "{h} from full");
+            assert!(header_compact(h, true), "{h} from compact");
+        }
+    }
+}
+
 // --- Device list: cards, icon rail, or a list over the page -----------------
 
 /// Width of the full device list (the cards), in points.
@@ -21779,6 +21848,10 @@ impl App {
         egui::CentralPanel::default()
             .frame(panel_frame(p.surface, 0.0, 0.0))
             .show(root_ui, |ui| {
+                // The panel's height follows the window, the top and status
+                // bars and a docked activity log, never what the page holds.
+                self.note_central_height(ui.max_rect().height());
+                let compact = self.header_compact;
                 match self.selected_device().cloned() {
                     None => self.empty_state(ui, p),
                     Some(dev) if dev.kind == DeviceKind::Token => {
@@ -21798,7 +21871,7 @@ impl App {
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::symmetric(
                                     READABLE_SIDE_MARGIN as i8,
-                                    16,
+                                    if compact { 10 } else { 16 },
                                 ))
                                 .show(ui, |ui| {
                                     self.device_hero(ui, p, &dev);
@@ -21809,7 +21882,7 @@ impl App {
                                         ui.max_rect().center().x,
                                         ui.cursor().top() + 8.0,
                                     ));
-                                    ui.add_space(16.0);
+                                    ui.add_space(if compact { 12.0 } else { 16.0 });
                                     // Hero + tabs stay pinned; the active pane scrolls.
                                     // This is the one place every capability pane gets
                                     // its overflow handling — a card-heavy OpenPGP pane
@@ -22218,7 +22291,9 @@ impl App {
     /// link (`link`) on one line. The room kept after the name is measured
     /// from the same code that then draws the "?" and the link, so a long
     /// name ends in "…" (full name on hover) exactly where the rest still
-    /// fits. The name never shortens below [`name_floor`]. Returns the
+    /// fits. The name never shortens below [`name_floor`]. `topic` is the
+    /// "?"'s help topic. `hover` (the compact header's details) is shown on
+    /// the name, after the full name when that was cut short. Returns the
     /// link's response.
     fn key_title_row(
         &mut self,
@@ -22226,10 +22301,12 @@ impl App {
         p: &Palette,
         name: &str,
         link: &str,
+        topic: &'static str,
+        hover: Option<&str>,
     ) -> egui::Response {
         let tail = |app: &mut Self, ui: &mut egui::Ui| -> egui::Response {
             ui.add_space(5.0);
-            app.help_dot(ui, p, "device");
+            app.help_dot(ui, p, topic);
             ui.add_space(8.0);
             ui.add(
                 egui::Label::new(
@@ -22257,11 +22334,32 @@ impl App {
             let reserve = tail_w + ui.spacing().item_spacing.x;
             let floor = text_width(ui, &name_floor(name), title_font.clone());
             let reserve = reserve.min((ui.available_width() - floor).max(0.0));
-            shrink_label(
-                ui,
-                egui::RichText::new(name).font(title_font).color(p.txt),
-                reserve,
-            );
+            let text = egui::RichText::new(name)
+                .font(title_font.clone())
+                .color(p.txt);
+            match hover {
+                None => {
+                    shrink_label(ui, text, reserve);
+                }
+                Some(extra) => {
+                    let max = (ui.available_width() - reserve).max(0.0);
+                    let cut = text_width(ui, name, title_font) > max;
+                    let tip = if cut {
+                        format!("{name}\n{extra}")
+                    } else {
+                        extra.to_owned()
+                    };
+                    ui.allocate_ui(egui::vec2(max, ui.available_height()), |ui| {
+                        ui.add(
+                            egui::Label::new(text)
+                                .truncate()
+                                .show_tooltip_when_elided(false),
+                        )
+                    })
+                    .inner
+                    .on_hover_text(tip);
+                }
+            }
             tail(self, ui)
         })
         .inner
@@ -22286,6 +22384,11 @@ impl App {
         .rect
     }
 
+    /// Feed this frame's central-area height to [`header_compact`].
+    fn note_central_height(&mut self, height: f32) {
+        self.header_compact = header_compact(height, self.header_compact);
+    }
+
     /// Device hero strip at the top of a key's pane.
     fn device_hero(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
         let waiting = self.waiting_for().map(str::to_owned);
@@ -22298,19 +22401,44 @@ impl App {
         let offer = device::write_back_offer(dev, self.write_back_dismissed.contains(&dev.id))
             .filter(|_| self.rename_target.is_none())
             .map(str::to_owned);
+        let serial = if dev.serial.is_empty() {
+            "\u{2014}".to_string()
+        } else {
+            keyroost_resolve::serial_for_display(&dev.serial).into_owned()
+        };
+        let mut meta = format!(
+            "{} \u{00B7} #{} \u{00B7} {}",
+            dev.vendor, serial, dev.transport
+        );
+        if !dev.firmware.is_empty() {
+            meta.push_str(&format!(" \u{00B7} fw {}", dev.firmware));
+        }
+        if dev.naming.source == Some(keyroost_resolve::NameSource::Key) {
+            meta.push_str(" \u{00B7} name on key");
+        }
+        // A short window gets the one-line header: a smaller tile, and the
+        // details line on the name's hover instead of under it.
+        let compact = self.header_compact;
+        let tile = if compact {
+            HEADER_TILE_COMPACT
+        } else {
+            HEADER_TILE
+        };
         // "Connected" is placed first, against the right edge; the tile and
         // the name/details column get the rest, so a long name or a narrow
         // window shortens the name instead of widening the page. When that
         // column would drop under 260pt, only the green dot stays.
-        let connected_text =
-            ui.available_width() - 58.0 - text_width(ui, "Connected", theme::f_sb(12.5)) - 13.0
-                >= 260.0;
-        egui::Sides::new().height(46.0).shrink_left().show(
+        let connected_text = ui.available_width()
+            - (tile + 12.0)
+            - text_width(ui, "Connected", theme::f_sb(12.5))
+            - 13.0
+            >= 260.0;
+        egui::Sides::new().height(tile).shrink_left().show(
             ui,
             |ui| {
                 glyph_tile(
                     ui,
-                    46.0,
+                    tile,
                     p.raised2,
                     p.txt2,
                     Some(
@@ -22336,7 +22464,11 @@ impl App {
                         // The name, its "?" and the naming link always
                         // share one line, so the header is the same height
                         // for every key.
-                        if self.key_title_row(ui, p, &dev.title(), label).clicked() {
+                        let hover = compact.then_some(meta.as_str());
+                        if self
+                            .key_title_row(ui, p, &dev.title(), label, "device", hover)
+                            .clicked()
+                        {
                             open_rename = true;
                         }
                     }
@@ -22344,27 +22476,14 @@ impl App {
                         (do_confirm, do_unconfirm, pin_enter, do_finger) =
                             self.rename_details(ui, p, "key");
                     }
-                    ui.add_space(2.0);
-                    let serial = if dev.serial.is_empty() {
-                        "\u{2014}".to_string()
-                    } else {
-                        keyroost_resolve::serial_for_display(&dev.serial).into_owned()
-                    };
-                    let mut meta = format!(
-                        "{} \u{00B7} #{} \u{00B7} {}",
-                        dev.vendor, serial, dev.transport
-                    );
-                    if !dev.firmware.is_empty() {
-                        meta.push_str(&format!(" \u{00B7} fw {}", dev.firmware));
+                    if !compact {
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(&meta)
+                                .font(theme::f_reg(12.5))
+                                .color(p.txt2),
+                        );
                     }
-                    if dev.naming.source == Some(keyroost_resolve::NameSource::Key) {
-                        meta.push_str(" \u{00B7} name on key");
-                    }
-                    ui.label(
-                        egui::RichText::new(meta)
-                            .font(theme::f_reg(12.5))
-                            .color(p.txt2),
-                    );
                     if let Some(n) = &offer {
                         ui.add_space(6.0);
                         ui.horizontal_wrapped(|ui| {
@@ -22421,7 +22540,7 @@ impl App {
         if let (Some(action), Some(n)) = (write_back, offer) {
             self.apply_write_back(dev, action, &n);
         }
-        ui.add_space(14.0);
+        ui.add_space(if compact { 10.0 } else { 14.0 });
         let y = ui.cursor().top();
         ui.painter()
             .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
@@ -22441,7 +22560,7 @@ impl App {
         );
         let tabs = vault_pane::with_vault_tab(dev.tabs(), offer);
         self.cap_tab = snap_cap_tab(self.cap_tab, &tabs);
-        ui.add_space(12.0);
+        ui.add_space(if self.header_compact { 8.0 } else { 12.0 });
         let mut next = None;
         // Tabs flow onto a second line when the row runs out of room, so
         // every section stays one click away (and never widens the page).
@@ -31267,119 +31386,7 @@ impl App {
             ..*p
         };
         let p = &mp;
-        let mut open_rename = false;
-        let mut do_save = false;
-        let mut do_cancel = false;
-        // Hero (no amber band — the orange comes from the clock glyph + accents,
-        // matching the security-key hero layout and avoiding a muddy brown tint).
-        // No bottom margin: the divider under the header closes it, as on the
-        // security-key pages.
-        egui::Frame::NONE
-            .inner_margin(egui::Margin {
-                left: 26,
-                right: 26,
-                top: 16,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
-                // Same rules as the security-key hero: "Connected" goes first
-                // against the right edge (only the dot when the name column
-                // would get tight), and the badge, "?" and naming link flow
-                // onto the next line rather than past the window edge.
-                let connected_text = ui.available_width()
-                    - 58.0
-                    - text_width(ui, "Connected", theme::f_sb(12.5))
-                    - 13.0
-                    >= 260.0;
-                egui::Sides::new().height(46.0).shrink_left().show(
-                    ui,
-                    |ui| {
-                        glyph_tile(ui, 46.0, p.brand, p.accent_ink, None);
-                        ui.add_space(12.0);
-                        ui.vertical(|ui| {
-                            if self.rename_target.is_some() {
-                                ui.horizontal(|ui| {
-                                    (do_save, do_cancel) = self.rename_field_row(ui, p);
-                                });
-                                // A token can't hold its own name: this computer only.
-                                self.rename_details(ui, p, "token");
-                            } else {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(dev.title())
-                                                .font(theme::f_bold(21.0))
-                                                .color(p.txt),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add_space(6.0);
-                                    theme::pill(
-                                        ui,
-                                        "Programmable TOTP token",
-                                        p.brand,
-                                        p.brand_soft(),
-                                    );
-                                    ui.add_space(4.0);
-                                    self.help_dot(ui, p, "molto");
-                                    ui.add_space(6.0);
-                                    let label = if dev.name.is_some() {
-                                        "Rename"
-                                    } else {
-                                        "Name this token"
-                                    };
-                                    if ui
-                                        .add(
-                                            egui::Label::new(
-                                                egui::RichText::new(label)
-                                                    .font(theme::f_sb(12.0))
-                                                    .color(p.accent),
-                                            )
-                                            .extend()
-                                            .sense(egui::Sense::click()),
-                                        )
-                                        .clicked()
-                                    {
-                                        open_rename = true;
-                                    }
-                                });
-                            }
-                            ui.add_space(2.0);
-                            let serial = if dev.serial.is_empty() {
-                                "\u{2014}".to_string()
-                            } else {
-                                dev.serial.clone()
-                            };
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "{} \u{00B7} #{} \u{00B7} {} slots",
-                                    dev.vendor, serial, PROFILES
-                                ))
-                                .font(theme::f_reg(12.5))
-                                .color(p.txt2),
-                            );
-                        });
-                    },
-                    |ui| {
-                        if connected_text {
-                            ui.label(
-                                egui::RichText::new("Connected")
-                                    .font(theme::f_sb(12.5))
-                                    .color(p.txt2),
-                            );
-                            ui.add_space(5.0);
-                        }
-                        theme::status_dot(ui, p.ok, 8.0);
-                    },
-                );
-                // The divider under the header, spaced as on the
-                // security-key pages.
-                ui.add_space(14.0);
-                let y = ui.cursor().top();
-                ui.painter()
-                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
-            });
-        self.apply_rename_actions(dev, open_rename, do_cancel, do_save);
+        self.molto_header(ui, p, dev);
 
         // Everything below the hero scrolls once it is taller than the window
         // (large text, short window). Text wraps at the room it has.
@@ -31529,17 +31536,20 @@ impl App {
                             // isn't a fixed block jammed at the window bottom;
                             // leave a margin. Measured from the page top, not
                             // the scrolled position, so scrolling never resizes
-                            // it. Above the editor it stays short.
+                            // it. Above the editor it stays short. Either way it
+                            // keeps about six rows in a short window: the page
+                            // scrolls instead of the list shrinking.
+                            let min_h = MOLTO_SLOT_MIN_ROWS * (MOLTO_SLOT_ROW_H + ui.spacing().item_spacing.y);
                             let rail_h = if side_by_side {
-                                (view_h - (ui.cursor().top() - content_top) - 48.0).max(160.0)
+                                (view_h - (ui.cursor().top() - content_top) - 48.0).max(min_h)
                             } else {
                                 240.0
                             };
                             let mut pick = None;
-                            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(rail_h).show(ui, |ui| {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(rail_h).min_scrolled_height(min_h).show(ui, |ui| {
                                 for s in 0..PROFILES {
                                     let selected = s == self.slot;
-                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
+                                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), MOLTO_SLOT_ROW_H), egui::Sense::click());
                                     let bg = if selected {
                                         p.brand_soft()
                                     } else if resp.hovered() {
@@ -31771,6 +31781,151 @@ impl App {
                 });
             });
             });
+    }
+
+    /// The Molto2 view's header: the token's name with its badge, "?" and
+    /// naming link, the details line, "Connected", then the divider. In a
+    /// short window it is one line, like a key's: the badge and the details
+    /// move into the name's hover text. `p` is the view's orange-accented
+    /// palette.
+    fn molto_header(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
+        let mut open_rename = false;
+        let mut do_save = false;
+        let mut do_cancel = false;
+        let compact = self.header_compact;
+        let tile = if compact {
+            HEADER_TILE_COMPACT
+        } else {
+            HEADER_TILE
+        };
+        let serial = if dev.serial.is_empty() {
+            "\u{2014}".to_string()
+        } else {
+            dev.serial.clone()
+        };
+        let meta = format!(
+            "{} \u{00B7} #{} \u{00B7} {} slots",
+            dev.vendor, serial, PROFILES
+        );
+        let label = if dev.name.is_some() {
+            "Rename"
+        } else {
+            "Name this token"
+        };
+        // Hero (no amber band — the orange comes from the clock glyph + accents,
+        // matching the security-key hero layout and avoiding a muddy brown tint).
+        // No bottom margin: the divider under the header closes it, as on the
+        // security-key pages.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 26,
+                right: 26,
+                top: if compact { 10 } else { 16 },
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                // Same rules as the security-key hero: "Connected" goes first
+                // against the right edge (only the dot when the name column
+                // would get tight), and the badge, "?" and naming link flow
+                // onto the next line rather than past the window edge.
+                let connected_text = ui.available_width()
+                    - (tile + 12.0)
+                    - text_width(ui, "Connected", theme::f_sb(12.5))
+                    - 13.0
+                    >= 260.0;
+                egui::Sides::new().height(tile).shrink_left().show(
+                    ui,
+                    |ui| {
+                        glyph_tile(ui, tile, p.brand, p.accent_ink, None);
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            if self.rename_target.is_some() {
+                                ui.horizontal(|ui| {
+                                    (do_save, do_cancel) = self.rename_field_row(ui, p);
+                                });
+                                // A token can't hold its own name: this computer only.
+                                self.rename_details(ui, p, "token");
+                            } else if compact {
+                                let hover = format!("Programmable TOTP token\n{meta}");
+                                if self
+                                    .key_title_row(
+                                        ui,
+                                        p,
+                                        &dev.title(),
+                                        label,
+                                        "molto",
+                                        Some(&hover),
+                                    )
+                                    .clicked()
+                                {
+                                    open_rename = true;
+                                }
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(dev.title())
+                                                .font(theme::f_bold(21.0))
+                                                .color(p.txt),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add_space(6.0);
+                                    theme::pill(
+                                        ui,
+                                        "Programmable TOTP token",
+                                        p.brand,
+                                        p.brand_soft(),
+                                    );
+                                    ui.add_space(4.0);
+                                    self.help_dot(ui, p, "molto");
+                                    ui.add_space(6.0);
+                                    if ui
+                                        .add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .font(theme::f_sb(12.0))
+                                                    .color(p.accent),
+                                            )
+                                            .extend()
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .clicked()
+                                    {
+                                        open_rename = true;
+                                    }
+                                });
+                            }
+                            if !compact {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(&meta)
+                                        .font(theme::f_reg(12.5))
+                                        .color(p.txt2),
+                                );
+                            }
+                        });
+                    },
+                    |ui| {
+                        if connected_text {
+                            ui.label(
+                                egui::RichText::new("Connected")
+                                    .font(theme::f_sb(12.5))
+                                    .color(p.txt2),
+                            );
+                            ui.add_space(5.0);
+                        }
+                        theme::status_dot(ui, p.ok, 8.0);
+                    },
+                );
+                // The divider under the header, spaced as on the
+                // security-key pages.
+                ui.add_space(if compact { 10.0 } else { 14.0 });
+                let y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+            });
+        self.apply_rename_actions(dev, open_rename, do_cancel, do_save);
     }
 
     /// Pane for the single-profile programmable token: shows model/serial/clock
@@ -38401,7 +38556,10 @@ mod tests {
                     .frame(egui::Frame::NONE)
                     .show(ui, |ui| {
                         right_edge = ui.max_rect().right();
-                        link_right = app.key_title_row(ui, &palette, name, link).rect.right();
+                        link_right = app
+                            .key_title_row(ui, &palette, name, link, "device", None)
+                            .rect
+                            .right();
                     });
             });
         }
@@ -38425,6 +38583,81 @@ mod tests {
         // A short name is drawn whole, with the link right after it.
         let (right, link_right) = key_title_row_edges(700.0, "Solo 2", "Rename");
         assert!(link_right < right - 300.0);
+    }
+
+    /// The key header (`device_hero`) and the Molto2 view's header, each
+    /// drawn alone `width` points wide, the central area `height` points
+    /// tall (`None`: the app never measures it): how tall each came out (to
+    /// the divider under it), and a fingerprint of everything each painted.
+    fn header_layouts(width: f32, height: Option<f32>) -> [(f32, u64); 2] {
+        use std::hash::{Hash, Hasher};
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = App::default();
+        let key = test_key("k", "12345678", Some("Desk key"));
+        let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
+        let mut out = [(0.0, 0); 2];
+        for _ in 0..3 {
+            for (i, slot) in out.iter_mut().enumerate() {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height.unwrap_or(900.0)),
+                    )),
+                    ..Default::default()
+                };
+                let mut h = 0.0;
+                let full = ctx.test_frame(input, |ui| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            if height.is_some() {
+                                app.note_central_height(ui.max_rect().height());
+                            }
+                            let top = ui.cursor().top();
+                            if i == 0 {
+                                app.device_hero(ui, &palette, &key);
+                            } else {
+                                app.molto_header(ui, &palette, &token);
+                            }
+                            h = ui.cursor().top() - top;
+                        });
+                });
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                format!("{:?}", full.shapes).hash(&mut hasher);
+                *slot = (h, hasher.finish());
+            }
+        }
+        out
+    }
+
+    /// A central area 900 points tall keeps both headers exactly as an app that
+    /// never measured the window draws them; a short one draws each on one
+    /// line, with the details only on hover.
+    #[test]
+    fn short_windows_get_one_line_headers() {
+        for width in [520.0, 700.0, 900.0] {
+            let plain = header_layouts(width, None);
+            let tall = header_layouts(width, Some(900.0));
+            let short = header_layouts(width, Some(480.0));
+            assert_eq!(tall, plain, "{width}: tall window changed the header");
+            for (i, which) in ["key", "Molto2"].into_iter().enumerate() {
+                assert!(
+                    short[i].0 + 20.0 <= tall[i].0,
+                    "{which} at {width}: short {} vs tall {}",
+                    short[i].0,
+                    tall[i].0
+                );
+                // The tile's line, then the gap to the divider (and the
+                // Molto2 frame's top margin).
+                assert!(
+                    short[i].0 <= HEADER_TILE_COMPACT + 10.0 + 16.0,
+                    "{which} at {width}: {} is more than one line",
+                    short[i].0
+                );
+            }
+        }
     }
 
     /// The Retired keys caption wraps in a narrow pane, so its help dot is
