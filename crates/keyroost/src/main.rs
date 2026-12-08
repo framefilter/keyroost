@@ -262,6 +262,42 @@ fn readable_column<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -
         .inner
 }
 
+/// Runs `add` in a device page's vertical scroll area: the part under the
+/// header, which scrolls once it is taller than the window. `ui` is the
+/// column inside its [`READABLE_SIDE_MARGIN`]s.
+///
+/// Solid (space-reserving) scroll bars are the app-wide default set in
+/// `theme::Palette::apply`, so the bar never floats over the cards' right
+/// edge. Its room comes out of the right side margin, not the cards: the
+/// scroll area reaches that far past `ui`, and its content stays `ui`'s
+/// width, so the cards' right edge lines up with the header and divider
+/// above whether or not the page scrolls. `ui` itself claims only its own
+/// width, all of the height left.
+///
+/// Text in a side-by-side row wraps at the room left on that row instead of
+/// pushing the page wider than the window (egui's default there is to
+/// extend). Labels that set their own mode keep it.
+fn page_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let page = ui.available_rect_before_wrap();
+    let gutter = ui.spacing().scroll.allocated_width();
+    let mut page_ui =
+        ui.new_child(egui::UiBuilder::new().max_rect(page.with_max_x(page.max.x + gutter)));
+    let out = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        .auto_shrink([false, false])
+        .show(&mut page_ui, |ui| {
+            ui.set_max_width(page.width());
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            add(ui)
+        });
+    ui.advance_cursor_after_rect(page);
+    out.inner
+}
+
 /// Width of the muted label column on the device-metadata card, shared by the
 /// one-per-line rows and the two-column grid so their labels line up.
 const MDS_LABEL_W: f32 = 138.0;
@@ -21891,53 +21927,23 @@ impl App {
                                     // Salted per tab so each pane keeps its own
                                     // scroll position.
                                     //
-                                    // Solid (space-reserving) scroll bars are the
-                                    // app-wide default set in `theme::Palette::apply`
-                                    // — no local override needed here. That default
-                                    // is what keeps this bar from floating over the
-                                    // cards' right edge (it used to sit on top of
-                                    // card borders and the panes' top-right action
-                                    // buttons).
-                                    //
-                                    // The bar's room comes out of the side margin,
-                                    // not the cards: the scroll area reaches that
-                                    // far past the column, and its content stays
-                                    // the column's width, so the cards' right edge
-                                    // lines up with the header and divider above
-                                    // whether or not the page scrolls. The column
-                                    // itself claims only its own width.
-                                    let page = ui.available_rect_before_wrap();
-                                    let gutter = ui.spacing().scroll.allocated_width();
-                                    let mut page_ui = ui.new_child(
-                                        egui::UiBuilder::new()
-                                            .max_rect(page.with_max_x(page.max.x + gutter)),
-                                    );
-                                    egui::ScrollArea::vertical()
-                                        .id_salt(("cap-pane", self.cap_tab as u8))
-                                        .auto_shrink([false, false])
-                                        .show(&mut page_ui, |ui| {
-                                            ui.set_max_width(page.width());
-                                            // Text in a side-by-side row wraps at
-                                            // the room left on that row instead of
-                                            // pushing the pane wider than the window
-                                            // (egui's default there is to extend).
-                                            // Labels that set their own mode keep it.
-                                            ui.style_mut().wrap_mode =
-                                                Some(egui::TextWrapMode::Wrap);
-                                            match self.cap_tab {
-                                                CapTab::Overview => self.overview(ui, p, &dev),
-                                                CapTab::Fido2 => self.cap_fido2(ui, p),
-                                                CapTab::Oath => self.cap_oath(ui, p),
-                                                CapTab::Pgp => self.cap_pgp(ui, p),
-                                                CapTab::Piv => self.cap_piv(ui, p),
-                                                CapTab::Otp => self.cap_otp(ui, p),
-                                                CapTab::Ftotp => self.cap_ftotp(ui, p),
-                                                CapTab::Vault => self.cap_vault(ui, p),
-                                            }
-                                            // Breathing room below the last card.
-                                            ui.add_space(18.0);
-                                        });
-                                    ui.advance_cursor_after_rect(page);
+                                    // `page_scroll` puts its bar in the side
+                                    // margin, so the cards line up with the
+                                    // header and divider above.
+                                    page_scroll(ui, ("cap-pane", self.cap_tab as u8), |ui| {
+                                        match self.cap_tab {
+                                            CapTab::Overview => self.overview(ui, p, &dev),
+                                            CapTab::Fido2 => self.cap_fido2(ui, p),
+                                            CapTab::Oath => self.cap_oath(ui, p),
+                                            CapTab::Pgp => self.cap_pgp(ui, p),
+                                            CapTab::Piv => self.cap_piv(ui, p),
+                                            CapTab::Otp => self.cap_otp(ui, p),
+                                            CapTab::Ftotp => self.cap_ftotp(ui, p),
+                                            CapTab::Vault => self.cap_vault(ui, p),
+                                        }
+                                        // Breathing room below the last card.
+                                        ui.add_space(18.0);
+                                    });
                                 });
                         });
                     }
@@ -31389,22 +31395,18 @@ impl App {
         self.molto_header(ui, p, dev);
 
         // Everything below the hero scrolls once it is taller than the window
-        // (large text, short window). Text wraps at the room it has.
+        // (large text, short window), like a key's page: the side margin sits
+        // outside the scroll area and the bar in it, so the cards line up
+        // with the divider above whether or not the page scrolls.
         let view_h = ui.available_height();
-        let page_w = ui.available_width();
-        egui::ScrollArea::vertical()
-            .id_salt("molto-page")
-            .auto_shrink([false, false])
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(READABLE_SIDE_MARGIN as i8, 0))
             .show(ui, |ui| {
-        // The bar sits in the cards' side margin rather than narrowing them,
-        // so their right edge stays in line with the header's when the page
-        // scrolls.
-        ui.set_max_width(page_w);
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            page_scroll(ui, "molto-page", |ui| {
         let content_top = ui.cursor().top();
         // --- Device-wide settings (apply to the whole token) ---
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 14))
+            .inner_margin(egui::Margin::symmetric(0, 14))
             .show(ui, |ui| {
                 theme::card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -31455,10 +31457,13 @@ impl App {
                     );
                     ui.add_space(12.0);
                     ui.horizontal_wrapped(|ui| {
+                        // The gap between buttons as spacing, not `add_space`:
+                        // a space after the last button that fits would land
+                        // past the card's edge and widen the card.
+                        ui.spacing_mut().item_spacing.x += 6.0;
                         if theme::key_button(ui, p, BtnKind::Default, "Sync time on all", waiting.as_deref()).clicked() {
                             self.sync_time_all();
                         }
-                        ui.add_space(6.0);
                         if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked() {
                             self.import_pick_file(import_flow::Origin::View(
                                 import_flow::DestKey {
@@ -31467,7 +31472,6 @@ impl App {
                                 },
                             ));
                         }
-                        ui.add_space(6.0);
                         if theme::button(ui, p, BtnKind::Danger, "Factory reset\u{2026}").clicked() {
                             self.molto_reset_confirm = true;
                         }
@@ -31505,7 +31509,7 @@ impl App {
 
         // --- Per-slot programming (applies only to the selected slot) ---
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 4))
+            .inner_margin(egui::Margin::symmetric(0, 4))
             .show(ui, |ui| {
                 theme::card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
@@ -31715,32 +31719,28 @@ impl App {
                             }
                             ui.add_space(8.0);
                             ui.horizontal_wrapped(|ui| {
+                                // Gaps as spacing, as in the Device card's row.
+                                ui.spacing_mut().item_spacing.x += 6.0;
                                 if theme::key_button(ui, p, BtnKind::Primary, "Write to slot", waiting.as_deref()).clicked() {
                                     self.apply_draft();
                                 }
-                                ui.add_space(6.0);
                                 if theme::key_button(ui, p, BtnKind::Default, "Write title only", waiting.as_deref()).clicked() {
                                     self.apply_title_only();
                                 }
-                                ui.add_space(6.0);
                                 if theme::button(ui, p, BtnKind::Default, "Import otpauth\u{2026}").clicked() {
                                     self.import_dialog.open = true;
                                 }
-                                ui.add_space(6.0);
                                 #[cfg(feature = "qr")]
                                 {
                                     if scan_qr_button(ui, p) {
                                         self.molto_scan_qr();
                                     }
                                 }
-                                #[cfg(feature = "qr")]
-                                ui.add_space(6.0);
                                 if theme::key_button(ui, p, BtnKind::Default, "Sync time", waiting.as_deref()).clicked() {
                                     self.sync_time_selected();
                                 }
                                 // The destructive action goes last, after the
                                 // ones that keep the seed.
-                                ui.add_space(6.0);
                                 if theme::button(ui, p, BtnKind::Danger, "Delete seed\u{2026}").clicked() {
                                     self.molto_delete_confirm = true;
                                 }
@@ -31779,6 +31779,7 @@ impl App {
                         });
                     });
                 });
+            });
             });
             });
     }
@@ -38655,6 +38656,143 @@ mod tests {
                     short[i].0 <= HEADER_TILE_COMPACT + 10.0 + 16.0,
                     "{which} at {width}: {} is more than one line",
                     short[i].0
+                );
+            }
+        }
+    }
+
+    /// The Molto2 page drawn in a `window`-sized app (docked device list, top
+    /// and status bars), with its two confirmations `open` or not: the right
+    /// edge of the divider under its header, of its cards and of its readable
+    /// column, and the rects painted between the divider and the column's
+    /// edge below the header (the scroll bar's room).
+    fn molto_page_edges(window: [f32; 2], open: bool) -> (f32, Vec<f32>, f32, Vec<egui::Rect>) {
+        fn collect(
+            shape: &egui::Shape,
+            clip: egui::Rect,
+            out: &mut Vec<(egui::Shape, egui::Rect)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, clip, out)),
+                s => out.push((s.clone(), clip)),
+            }
+        }
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        palette.apply(&ctx, Mode::Dark);
+        let mut app = App::default();
+        let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
+        app.selected_device = Some(token.id.clone());
+        app.devices = vec![token];
+        app.molto_reset_confirm = open;
+        app.molto_delete_confirm = open;
+        let mut shapes = Vec::new();
+        let mut central = egui::Rect::NOTHING;
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::from(window),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.test_frame(input, |ui| {
+                egui::Panel::top("test_bar")
+                    .exact_size(52.0)
+                    .show(ui, |_| {});
+                egui::Panel::bottom("test_status")
+                    .exact_size(STATUS_BAR_HEIGHT)
+                    .show(ui, |_| {});
+                egui::Panel::left("test_sidebar")
+                    .exact_size(SIDEBAR_FULL_W)
+                    .show(ui, |_| {});
+                central = ui.available_rect_before_wrap();
+                app.central(ui, &palette);
+            });
+            shapes.clear();
+            for clipped in &out.shapes {
+                collect(&clipped.shape, clipped.clip_rect, &mut shapes);
+            }
+        }
+        let col_right = central.left()
+            + readable_column_offset(central.width())
+            + readable_column_width(central.width());
+        let in_central = |r: egui::Rect| r.left() >= central.left() - 0.5;
+        // The header's divider: the topmost long horizontal line in the page.
+        let (divider_y, divider_right) = shapes
+            .iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].y - points[1].y).abs() < 0.01
+                        && (points[0].x - points[1].x).abs() > 200.0
+                        && in_central(s.visual_bounding_rect()) =>
+                {
+                    Some((points[0].y, points[0].x.max(points[1].x)))
+                }
+                _ => None,
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .expect("the header's divider");
+        let cards = shapes
+            .iter()
+            .filter_map(|(s, _)| match s {
+                egui::Shape::Rect(r)
+                    if r.fill == palette.panel
+                        && r.corner_radius == egui::CornerRadius::same(14)
+                        && in_central(r.rect) =>
+                {
+                    Some(r.rect.right())
+                }
+                _ => None,
+            })
+            .collect();
+        let gutter = shapes
+            .iter()
+            .filter_map(|(s, clip)| {
+                let r = s.visual_bounding_rect().intersect(*clip);
+                (r.is_positive()
+                    && r.top() > divider_y
+                    && r.left() >= divider_right - 0.5
+                    && r.right() <= col_right + 0.5)
+                    .then_some(r)
+            })
+            .collect();
+        (divider_right, cards, col_right, gutter)
+    }
+
+    /// The Molto2 page scrolls like a key's page: its bar shows in the side
+    /// margin (it used to land past the column, out of sight, whenever the
+    /// column filled the window), and its cards keep the divider's right
+    /// edge.
+    #[test]
+    fn molto_page_scroll_bar_sits_in_the_side_margin() {
+        // The width where the Program card's button row wraps used to widen
+        // the card; 1000 and 1100 are such widths.
+        for (window, open, scrolls) in [
+            ([900.0, 560.0], false, true),
+            ([1000.0, 900.0], false, false),
+            ([1100.0, 900.0], false, false),
+            ([1100.0, 900.0], true, true),
+            ([1400.0, 560.0], false, true),
+            ([1400.0, 900.0], false, false),
+        ] {
+            let (divider, cards, col_right, gutter) = molto_page_edges(window, open);
+            assert_eq!(cards.len(), 2, "{window:?}: {cards:?}");
+            for right in cards {
+                assert!(
+                    (right - divider).abs() < 0.5,
+                    "{window:?}: card ends at {right}, divider at {divider}"
+                );
+            }
+            assert!(
+                (col_right - divider - READABLE_SIDE_MARGIN).abs() < 0.5,
+                "{window:?}: column ends at {col_right}, divider at {divider}"
+            );
+            if scrolls {
+                assert!(
+                    gutter.iter().any(|r| r.height() > 40.0),
+                    "{window:?}: no scroll bar in the side margin: {gutter:?}"
                 );
             }
         }
