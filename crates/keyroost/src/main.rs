@@ -32011,9 +32011,16 @@ impl App {
                 });
             return;
         }
-        // Hero: brand tile + model + serial + on-device clock.
+        // Hero: brand tile + model + serial + on-device clock. No bottom
+        // margin: the divider closes it, inset to the content as on the
+        // Molto2 page, so it keeps its width in a short window.
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 16))
+            .inner_margin(egui::Margin {
+                left: READABLE_SIDE_MARGIN as i8,
+                right: READABLE_SIDE_MARGIN as i8,
+                top: 16,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     glyph_tile(ui, 46.0, p.brand, p.accent_ink, None);
@@ -32038,9 +32045,8 @@ impl App {
                         }
                     });
                 });
+                header_divider(ui, p, false);
             });
-
-        ui.separator();
     }
 
     /// The programmable token's form: seed, configuration and the burn
@@ -38896,11 +38902,10 @@ mod tests {
     }
 
     /// The programmable token's page scrolls like the Molto2 page: its bar
-    /// shows in the side margin and its form stays inside the column's
-    /// content width. Its full-height header keeps its own column-wide
-    /// divider; the compact one ends where the content does, as the Molto2
-    /// page's does. Sizes are in points: a large text size makes a usual
-    /// window this short.
+    /// shows in the side margin, its form stays inside the column's content
+    /// width, and the divider under its header ends where the content does
+    /// at every height. Sizes are in points: a large text size makes a
+    /// usual window this short.
     #[test]
     fn prog_page_scroll_bar_sits_in_the_side_margin() {
         for (window, scrolls) in [
@@ -38919,12 +38924,11 @@ mod tests {
                 text_right <= content_right + 0.5,
                 "{window:?}: text ends at {text_right}, content at {content_right}"
             );
+            assert!(
+                (divider - content_right).abs() < 0.5,
+                "{window:?}: divider ends at {divider}, content at {content_right}"
+            );
             if scrolls {
-                // A short window: the compact header.
-                assert!(
-                    (divider - content_right).abs() < 0.5,
-                    "{window:?}: divider ends at {divider}, content at {content_right}"
-                );
                 assert!(
                     gutter.iter().any(|r| r.height() > 40.0),
                     "{window:?}: no scroll bar in the side margin: {gutter:?}"
