@@ -122,7 +122,7 @@ pub fn fido_info_rows(info: &keyroost_ctap::AuthenticatorInfo) -> Vec<(&'static 
         rows.push(("Min PIN length", n.to_string()));
     }
     if info.force_pin_change == Some(true) {
-        rows.push(("Force PIN change", "yes".to_owned()));
+        rows.push((FORCE_PIN_CHANGE, "yes".to_owned()));
     }
     if info.long_touch_for_reset == Some(true) {
         rows.push(("Reset", "needs a long touch".to_owned()));
@@ -134,6 +134,9 @@ pub fn fido_info_rows(info: &keyroost_ctap::AuthenticatorInfo) -> Vec<(&'static 
 }
 
 const UNAVAILABLE: &str = "(unavailable)";
+
+/// The getInfo row `fido info` shows and the report leaves out.
+const FORCE_PIN_CHANGE: &str = "Force PIN change";
 
 /// How a row's value is cleaned before it is printed.
 #[derive(Clone, Copy)]
@@ -265,9 +268,12 @@ fn fido_rows(f: &FidoFacts) -> Rows {
         r.add("Caps", caps.clone());
     }
     match &f.info {
+        // `fido info`'s rows, less "Force PIN change": that is the key's
+        // state, which the report leaves out.
         Some(info) => r.rows.extend(
             fido_info_rows(info)
                 .into_iter()
+                .filter(|(k, _)| *k != FORCE_PIN_CHANGE)
                 .map(|(k, v)| (k.to_string(), v, Clean::Known)),
         ),
         None => r
@@ -603,7 +609,7 @@ mod tests {
 
     /// The report says what the key is and supports, never the state it is
     /// in: no PIN or PUK retries, no password or reset code, no keys or
-    /// certificates held, no CHUID, no clock.
+    /// certificates held, no CHUID, no clock, no forced PIN change.
     #[test]
     fn report_shows_no_key_state() {
         let mut f = base();
@@ -613,6 +619,8 @@ mod tests {
             info: Some(keyroost_ctap::AuthenticatorInfo {
                 versions: vec!["FIDO_2_1".into()],
                 options: vec![("clientPin".into(), true)],
+                force_pin_change: Some(true),
+                long_touch_for_reset: Some(true),
                 ..Default::default()
             }),
         }));
@@ -640,12 +648,15 @@ mod tests {
             "Keys",
             "CHUID",
             "Clock drift",
+            "Force PIN change",
         ] {
             assert_eq!(row(&text, label), None, "{label}:\n{text}");
         }
         assert!(!text.lines().any(|l| l.starts_with("Slot ")), "{text}");
-        // The FIDO2 options still say whether a PIN is set.
+        // The FIDO2 options still say whether a PIN is set, and a reset's
+        // long touch (a capability) stays.
         assert_eq!(row(&text, "Options"), Some("clientPin=true"));
+        assert_eq!(row(&text, "Reset"), Some("needs a long touch"));
     }
 
     #[test]
