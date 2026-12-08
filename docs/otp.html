@@ -83,7 +83,9 @@
       its time window, then the button comes back. As in the Authenticator tab, keyroost
       asks for the code 10 seconds ahead, so near the end of a window you get the next
       window's code, in gray with <strong>wait</strong> until it begins (see
-      <a href="oath.html#touch-codes">Codes that need a touch</a>).</p>
+      <a href="oath.html#touch-codes">Codes that need a touch</a>).
+      <code>keyroostctl otp code</code> reads it the same way and prints the code, then on
+      stderr how long it is valid.</p>
   </section>
 
   <section class="kr-section" id="import">
@@ -211,8 +213,9 @@ keyroostctl otp list --unlock auto --pin env:OTP_PIN   # try the fingerprint, fa
       a code, and adds, imports, deletes and resets accounts there, with
       <code>keyroostctl feitian</code> or the app's <strong>Feitian OTP</strong> tab. The
       key computes a code, saves or deletes an account, and resets the applet once it is
-      touched. In the app a TOTP code is read 10 seconds ahead, as touch codes are in the
-      Authenticator tab, and stays on screen until its time window ends.</p>
+      touched. A TOTP code is read 10 seconds ahead, as touch codes are in the
+      Authenticator tab: the app shows it until its time window ends, and
+      <code>keyroostctl feitian code</code> says on stderr how long it is valid.</p>
 <pre><code>keyroostctl feitian list
 keyroostctl feitian code --app GitHub --account alice     # touch the key
 keyroostctl feitian add --app GitHub --account alice      # asks for the setup key (hidden)

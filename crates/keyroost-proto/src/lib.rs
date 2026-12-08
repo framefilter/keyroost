@@ -4,6 +4,7 @@
 //! `keyroost-transport` crate wraps it with a real PC/SC connection.
 
 pub mod apdu;
+pub mod code_window;
 pub mod codec;
 pub mod commands;
 pub mod sha1;

@@ -7,7 +7,6 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-mod code_window;
 mod ftotp_pane;
 mod hid_watch;
 mod import_flow;
@@ -21,8 +20,8 @@ mod screengrab;
 mod settings;
 mod ui;
 mod vault_pane;
-use code_window::CodeWindow;
 use ftotp_pane::FtotpState;
+use keyroost_proto::code_window::CodeWindow;
 use otp_pane::OtpState;
 use settings::{Settings, SidebarSetting};
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};

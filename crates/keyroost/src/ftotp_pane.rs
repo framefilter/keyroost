@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keyroost_feitianotp as fotp;
+use keyroost_proto::code_window::CodeWindow;
 use keyroost_transport::{FeitianOtpListing, FeitianOtpSession, TransportError};
 
-use crate::code_window::CodeWindow;
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{completion_still_valid, wipe, App, Severity, TypedSecrets};
 

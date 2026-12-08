@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use keyroost_ctap::client_pin::{FingerAsk, TokenSource, Verified};
+use keyroost_proto::code_window::CodeWindow;
 use keyroost_proto::codec::{base32_decode, hex_decode, hex_encode};
 use keyroost_proto::commands::{
     DisplayTimeout, HmacAlgo, OtpDigits, ProfileConfig, TimeStep, DEFAULT_CUSTOMER_KEY,
@@ -2329,6 +2330,12 @@ enum OathCmd {
         access: OathAccess,
     },
     /// Print the current TOTP code for a credential.
+    ///
+    /// The code is printed alone on stdout. A TOTP code is followed on
+    /// stderr by how long it is valid (`valid for 24 s`). A code that waits
+    /// for a touch is read 10 seconds ahead, as the app reads it, so near the
+    /// end of a time window it is the next window's code
+    /// (`valid in 4 s, for 30 s`).
     Code {
         /// Credential name as stored on the key (e.g. "issuer:account").
         name: String,
@@ -2493,6 +2500,12 @@ enum FtotpCmd {
     },
     /// Print the current code for one account, identified by app and
     /// account. The key computes it once it is touched.
+    ///
+    /// The code is printed alone on stdout. A TOTP code is followed on
+    /// stderr by how long it is valid (`valid for 24 s`). A code that waits
+    /// for a touch is read 10 seconds ahead, as the app reads it, so near the
+    /// end of a time window it is the next window's code
+    /// (`valid in 4 s, for 30 s`).
     Code {
         /// Application/issuer name as stored (may be empty).
         #[arg(long, default_value = "")]
@@ -3621,6 +3634,12 @@ enum OtpCmd {
     },
     /// Print the current code for one entry, identified by app and account.
     /// A button-required entry will prompt for a touch.
+    ///
+    /// The code is printed alone on stdout. A TOTP code is followed on
+    /// stderr by how long it is valid (`valid for 24 s`). A code that waits
+    /// for a touch is read 10 seconds ahead, as the app reads it, so near the
+    /// end of a time window it is the next window's code
+    /// (`valid in 4 s, for 30 s`).
     ///
     /// On a PIN-protected (R3.4+) key the code is unlocked as in `otp list`:
     /// `--unlock pin` (the default) takes the PIN from `--pin env:NAME` /
@@ -9351,7 +9370,8 @@ fn run_oath(cmd: &OathCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>
                 session.reauthenticate()?;
                 session.calculate_all(now).ok()
             };
-            match oath_needs_touch(&listing, all.as_ref(), name) {
+            let touch = oath_needs_touch(&listing, all.as_ref(), name);
+            match touch {
                 Some(true) => crate::prompt::touch(crate::prompt::TOUCH_SIGNAL_PROMPT),
                 Some(false) => {}
                 // The key didn't say (an HOTP account on a YubiKey): it may
@@ -9361,19 +9381,22 @@ fn run_oath(cmd: &OathCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>
                 ),
             }
             session.reauthenticate()?;
-            let code = if is_hotp {
-                session.calculate_hotp(name)?
+            let (code, window) = if is_hotp {
+                (session.calculate_hotp(name)?, None)
             } else {
-                session.calculate_totp(name, now, oath_code_period(*period, name))?
+                let period = oath_code_period(*period, name);
+                let (at, window) =
+                    totp_read_time(now_secs(), u64::from(period), touch == Some(true));
+                (session.calculate_totp(name, at, period)?, Some(window))
             };
-            if json_output() {
-                emit_json(&json_out::OathCodeJson {
+            print_otp_code(
+                &code.code,
+                window,
+                json_out::OathCodeJson {
                     name: name.clone(),
                     code: code.code.clone(),
-                })?;
-                return Ok(());
-            }
-            outln!("{}", code.code);
+                },
+            )?;
         }
         OathCmd::Add {
             name,
@@ -9580,6 +9603,62 @@ fn run_oath(cmd: &OathCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>
 /// name's `period/` prefix, else 30.
 fn oath_code_period(flag: Option<u32>, name: &str) -> u32 {
     flag.unwrap_or_else(|| keyroost_oath::totp_period(name))
+}
+
+/// The clock in Unix seconds, for a TOTP code's time window.
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// The time a `code` command asks the key for a `period`-second TOTP code
+/// at `now`, and that code's window: a code that waits for a touch is read
+/// ahead, as the app reads it, so it doesn't run out right after the touch.
+fn totp_read_time(now: u64, period: u64, touch: bool) -> (u64, CodeWindow) {
+    if touch {
+        CodeWindow::touch_read(now, period)
+    } else {
+        (now, CodeWindow::for_time(now, period))
+    }
+}
+
+/// The line a `code` command writes to stderr after a TOTP code: how long
+/// the code is valid at `now` (`valid for 24 s`), or, for a code read ahead
+/// into the next time window, when it becomes valid and for how long
+/// (`valid in 4 s, for 30 s`). An error once its window has ended: the code
+/// is not printed then.
+fn code_validity_line(window: &CodeWindow, now: u64) -> Result<String, String> {
+    if window.expired(now) {
+        return Err("that code's time window ended before the key answered; read it again".into());
+    }
+    let left = window.left(now).0;
+    Ok(match window.wait(now) {
+        Some(wait) => format!("valid in {wait} s, for {} s", left - wait),
+        None => format!("valid for {left} s"),
+    })
+}
+
+/// Print a code a `code` command read: alone on stdout (or as `json`), then,
+/// for a TOTP code, how long it is valid on stderr in text mode. A TOTP code
+/// whose window ended before it could be printed is refused instead.
+fn print_otp_code(
+    code: &str,
+    window: Option<CodeWindow>,
+    json: impl serde::Serialize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let validity = window
+        .map(|w| code_validity_line(&w, now_secs()))
+        .transpose()?;
+    if json_output() {
+        return emit_json(&json);
+    }
+    outln!("{code}");
+    if let Some(line) = validity {
+        errln!("{line}");
+    }
+    Ok(())
 }
 
 /// Why `oath add` won't send `name` to a key from `vendor`, when the key
@@ -9976,30 +10055,29 @@ fn run_ftotp(cmd: &FtotpCmd, debug: bool) -> Result<(), Box<dyn std::error::Erro
             // The key computes once it is touched, and gives up after a few
             // seconds without one.
             crate::prompt::touch(crate::prompt::TOUCH_SIGNAL_PROMPT);
-            let code = match found.oath_type {
+            let (code, window) = match found.oath_type {
                 // HOTP uses the key's own counter, which moves on.
-                fotp::OathType::Hotp => session.calculate_hotp(found.slot, &found.name)?,
-                // A code whose window ended while the key waited for the
-                // touch is refused, as in the app.
+                fotp::OathType::Hotp => (session.calculate_hotp(found.slot, &found.name)?, None),
+                // Read ahead, as every touch code is; one whose window ended
+                // while the key waited for the touch is refused, as in the
+                // app.
                 fotp::OathType::Totp => {
-                    session
-                        .calculate_totp_now(
-                            found.slot,
-                            &found.name,
-                            fotp::totp_period(&found.name),
-                        )?
-                        .0
+                    let period = fotp::totp_period(&found.name);
+                    let (at, window) = totp_read_time(now_secs(), u64::from(period), true);
+                    let (code, _) =
+                        session.calculate_totp_in_window(found.slot, &found.name, at, period)?;
+                    (code, Some(window))
                 }
             };
-            if json_output() {
-                emit_json(&json_out::OtpCodeJson {
+            print_otp_code(
+                &code.code,
+                window,
+                json_out::OtpCodeJson {
                     app: app.clone(),
                     account: account.clone(),
                     code: code.code.clone(),
-                })?;
-                return Ok(());
-            }
-            outln!("{}", code.code);
+                },
+            )?;
         }
         FtotpCmd::Add {
             app,
@@ -10712,29 +10790,35 @@ fn run_otp(
             // A protected key answers a code read only on the connection that
             // verified its PIN (#261), so unlock this one first.
             let mut session = otp_unlocked_session(&sel, debug, *unlock, pin.as_ref())?;
-            let now = unix_now() as u64;
+            // The listing says whether the entry waits for the button: a
+            // touch TOTP code is then read ahead, as the app reads it. A
+            // failed listing reads the code for now.
+            let listed = session.enumerate(now_secs()).unwrap_or_default();
             // Over USB the key says when it waits for its button, and the
             // session's prompt shows then. A reader gives no such sign, so
             // there an entry saved with --touch gets the prompt up front.
-            if session.is_pcsc() {
-                let listed = session.enumerate(now).unwrap_or_default();
-                if otp_entry_wants_touch(&listed, app, account) {
-                    crate::prompt::touch("touch your key to continue\u{2026}");
-                }
+            if session.is_pcsc() && otp_entry_wants_touch(&listed, app, account) {
+                crate::prompt::touch("touch your key to continue\u{2026}");
             }
-            let entry = session.read_entry(now, app, account)?;
+            let at = match otp_touch_totp_period(&listed, app, account) {
+                Some(period) => totp_read_time(now_secs(), period, true).0,
+                None => now_secs(),
+            };
+            let entry = session.read_entry(at, app, account)?;
+            // The window the code was computed for, by the entry the key
+            // read back.
+            let window = (entry.otp_type == keyroost_token2otp::OtpType::Totp)
+                .then(|| CodeWindow::for_time(at, entry.period_secs()));
             match entry.code {
-                Some(code) => {
-                    if json_output() {
-                        emit_json(&json_out::OtpCodeJson {
-                            app: app.clone(),
-                            account: account.clone(),
-                            code,
-                        })?;
-                        return Ok(());
-                    }
-                    outln!("{code}");
-                }
+                Some(code) => print_otp_code(
+                    &code,
+                    window,
+                    json_out::OtpCodeJson {
+                        app: app.clone(),
+                        account: account.clone(),
+                        code: code.clone(),
+                    },
+                )?,
                 None => return Err("device did not return a code for that entry".into()),
             }
         }
@@ -11138,6 +11222,20 @@ fn otp_entry_wants_touch(listed: &[keyroost_token2otp::Entry], app: &str, accoun
     listed
         .iter()
         .any(|e| e.app_name == app && e.account_name == account && e.button_required)
+}
+
+/// The period of `app`/`account` when `listed` shows it as a TOTP entry that
+/// waits for the button: `otp code` reads its code ahead.
+fn otp_touch_totp_period(
+    listed: &[keyroost_token2otp::Entry],
+    app: &str,
+    account: &str,
+) -> Option<u64> {
+    listed
+        .iter()
+        .find(|e| e.app_name == app && e.account_name == account)
+        .filter(|e| e.button_required && e.otp_type == keyroost_token2otp::OtpType::Totp)
+        .map(keyroost_token2otp::Entry::period_secs)
 }
 
 /// `otp list` output for every --unlock mode: JSON `{"accounts": [...]}`
@@ -19710,6 +19808,77 @@ mod cli_tests {
                 assert!(!h.contains("hidraw"), "{path}: --{:?}", a.get_long());
             }
         }
+    }
+
+    /// `oath code`, `otp code` and `feitian code`: a touch code is read 10 s
+    /// ahead and its stderr line says how long it is valid, or, read late in
+    /// a window, when the next window's code becomes valid; a code read
+    /// without a touch is for now. A window that ended refuses the code.
+    #[test]
+    fn code_commands_read_touch_codes_ahead_and_say_how_long_they_are_valid() {
+        let start = 33_334 * 30; // the start of a 30 s window
+        let line = |now, touch, at_print| {
+            let (at, window) = totp_read_time(now, 30, touch);
+            (at, code_validity_line(&window, at_print))
+        };
+        assert_eq!(
+            line(start + 6, true, start + 6),
+            (start + 16, Ok("valid for 24 s".into()))
+        );
+        assert_eq!(
+            line(start + 26, true, start + 26),
+            (start + 36, Ok("valid in 4 s, for 30 s".into()))
+        );
+        // The touch came 3 s later.
+        assert_eq!(
+            line(start + 26, true, start + 29).1,
+            Ok("valid in 1 s, for 30 s".into())
+        );
+        assert_eq!(
+            line(start + 26, true, start + 30).1,
+            Ok("valid for 30 s".into())
+        );
+        // No touch: the code for now, to the end of this window.
+        assert_eq!(
+            line(start + 26, false, start + 26),
+            (start + 26, Ok("valid for 4 s".into()))
+        );
+        // A touch that came after the window ended.
+        assert!(line(start + 6, true, start + 30).1.is_err());
+        assert!(line(start + 26, true, start + 60).1.is_err());
+        // A 60 s period.
+        let (_, w) = totp_read_time(33_334 * 60 + 5, 60, true);
+        assert_eq!(
+            code_validity_line(&w, 33_334 * 60 + 5),
+            Ok("valid for 55 s".into())
+        );
+    }
+
+    #[test]
+    fn otp_code_reads_ahead_only_for_a_listed_touch_totp_entry() {
+        let entry = |account: &str, otp_type, touch, timestep| keyroost_token2otp::Entry {
+            otp_type,
+            algorithm: keyroost_token2otp::Algorithm::Sha1,
+            timestep,
+            code_length: 6,
+            button_required: touch,
+            app_name: "kr".into(),
+            account_name: account.into(),
+            code: None,
+        };
+        use keyroost_token2otp::OtpType::{Hotp, Totp};
+        let listed = [
+            entry("touch", Totp, true, 60),
+            entry("zero", Totp, true, 0),
+            entry("plain", Totp, false, 30),
+            entry("counter", Hotp, true, 0),
+        ];
+        assert_eq!(otp_touch_totp_period(&listed, "kr", "touch"), Some(60));
+        assert_eq!(otp_touch_totp_period(&listed, "kr", "zero"), Some(30));
+        assert_eq!(otp_touch_totp_period(&listed, "kr", "plain"), None);
+        assert_eq!(otp_touch_totp_period(&listed, "kr", "counter"), None);
+        assert_eq!(otp_touch_totp_period(&listed, "", "touch"), None);
+        assert_eq!(otp_touch_totp_period(&[], "kr", "touch"), None);
     }
 
     #[test]

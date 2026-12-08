@@ -12,9 +12,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use keyroost_proto::code_window::CodeWindow;
 use keyroost_transport::{OtpTransportError, Token2OtpSession};
 
-use crate::code_window::CodeWindow;
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{wipe, App, Severity, TypedSecrets};
 
@@ -142,11 +142,7 @@ impl OtpRow {
     /// The TOTP period in seconds: the entry's own time-step, 30 when the
     /// record says 0.
     pub(crate) fn period_secs(&self) -> u64 {
-        if self.period == 0 {
-            30
-        } else {
-            u64::from(self.period)
-        }
+        keyroost_token2otp::entry::totp_period_secs(self.period)
     }
 
     /// Display label `app:account`, or just `account` when the app name is empty.

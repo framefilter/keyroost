@@ -1,26 +1,27 @@
-//! How long a shown TOTP code is good for: the one piece every code tab
-//! (Authenticator, On-device OTP, Feitian OTP) keeps its codes' lifetime in,
-//! so none of them does its own window arithmetic.
+//! How long a TOTP code is good for: the one piece keyroost's code commands
+//! and the app's code tabs (Authenticator, On-device OTP, Feitian OTP) keep a
+//! code's lifetime in, so none of them does its own window arithmetic.
 //!
-//! A code the key lists without a touch follows the current window
-//! ([`CodeWindow::listed`]): the list is read again when it ends. A code read
-//! on touch is read a few seconds ahead ([`CodeWindow::touch_read`]) and
-//! lasts until the end of the window it was computed for, refreshes of the
-//! list included; then the row offers "Read code" again. An HOTP code has no
-//! window: its row keeps `None`.
+//! A code computed for a known time lasts until the end of that time's
+//! window ([`CodeWindow::for_time`]). A code read on touch is asked for a few
+//! seconds ahead ([`CodeWindow::touch_read`]), so it doesn't run out right
+//! after the touch; near the end of a window that makes it the next window's
+//! code, which is good only once that window begins ([`CodeWindow::wait`]).
+//! A code a list shows follows the current window ([`CodeWindow::listed`]):
+//! the list is read again when it ends. An HOTP code has no window.
 
 /// How far ahead a touch read computes its code, as Yubico Authenticator
 /// does: one read in the last seconds of a window gets the next window's
 /// code (services accept it) instead of one that is about to expire. Each
-/// tab's touch read sends the key the time to compute the code for.
-const TOUCH_READ_AHEAD_SECS: u64 = 10;
+/// touch read sends the key the time to compute the code for.
+pub const TOUCH_READ_AHEAD_SECS: u64 = 10;
 
-/// The time window of a shown TOTP code.
+/// The time window of a TOTP code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CodeWindow {
+pub struct CodeWindow {
     /// The period in seconds (at least 1).
     period: u64,
-    /// The end (Unix seconds) of the window a touch code was computed for;
+    /// The end (Unix seconds) of the window the code was computed for;
     /// `None` for a listed code, which follows the current window.
     valid_until: Option<u64>,
 }
@@ -28,40 +29,48 @@ pub(crate) struct CodeWindow {
 impl CodeWindow {
     /// A code the listing computed for the current window of a
     /// `period`-second credential.
-    pub(crate) fn listed(period: u64) -> Self {
+    pub fn listed(period: u64) -> Self {
         CodeWindow {
             period: period.max(1),
             valid_until: None,
         }
     }
 
-    /// A touch read starting at `now` (Unix seconds) for a `period`-second
-    /// credential: the time to send the key, and the window of the code it
-    /// computes for that time.
-    pub(crate) fn touch_read(now: u64, period: u64) -> (u64, Self) {
+    /// A code computed for `at` (Unix seconds) by a `period`-second
+    /// credential: good until the end of the window `at` falls in.
+    pub fn for_time(at: u64, period: u64) -> Self {
         let period = period.max(1);
-        let at = now + TOUCH_READ_AHEAD_SECS;
-        let window = CodeWindow {
+        CodeWindow {
             period,
             valid_until: Some((at / period + 1) * period),
-        };
-        (at, window)
+        }
+    }
+
+    /// A touch read starting at `now` (Unix seconds) for a `period`-second
+    /// credential: the time to send the key
+    /// ([`TOUCH_READ_AHEAD_SECS`] ahead), and the window of the code it
+    /// computes for that time.
+    pub fn touch_read(now: u64, period: u64) -> (u64, Self) {
+        let at = now + TOUCH_READ_AHEAD_SECS;
+        (at, Self::for_time(at, period))
     }
 
     /// Whether the code is still good at `now`. A listed code always is:
     /// the list is read again when its window ends.
-    pub(crate) fn shown_at(&self, now: u64) -> bool {
+    pub fn shown_at(&self, now: u64) -> bool {
         self.valid_until.is_none_or(|end| now < end)
     }
 
-    /// Whether a touch code's window has ended at `now`.
-    pub(crate) fn expired(&self, now: u64) -> bool {
+    /// Whether the code's window has ended at `now` (never for a listed
+    /// code).
+    pub fn expired(&self, now: u64) -> bool {
         !self.shown_at(now)
     }
 
-    /// Seconds left on the code at `now` and the ring's fill (0 to 1): to
-    /// the end of the current window, or of the touch code's own window.
-    pub(crate) fn left(&self, now: u64) -> (u64, f32) {
+    /// Seconds left on the code at `now`, waiting included, and that as a
+    /// share of the period (0 to 1, for a countdown ring): to the end of the
+    /// code's own window, or of the current one for a listed code.
+    pub fn left(&self, now: u64) -> (u64, f32) {
         let secs = match self.valid_until {
             Some(end) => end.saturating_sub(now),
             None => self.period - now % self.period,
@@ -71,7 +80,7 @@ impl CodeWindow {
 
     /// Seconds until a code read ahead has its window begin at `now`, or
     /// `None` once it has (and always for a listed code).
-    pub(crate) fn wait(&self, now: u64) -> Option<u64> {
+    pub fn wait(&self, now: u64) -> Option<u64> {
         let start = self.valid_until?.saturating_sub(self.period);
         (now < start).then(|| start - now)
     }
@@ -116,6 +125,19 @@ mod tests {
         assert!(w.shown_at(START + 59));
         assert!(w.expired(START + 60));
         assert_eq!(w.left(START + 60).0, 0);
+    }
+
+    #[test]
+    fn a_code_for_a_known_time_lasts_until_that_windows_end() {
+        let w = CodeWindow::for_time(START + 7, 30);
+        assert_eq!(w.valid_until, Some(START + 30));
+        assert_eq!((w.left(START + 7).0, w.wait(START + 7)), (23, None));
+        assert!(w.expired(START + 30));
+        // A 60 s credential.
+        assert_eq!(
+            CodeWindow::for_time(START, 60).valid_until,
+            Some(START + 60)
+        );
     }
 
     #[test]
