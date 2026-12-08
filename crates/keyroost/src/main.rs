@@ -6501,6 +6501,10 @@ struct App {
     /// after another key was selected ([`Self::apply_piv_job`]): log lines
     /// then name this key, not the selected one.
     outcome_for: Option<DeviceId>,
+    /// The key whose compatibility report is being read
+    /// ([`Self::spawn_compat_report`]); its button reads "Reading…" while
+    /// the job runs.
+    compat_report_on: Option<DeviceId>,
     /// Which capability pane is showing for the selected key.
     cap_tab: CapTab,
     /// Each device's own last-shown `cap_tab`, so switching to another
@@ -7396,7 +7400,105 @@ enum PivCache {
     Bypass,
 }
 
+/// What the busy indicator says while a key's compatibility report is read.
+const COMPAT_REPORT_JOB: &str = "Reading compatibility report\u{2026}";
+
+/// The compatibility report's header as the app writes it: the program is
+/// `keyroost`, where the CLI's says `keyroostctl`.
+fn compat_report_header() -> keyroost_resolve::report::ReportHeader {
+    keyroost_resolve::report::ReportHeader {
+        program: "keyroost",
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// The compatibility report for `dev`, built by the same code as the CLI's
+/// `doctor --report`. Reads the key, for up to several seconds: run it on
+/// the worker, never in a frame.
+fn compat_report_text(dev: &Device) -> String {
+    keyroost_resolve::report::key_report(dev, &compat_report_header())
+}
+
 impl App {
+    /// Read `dev`'s compatibility report on the worker and copy it when it
+    /// is done ([`Self::finish_compat_report`]). A click while another job
+    /// runs is refused and says so, as every key button's is.
+    fn spawn_compat_report(&mut self, dev: &Device) {
+        let target = dev.clone();
+        // Set before queueing: with no worker (tests) the job, and its
+        // finish, run inside the call.
+        let before = self.compat_report_on.replace(dev.id.clone());
+        let queued = self.spawn_job_on(Some(&dev.id), COMPAT_REPORT_JOB, move || {
+            let text = compat_report_text(&target);
+            Box::new(move |app: &mut App| app.finish_compat_report(text))
+        });
+        if !queued {
+            self.compat_report_on = before;
+        }
+    }
+
+    /// Copy a finished compatibility report and say so in the activity log,
+    /// under the key it read.
+    fn finish_compat_report(&mut self, text: String) {
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.copy_text(text);
+        }
+        // Not a secret: a code's pending auto-clear would wipe the report
+        // off the clipboard, as with the activity log's Copy.
+        self.clipboard_clear_at = None;
+        let ran_on = self.compat_report_on.take();
+        let moved_on = ran_on.is_some()
+            && !completion_still_valid(ran_on.as_ref(), self.selected_device.as_ref());
+        if moved_on {
+            self.outcome_for = ran_on;
+        }
+        self.log(Severity::Ok, "Compatibility report copied");
+        if moved_on {
+            self.outcome_for = None;
+        }
+    }
+
+    /// True while the compatibility report of the key `id` is being read.
+    fn compat_report_running_on(&self, id: &DeviceId) -> bool {
+        self.busy() && self.compat_report_on.as_ref() == Some(id)
+    }
+
+    /// The card that copies `dev`'s compatibility report: the last one on a
+    /// key's Overview, the Molto2 page and the programmable token's page.
+    fn compat_report_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        dev: &Device,
+        waiting: Option<&str>,
+    ) {
+        let mut copy = false;
+        theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            self.card_head_plain(ui, p, "Compatibility report", "compat-report");
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "For a device-support issue: what this key is and answers, \
+                     without names, accounts or full serials.",
+                )
+                .font(theme::f_reg(13.0))
+                .color(p.txt2),
+            );
+            ui.add_space(10.0);
+            if self.compat_report_running_on(&dev.id) {
+                theme::button_disabled(ui, p, "Reading\u{2026}");
+            } else {
+                copy =
+                    theme::key_button(ui, p, BtnKind::Ghost, "Copy compatibility report", waiting)
+                        .clicked();
+            }
+        });
+        if copy {
+            self.spawn_compat_report(dev);
+        }
+    }
+
     /// Queue a blocking device job on the worker thread. `label` describes it for
     /// the busy indicator; `job` runs off-thread and returns a closure applied
     /// back to `self` on the UI thread. Falls back to running inline if there's
@@ -23345,6 +23447,8 @@ impl App {
                     }
                 }
             }
+            card_gap(ui, &mut gapped);
+            self.compat_report_card(ui, p, dev, waiting.as_deref());
         });
     }
 
@@ -31803,6 +31907,9 @@ impl App {
                     });
                 });
             });
+        ui.add_space(14.0);
+        self.compat_report_card(ui, p, dev, waiting.as_deref());
+        ui.add_space(18.0);
             });
             });
     }
@@ -31966,7 +32073,10 @@ impl App {
             .inner_margin(egui::Margin::symmetric(READABLE_SIDE_MARGIN as i8, 0))
             .show(ui, |ui| {
                 page_scroll(ui, "prog-page", |ui| {
-                    self.prog_form(ui, p, waiting.as_deref())
+                    self.prog_form(ui, p, waiting.as_deref());
+                    ui.add_space(6.0);
+                    self.compat_report_card(ui, p, dev, waiting.as_deref());
+                    ui.add_space(18.0);
                 })
             });
     }
@@ -36011,6 +36121,106 @@ mod tests {
         );
     }
 
+    /// The report is plain text, not a secret: copying it cancels the
+    /// auto-clear a code copied earlier left pending, which would otherwise
+    /// clear the report off the clipboard.
+    #[test]
+    fn finish_compat_report_logs_and_cancels_a_pending_auto_clear() {
+        // No egui context: the copy is skipped, the rest runs.
+        let mut app = App {
+            clipboard_clear_at: Some(clipboard_clear_for("123456".into(), 0.0, false)),
+            ..Default::default()
+        };
+        app.finish_compat_report("keyroost compatibility report\n".into());
+        assert!(app.clipboard_clear_at.is_none());
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.text.contains("Compatibility report copied")));
+    }
+
+    /// A report that finishes after another key was selected is logged
+    /// under the key it read, not the selected one.
+    #[test]
+    fn a_late_compat_report_is_logged_under_the_key_it_read() {
+        let mut app = App {
+            devices: vec![
+                test_key("a", "1", Some("Alpha")),
+                test_key("b", "2", Some("Bravo")),
+            ],
+            selected_device: Some("b".into()),
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.finish_compat_report("report".into());
+        let last = app.log.last().expect("a log line");
+        assert_eq!(last.text, "Alpha: Compatibility report copied");
+        assert!(app.compat_report_on.is_none());
+        assert!(app.outcome_for.is_none());
+    }
+
+    /// The app copies what the CLI's builder writes for the same key, the
+    /// program named `keyroost`, and the key's name never in it.
+    #[test]
+    fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
+        use keyroost_resolve::report::{header_text, key_section, Budget, SharedReads};
+        // No reader, no FIDO node, no capabilities: nothing is read from
+        // any key.
+        let dev = test_key("k", "1234567890", Some("Desk Key Alpha"));
+        let text = compat_report_text(&dev);
+        let budget = Budget::default();
+        let cli = format!(
+            "{}\n\n{}",
+            header_text(&compat_report_header(), &budget),
+            key_section(&dev, None, &budget, &SharedReads::new())
+        );
+        assert_eq!(text, cli);
+        assert!(
+            text.starts_with(&format!(
+                "keyroost compatibility report\nProgram: keyroost {}\n",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+        assert!(text.contains("\n\nKey: Yubico YubiKey\n"), "{text}");
+        assert!(!text.contains("Desk Key Alpha"), "{text}");
+        assert!(!text.contains("1234567890"), "{text}");
+        // The card's help dot (`card_head_plain`, which the help-dot scan
+        // doesn't see) has its text.
+        assert!(crate::ui::help::help("compat-report").is_some());
+    }
+
+    /// The button reads "Reading…" only on the key whose report runs, and
+    /// only while it runs; a click while another job runs is refused and
+    /// keeps the running report's key.
+    #[test]
+    fn compat_report_button_reads_only_for_its_key_while_it_runs() {
+        let mut app = App {
+            worker: Some(Worker::spawn(egui::Context::default(), Default::default())),
+            ..Default::default()
+        };
+        let a = test_key("a", "1", None);
+        let b = test_key("b", "2", None);
+        // Occupy the worker with a job whose result we don't drain.
+        app.spawn_job("first", || Box::new(|_: &mut App| {}));
+        app.spawn_compat_report(&a);
+        assert!(app.compat_report_on.is_none(), "refused while busy");
+        assert!(!app.compat_report_running_on(&a.id));
+
+        let mut app = App {
+            worker: Some(Worker::spawn(egui::Context::default(), Default::default())),
+            ..Default::default()
+        };
+        app.compat_report_on = Some(a.id.clone());
+        app.busy_jobs = 1;
+        assert!(app.compat_report_running_on(&a.id));
+        assert!(!app.compat_report_running_on(&b.id));
+        app.spawn_compat_report(&b);
+        assert_eq!(app.compat_report_on.as_ref(), Some(&a.id), "refused click");
+        app.busy_jobs = 0;
+        assert!(!app.compat_report_running_on(&a.id), "nothing runs");
+    }
+
     /// With "APDU trace" on, a job whose result writes no log line still gets
     /// one, named after the job and carrying its trace; a job that logs claims
     /// its own trace; with nothing captured there's no extra line.
@@ -38877,7 +39087,10 @@ mod tests {
             let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
             let (divider, cards, text_right, col_right, gutter) =
                 token_page_edges(token, window, open);
-            assert_eq!(cards.len(), 2, "{window:?}: {cards:?}");
+            // Device and Program a slot; Compatibility report under them
+            // shows too where the page fits the window.
+            let want = if scrolls { 2 } else { 3 };
+            assert_eq!(cards.len(), want, "{window:?}: {cards:?}");
             assert!(
                 text_right <= divider + 0.5,
                 "{window:?}: text ends at {text_right}, divider at {divider}"
@@ -38918,8 +39131,17 @@ mod tests {
             let token = test_prog_token("prog:A", "PSERIAL", Some("Desk prog"));
             let (divider, cards, text_right, col_right, gutter) =
                 token_page_edges(token, window, false);
-            assert!(cards.is_empty(), "{window:?}: {cards:?}");
             let content_right = col_right - READABLE_SIDE_MARGIN;
+            // The form has no card; Compatibility report's, under it, shows
+            // where the page fits the window.
+            let want = usize::from(!scrolls);
+            assert_eq!(cards.len(), want, "{window:?}: {cards:?}");
+            for right in cards {
+                assert!(
+                    (right - content_right).abs() < 0.5,
+                    "{window:?}: card ends at {right}, content at {content_right}"
+                );
+            }
             assert!(
                 text_right <= content_right + 0.5,
                 "{window:?}: text ends at {text_right}, content at {content_right}"
