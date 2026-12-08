@@ -75,8 +75,9 @@ fn wait_for_card(reader: &str) {
     }
 }
 
-/// Release a card whose opening failed, without resetting it (the `pcsc`
-/// crate's `Drop` hard-codes `ResetCard`). Ends a transaction begun on it.
+/// Release a card without resetting it (the `pcsc` crate's `Drop`
+/// hard-codes `ResetCard`): a card whose opening failed, or a session closed
+/// with `close_leaving_card`. Ends a transaction begun on it.
 pub(crate) fn release(card: Card) {
     let _ = card.disconnect(pcsc::Disposition::LeaveCard);
 }

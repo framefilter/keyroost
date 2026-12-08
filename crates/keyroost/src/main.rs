@@ -7419,6 +7419,21 @@ fn compat_report_text(dev: &Device) -> String {
     keyroost_resolve::report::key_report(dev, &compat_report_header())
 }
 
+/// The compatibility report card's text: a Molto2 or a programmable token
+/// is a token there, as on the rest of its page.
+fn compat_report_body(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Token | DeviceKind::ProgToken => {
+            "For a device-support issue: what this token is and answers, \
+             without names, accounts or full serials."
+        }
+        DeviceKind::Key => {
+            "For a device-support issue: what this key is and answers, \
+             without names, accounts or full serials."
+        }
+    }
+}
+
 impl App {
     /// Read `dev`'s compatibility report on the worker and copy it when it
     /// is done ([`Self::finish_compat_report`]). A click while another job
@@ -7473,26 +7488,43 @@ impl App {
         waiting: Option<&str>,
     ) {
         let mut copy = false;
+        let reading = self.compat_report_running_on(&dev.id);
         theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            self.card_head_plain(ui, p, "Compatibility report", "compat-report");
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(
-                    "For a device-support issue: what this key is and answers, \
-                     without names, accounts or full serials.",
-                )
-                .font(theme::f_reg(13.0))
-                .color(p.txt2),
+            // As the Factory reset card: title and help dot, the button
+            // flush right (or under the title when the row runs short).
+            self.adaptive_row(
+                ui,
+                |app, ui| {
+                    ui.label(
+                        egui::RichText::new("Compatibility report")
+                            .font(theme::f_sb(14.5))
+                            .color(p.txt),
+                    );
+                    ui.add_space(6.0);
+                    app.help_dot(ui, p, "compat-report");
+                },
+                |_, ui| {
+                    if reading {
+                        theme::button_disabled(ui, p, "Reading\u{2026}");
+                    } else if theme::key_button(
+                        ui,
+                        p,
+                        BtnKind::Ghost,
+                        "Copy compatibility report",
+                        waiting,
+                    )
+                    .clicked()
+                    {
+                        copy = true;
+                    }
+                },
             );
-            ui.add_space(10.0);
-            if self.compat_report_running_on(&dev.id) {
-                theme::button_disabled(ui, p, "Reading\u{2026}");
-            } else {
-                copy =
-                    theme::key_button(ui, p, BtnKind::Ghost, "Copy compatibility report", waiting)
-                        .clicked();
-            }
+            ui.label(
+                egui::RichText::new(compat_report_body(dev.kind))
+                    .font(theme::f_reg(13.0))
+                    .color(p.txt2),
+            );
         });
         if copy {
             self.spawn_compat_report(dev);
@@ -7629,6 +7661,8 @@ impl App {
             self.busy_jobs = 0;
             self.busy_label = None;
             self.busy_since = None;
+            // A report the dead worker was reading never finishes.
+            self.compat_report_on = None;
             let apdu_trace = self.apdu_trace.clone();
             self.worker = self
                 .egui_ctx
@@ -23352,6 +23386,9 @@ impl App {
                     );
                 });
             }
+            // The compatibility report: the last card but the danger one.
+            card_gap(ui, &mut gapped);
+            self.compat_report_card(ui, p, dev, waiting.as_deref());
             // Whole-device factory reset — offered only for a Key (Molto2 keeps
             // its own reset in its pane; a bare ProgToken has no resettable
             // applet, so its plan is empty and no card renders).
@@ -23447,8 +23484,6 @@ impl App {
                     }
                 }
             }
-            card_gap(ui, &mut gapped);
-            self.compat_report_card(ui, p, dev, waiting.as_deref());
         });
     }
 
@@ -36185,9 +36220,85 @@ mod tests {
         assert!(text.contains("\n\nKey: Yubico YubiKey\n"), "{text}");
         assert!(!text.contains("Desk Key Alpha"), "{text}");
         assert!(!text.contains("1234567890"), "{text}");
-        // The card's help dot (`card_head_plain`, which the help-dot scan
-        // doesn't see) has its text.
-        assert!(crate::ui::help::help("compat-report").is_some());
+    }
+
+    /// On a key's Overview the compatibility report sits right above the
+    /// danger card (Factory reset), which stays last, and its button shares
+    /// the title's row when there is room.
+    #[test]
+    fn compat_report_card_sits_above_factory_reset() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut dev = test_key("k", "1", None);
+        dev.caps.insert(Caps::OATH);
+        assert!(!keyroost_resolve::factory_reset_plan_for(&dev).is_empty());
+        let mut app = App::default();
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 2000.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.test_frame(input, |ui| app.overview(ui, &palette, &dev));
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), c.shape.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        let at = |want: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == want)
+                .unwrap_or_else(|| panic!("no {want:?} in {texts:?}"))
+                .1
+        };
+        let title = at("Compatibility report");
+        let button = at("Copy compatibility report");
+        let reset = at("Factory reset");
+        assert!(title.bottom() < reset.top(), "{title:?} {reset:?}");
+        assert!(
+            (title.center().y - button.center().y).abs() < 8.0 && button.left() > title.right(),
+            "button beside the title: {title:?} {button:?}"
+        );
+    }
+
+    /// The card says "token" on a Molto2's and a programmable token's page,
+    /// "key" on a key's Overview.
+    #[test]
+    fn compat_report_body_names_a_token_a_token() {
+        for kind in [DeviceKind::Token, DeviceKind::ProgToken] {
+            assert!(compat_report_body(kind).contains("what this token is"));
+        }
+        assert!(compat_report_body(DeviceKind::Key).contains("what this key is"));
+    }
+
+    /// A worker that dies mid-report never finishes it: the key's button
+    /// must not keep reading "Reading…" through a later, unrelated job.
+    #[test]
+    fn a_dead_worker_ends_the_running_compat_report() {
+        let (job_tx, _jobs) = std::sync::mpsc::channel();
+        let (results, result_rx) = std::sync::mpsc::channel::<ApplyFn>();
+        drop(results);
+        let mut app = App {
+            worker: Some(Worker { job_tx, result_rx }),
+            busy_jobs: 1,
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.drain_worker();
+        assert!(app.compat_report_on.is_none());
+        app.busy_jobs = 1;
+        assert!(!app.compat_report_running_on(&"a".to_string()));
     }
 
     /// The button reads "Reading…" only on the key whose report runs, and

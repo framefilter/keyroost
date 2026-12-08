@@ -606,6 +606,22 @@ fn piv_credential_metadata<M, P>(
     }
 }
 
+/// Run `read` on the open session `s`, then end it with `leave`, whatever
+/// the read answered. For a Molto2 or a programmable token, `leave` closes
+/// without resetting the card: the app may hold its own, authenticated,
+/// session on the same token while its report is read, and a reset would
+/// end that one too. A read that times out is left to finish on its own
+/// thread, and still ends here.
+fn read_then_leave<S, T>(
+    mut s: S,
+    read: impl FnOnce(&mut S) -> Result<T, String>,
+    leave: impl FnOnce(S),
+) -> Result<T, String> {
+    let out = read(&mut s);
+    leave(s);
+    out
+}
+
 /// The OpenPGP part, as `openpgp info` reads it: the status and whether each
 /// slot holds a key. Returns the serials read too, for redaction.
 fn openpgp(reader: &str) -> Result<(OpenPgpFacts, Vec<String>), String> {
@@ -943,13 +959,17 @@ fn reader_parts(
         parts.push((
             MOLTO,
             Box::new(move || {
-                let mut s = keyroost_transport::Session::open_named(&r).map_err(err)?;
-                let info = s.read_info().map_err(err)?;
+                let s = keyroost_transport::Session::open_named(&r).map_err(err)?;
+                let (info, atr) = read_then_leave(
+                    s,
+                    |s| Ok((s.read_info().map_err(err)?, s.atr())),
+                    keyroost_transport::Session::close_leaving_card,
+                )?;
                 let facts = MoltoFacts {
                     clock_drift_s: clock_drift(info.utc_time),
                     serial: info.serial,
                 };
-                Ok(Read::Molto(facts, s.atr()))
+                Ok(Read::Molto(facts, atr))
             }),
         ));
     }
@@ -957,8 +977,12 @@ fn reader_parts(
         parts.push((
             PROG,
             Box::new(move || {
-                let mut s = keyroost_transport::Token2ProgSession::open_named(&r).map_err(err)?;
-                let info = s.read_info().map_err(err)?;
+                let s = keyroost_transport::Token2ProgSession::open_named(&r).map_err(err)?;
+                let info = read_then_leave(
+                    s,
+                    |s| s.read_info().map_err(err),
+                    keyroost_transport::Token2ProgSession::close_leaving_card,
+                )?;
                 Ok(Read::Prog(ProgFacts {
                     model: info.model().map(str::to_owned),
                     clock_drift_s: clock_drift(info.utc_time),
@@ -976,6 +1000,45 @@ mod tests {
     use crate::{Caps, DeviceKind, Naming};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// The session is ended with the given close after a read that worked
+    /// and after one that failed, exactly once each time.
+    #[test]
+    fn read_then_leave_closes_the_session_whatever_the_read_answered() {
+        use std::cell::Cell;
+        struct Fake<'a>(&'a Cell<u32>);
+        let closes = Cell::new(0);
+        let ok = read_then_leave(Fake(&closes), |_| Ok(7), |s: Fake| s.0.set(s.0.get() + 1));
+        assert_eq!(ok, Ok(7));
+        assert_eq!(closes.get(), 1);
+        let failed: Result<u8, String> = read_then_leave(
+            Fake(&closes),
+            |_| Err("no answer".into()),
+            |s: Fake| s.0.set(s.0.get() + 1),
+        );
+        assert_eq!(failed, Err("no answer".into()));
+        assert_eq!(closes.get(), 2);
+    }
+
+    /// Every Molto2 and programmable-token session the report opens is
+    /// ended with the close that leaves the card, never dropped (a drop
+    /// resets the card, ending a session the app holds on it).
+    #[test]
+    fn token_sessions_are_closed_leaving_the_card() {
+        let src = include_str!("collect.rs");
+        let src = &src[..src.find("#[cfg(test)]").expect("tests")];
+        for session in ["Session", "Token2ProgSession"] {
+            let open = format!("keyroost_transport::{session}::open_named(");
+            let close = format!("keyroost_transport::{session}::close_leaving_card,");
+            assert_eq!(src.matches(&open).count(), 1, "{session}");
+            assert_eq!(src.matches(&close).count(), 1, "{session}");
+            // The close goes with the open: in the same part.
+            let at = src.find(&open).unwrap();
+            let part = &src[at..at + src[at..].find("}),").unwrap()];
+            assert!(part.contains("read_then_leave("), "{session}: {part}");
+            assert!(part.contains(&close), "{session}: {part}");
+        }
+    }
 
     #[test]
     fn shared_reads_read_the_yubikey_readers_once_per_report() {

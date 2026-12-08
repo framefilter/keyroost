@@ -1153,23 +1153,24 @@ pub struct DeviceInfo {
 pub struct Session {
     card: Card,
     /// SM4 key derived from the customer key once auth succeeds. `None` before auth.
-    sm4_key: Option<[u8; 16]>,
+    /// It is customer-key-equivalent (it MACs every write and decrypts seed
+    /// ciphertext), so it is scrubbed when the session ends, however it ends.
+    sm4_key: Option<zeroize::Zeroizing<[u8; 16]>>,
     /// When true, every APDU and response is printed to stderr with its label.
     debug: bool,
 }
 
-// The derived SM4 key is customer-key-equivalent (it MACs every write and
-// decrypts seed ciphertext); scrub it when the session ends.
-impl Drop for Session {
-    fn drop(&mut self) {
-        use zeroize::Zeroize;
-        if let Some(k) = self.sm4_key.as_mut() {
-            k.zeroize();
-        }
-    }
-}
-
 impl Session {
+    /// End the session without resetting the card, so another connection
+    /// to the same token (this program's or another's) keeps its state.
+    /// Dropping a session instead resets the card (the `pcsc` crate's
+    /// default). The SM4 key is scrubbed either way.
+    pub fn close_leaving_card(self) {
+        let Self { card, sm4_key, .. } = self;
+        drop(sm4_key);
+        crate::recover::release(card);
+    }
+
     /// Enable per-APDU stderr tracing. Useful for hardware bring-up.
     pub fn set_debug(&mut self, on: bool) {
         self.debug = on;
@@ -1364,7 +1365,7 @@ impl Session {
         let sm4_key = derive_sm4_key(customer_key);
         let answer = commands::answer_challenge(&sm4_key, &chal);
         self.transmit(&answer)?;
-        self.sm4_key = Some(sm4_key);
+        self.sm4_key = Some(zeroize::Zeroizing::new(sm4_key));
         Ok(())
     }
 
@@ -1374,7 +1375,7 @@ impl Session {
     }
 
     fn key(&self) -> Result<&[u8; 16], TransportError> {
-        self.sm4_key.as_ref().ok_or(TransportError::Apdu {
+        self.sm4_key.as_deref().ok_or(TransportError::Apdu {
             label: "secure command",
             sw1: 0x69,
             sw2: 0x82,

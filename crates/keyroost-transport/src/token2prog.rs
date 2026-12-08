@@ -31,6 +31,14 @@ impl Token2ProgSession {
         self.debug = on;
     }
 
+    /// End the session without resetting the card, so another connection
+    /// to the same token (this program's or another's) keeps its state.
+    /// Dropping a session instead resets the card (the `pcsc` crate's
+    /// default).
+    pub fn close_leaving_card(self) {
+        crate::recover::release(self.card);
+    }
+
     /// Open a session against a specific reader name.
     pub fn open_named(reader_name: &str) -> Result<Self, TransportError> {
         let ctx = crate::establish_context().map_err(TransportError::PcscUnavailable)?;
