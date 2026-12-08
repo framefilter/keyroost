@@ -68,25 +68,45 @@ pub fn run_part<T: Send + 'static>(
 /// One reader part: its label and the read.
 pub(crate) type ReaderPart<T> = (&'static str, Box<dyn FnOnce() -> Result<T, String> + Send>);
 
-/// Run the parts that share one reader, in order and one at a time, each
-/// bounded by `budget`. Once one times out, it may still hold the reader, so
-/// every later part is skipped without running.
-pub(crate) fn run_reader_parts<T: Send + 'static>(
+/// The reads that touch one reader, run one at a time, each bounded by
+/// `budget`. Once one times out it may still hold the reader, so every
+/// later one is skipped without running.
+pub(crate) struct ReaderSequence {
     budget: Duration,
-    parts: Vec<ReaderPart<T>>,
-) -> Vec<(&'static str, PartOutcome<T>)> {
-    let mut stuck = false;
-    parts
-        .into_iter()
-        .map(|(label, f)| {
-            if stuck {
-                return (label, PartOutcome::Skipped(EARLIER_UNFINISHED));
-            }
-            let outcome = run_part(budget, f);
-            stuck = matches!(outcome, PartOutcome::TimedOut(_));
-            (label, outcome)
-        })
-        .collect()
+    stuck: bool,
+}
+
+impl ReaderSequence {
+    pub(crate) fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            stuck: false,
+        }
+    }
+
+    /// Run one read in the sequence.
+    pub(crate) fn run<T: Send + 'static>(
+        &mut self,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> PartOutcome<T> {
+        if self.stuck {
+            return PartOutcome::Skipped(EARLIER_UNFINISHED);
+        }
+        let outcome = run_part(self.budget, f);
+        self.stuck = matches!(outcome, PartOutcome::TimedOut(_));
+        outcome
+    }
+
+    /// Run `parts` in order, labels kept.
+    pub(crate) fn run_all<T: Send + 'static>(
+        &mut self,
+        parts: Vec<ReaderPart<T>>,
+    ) -> Vec<(&'static str, PartOutcome<T>)> {
+        parts
+            .into_iter()
+            .map(|(label, f)| (label, self.run(f)))
+            .collect()
+    }
 }
 
 /// The report's top lines: what it is, the program and the operating system.
@@ -124,11 +144,12 @@ pub fn key_section(dev: &Device, number: Option<usize>, budget: &Budget) -> Stri
 /// The `OS:` line: `OS: {name} {version} ({arch})`, then ` · {packaging}`
 /// for a Flatpak or AppImage build. An empty name or version is left out.
 pub fn os_line(name: &str, version: &str, arch: &str, packaging: Option<&str>) -> String {
-    let what: Vec<&str> = [name.trim(), version.trim()]
+    let arch = format!("({arch})");
+    let words: Vec<&str> = [name.trim(), version.trim(), &arch]
         .into_iter()
         .filter(|s| !s.is_empty())
         .collect();
-    let mut line = format!("OS: {} ({arch})", what.join(" "));
+    let mut line = format!("OS: {}", words.join(" "));
     if let Some(p) = packaging {
         line.push_str(" \u{b7} ");
         line.push_str(p);
@@ -225,7 +246,7 @@ pub fn parse_os_release(text: &str) -> Option<String> {
 }
 
 /// The name and version for [`os_line`]: `NAME` and `VERSION_ID` when both
-/// are there (`Debian GNU/Linux`, `13`); else `PRETTY_NAME`, else `NAME`,
+/// are there (`Example Linux`, `1.0`); else `PRETTY_NAME`, else `NAME`,
 /// with no version (a rolling release has none).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn os_release_name_version(text: &str) -> Option<(String, String)> {
@@ -282,6 +303,33 @@ fn serial_parts(dev: &Device, hid_serial: Option<&str>, card: Vec<SerialPart>) -
     usb.into_iter().chain(card).collect()
 }
 
+/// The serial a reader name carries in parentheses (`… (0123456789) 00 00`),
+/// when that text has a digit in it: a word such as `(CCID)` is no serial.
+fn reader_name_serial(reader: &str) -> Option<String> {
+    crate::molto_reader_serial(reader)
+        .filter(|s| s.chars().any(|c| c.is_ascii_digit()))
+        .map(str::to_owned)
+}
+
+/// Whether the report may ask for the reader's USB device. On Windows that
+/// reads the device tree and opens no connection; on Linux it connects
+/// (sending nothing), so a Molto2 or a programmable token, connected only
+/// by its own session, is left alone. Elsewhere the answer can't be
+/// matched to anything, so it isn't asked.
+fn reader_usb_read_allowed(kind: DeviceKind) -> bool {
+    cfg!(windows) || (cfg!(target_os = "linux") && kind == DeviceKind::Key)
+}
+
+/// `(VID, PID)` from a Windows USB device instance ID
+/// (`USB\VID_1234&PID_5678\…`).
+fn vid_pid_from_instance_id(id: &str) -> Option<(u16, u16)> {
+    let hex4 = |tag: &str| {
+        let at = id.to_ascii_uppercase().find(tag)? + tag.len();
+        u16::from_str_radix(id.get(at..at + 4)?, 16).ok()
+    };
+    Some((hex4("VID_")?, hex4("PID_")?))
+}
+
 /// What the USB part found.
 struct UsbRead {
     facts: UsbFacts,
@@ -324,6 +372,11 @@ fn usb_read(
         (Some((d.vendor_id, d.product_id)), nonempty(&d.product_name))
     } else if let Some(c) = card {
         (Some((c.vendor_id, c.product_id)), nonempty(&c.product_name))
+    } else if let Some(ids) = match &anchor {
+        Some(UsbDeviceKey::WinNode(id)) => vid_pid_from_instance_id(id),
+        _ => None,
+    } {
+        (Some(ids), None)
     } else if let Some(d) = keyboards.first() {
         (Some((d.vendor_id, d.product_id)), nonempty(&d.product_name))
     } else {
@@ -383,6 +436,13 @@ fn clock_drift(device_utc: u32) -> i64 {
     i64::from(device_utc) - i64::try_from(now).unwrap_or(i64::MAX)
 }
 
+/// An error's text with the HID `path` it names left out: a HID path names
+/// the device it opens (on Windows, its instance ID).
+fn without_path(e: impl std::fmt::Display, path: &Path) -> String {
+    e.to_string()
+        .replace(&path.display().to_string(), "the key's HID device")
+}
+
 /// The FIDO2 part over HID, as `fido info` reads it: one open for INIT and
 /// getInfo (when the key speaks CBOR), closed, then the firmware, which may
 /// open the key again.
@@ -391,12 +451,10 @@ fn fido_hid(
     serial: Option<String>,
     reader: Option<String>,
 ) -> Result<FidoFacts, String> {
-    // A HID path names the device it opens: keep it out of the error text.
-    let shown = path.display().to_string();
-    let hide = |e: String| e.replace(&shown, "the key's HID device");
-    let (mut dev, init) = keyroost_ctap::CtapHidDevice::open(&path).map_err(|e| hide(err(e)))?;
+    let hide = |e: &dyn std::fmt::Display| without_path(e, &path);
+    let (mut dev, init) = keyroost_ctap::CtapHidDevice::open(&path).map_err(|e| hide(&e))?;
     let info = if init.supports_cbor() {
-        Some(keyroost_ctap::get_info(&mut dev).map_err(|e| hide(err(e)))?)
+        Some(keyroost_ctap::get_info(&mut dev).map_err(|e| hide(&e))?)
     } else {
         None
     };
@@ -420,13 +478,14 @@ fn feitian(reader: Option<String>, path: Option<PathBuf>) -> Result<FeitianOtpFa
         (Some(r), Some(p)) => match FeitianOtpSession::open(r) {
             Ok(s) => s,
             Err(card) => FeitianOtpSession::open_hid(p).map_err(|hid| {
-                err(keyroost_transport::TransportError::FeitianOtpBothFailed {
+                let both = keyroost_transport::TransportError::FeitianOtpBothFailed {
                     reader: Box::new(card),
                     hid: Box::new(hid),
-                })
+                };
+                without_path(both, p)
             })?,
         },
-        (None, Some(p)) => FeitianOtpSession::open_hid(p).map_err(err)?,
+        (None, Some(p)) => FeitianOtpSession::open_hid(p).map_err(|e| without_path(e, p))?,
         (None, None) => return Err("no interface to reach it over".into()),
     };
     Ok(FeitianOtpFacts {
@@ -435,9 +494,11 @@ fn feitian(reader: Option<String>, path: Option<PathBuf>) -> Result<FeitianOtpFa
 }
 
 /// The PIV part: the app's status read, the retired slots `piv info` lists,
-/// the management key's algorithm and the PUK's retries (the same GET
-/// METADATA the status read sends per slot). No PIN, no certificate
-/// subjects.
+/// the management key's algorithm and the PUK's retries. The last two are
+/// GET METADATA, the command the status read already sends per slot (and
+/// management-key authentication sends for the management key), sent only
+/// to a card the per-slot reads go to ([`piv_credential_metadata`]). No PIN,
+/// no certificate subjects.
 fn piv(reader: &str) -> Result<(PivFacts, Option<u128>), String> {
     keyroost_transport::PivSession::with_transaction(reader, |s| {
         let detailed = s.status_detailed()?;
@@ -452,16 +513,33 @@ fn piv(reader: &str) -> Result<(PivFacts, Option<u128>), String> {
             // slot's key answer and certificate.
             algorithms.push((st.slot, s.slot_key_algorithm(st.slot)));
         }
-        let mgmt = s.reported_management_key_algorithm();
-        let puk = s
-            .metadata(keyroost_piv::PIN_REF_PUK)
-            .and_then(|m| m.retries)
-            .map(|(remaining, _)| remaining);
+        let sends = s.sends_metadata();
+        let (mgmt, puk) = piv_credential_metadata(sends, || {
+            let puk = s
+                .metadata(keyroost_piv::PIN_REF_PUK)
+                .and_then(|m| m.retries)
+                .map(|(remaining, _)| remaining);
+            (s.reported_management_key_algorithm(), puk)
+        });
         let status = detailed.status;
         let facts = PivFacts::from_status(&status, &algorithms, &retired.in_use, mgmt, puk);
         Ok::<_, keyroost_transport::TransportError>((facts, status.serial))
     })
     .map_err(err)
+}
+
+/// The management key's algorithm and the PUK's retries, read only when
+/// `sends` (the card gets GET METADATA at all, as for its slots); neither
+/// read is made otherwise.
+fn piv_credential_metadata<M, P>(
+    sends: bool,
+    read: impl FnOnce() -> (Option<M>, Option<P>),
+) -> (Option<M>, Option<P>) {
+    if sends {
+        read()
+    } else {
+        (None, None)
+    }
 }
 
 /// The OpenPGP part, as `openpgp info` reads it: the status and whether each
@@ -496,16 +574,11 @@ pub fn collect_key(dev: &Device, number: Option<usize>, budget: &Budget) -> KeyF
     };
     let reader = dev.reader.clone();
     let hid_path = dev.hid_path.clone();
-    let molto_serial = reader
-        .as_deref()
-        .filter(|r| keyroost_proto::is_molto2_reader(r))
-        .and_then(crate::molto_reader_serial)
-        .map(str::to_owned);
     let row_serials: Vec<String> = [
         Some(dev.serial.clone()),
         dev.hid_serial.clone(),
         dev.former_serial.clone(),
-        molto_serial,
+        reader.as_deref().and_then(reader_name_serial),
     ]
     .into_iter()
     .flatten()
@@ -522,57 +595,60 @@ pub fn collect_key(dev: &Device, number: Option<usize>, budget: &Budget) -> KeyF
         kf.serial_alias = Some((old.to_string(), now.to_string()));
     }
 
-    // USB: enumeration only, nothing sent.
-    let usb = {
-        let (hid_path, reader, serials) = (hid_path.clone(), reader.clone(), row_serials.clone());
-        let ccid = reader.is_some();
-        run_part(budget.part, move || {
-            let nodes = keyroost_hid::enumerate().map_err(err)?;
-            let has_node = hid_path
-                .as_deref()
-                .is_some_and(|p| nodes.iter().any(|d| d.path == p));
-            let (reader_key, cards) = match reader.as_deref() {
-                Some(r) if !has_node && cfg!(target_os = "linux") => {
-                    let key = keyroost_transport::reader_usb_device(r);
-                    let cards = if key.is_some() {
-                        keyroost_hid::usb_smart_cards()
-                    } else {
-                        Vec::new()
-                    };
-                    (key, cards)
-                }
-                _ => (None, Vec::new()),
-            };
-            Ok(usb_read(
-                &nodes,
-                hid_path.as_deref(),
-                reader_key,
-                &cards,
-                &serials,
-                ccid,
-            ))
-        })
-    };
-    let (fido_serial, usb) = match usb {
-        PartOutcome::Done(u) => {
-            for s in &u.node_serials {
-                kf.known.add(s);
-            }
-            (u.fido_serial, u.facts)
-        }
-        _ => (
-            None,
-            UsbFacts {
-                fido_hid: hid_path.is_some(),
-                ccid: reader.is_some(),
-                ..Default::default()
-            },
-        ),
-    };
-    let yubico = usb.vid_pid.is_some_and(|(vid, _)| vid == crate::VID_YUBICO);
-    kf.usb = usb;
+    // Everything that touches the reader runs in one sequence, so a read
+    // that stops answering there skips the rest.
+    let mut seq = ReaderSequence::new(budget.part);
 
-    // FIDO2 over HID, as `fido info` reads it.
+    // USB: HID enumeration reads the system's device list, nothing sent.
+    let nodes = match run_part(budget.part, || keyroost_hid::enumerate().map_err(err)) {
+        PartOutcome::Done(nodes) => Some(nodes),
+        _ => None,
+    };
+    let has_node = hid_path
+        .as_deref()
+        .is_some_and(|p| nodes.iter().flatten().any(|d| d.path == p));
+    // A key with no FIDO node: its reader's USB device, for VID:PID.
+    let (reader_key, cards) = match reader.clone() {
+        Some(r) if !has_node && reader_usb_read_allowed(dev.kind) => {
+            match seq.run(move || {
+                let key = keyroost_transport::reader_usb_device(&r);
+                let cards = if key.is_some() {
+                    keyroost_hid::usb_smart_cards()
+                } else {
+                    Vec::new()
+                };
+                Ok((key, cards))
+            }) {
+                PartOutcome::Done(found) => found,
+                _ => (None, Vec::new()),
+            }
+        }
+        _ => (None, Vec::new()),
+    };
+    let usb = usb_read(
+        nodes.as_deref().unwrap_or_default(),
+        hid_path.as_deref(),
+        reader_key,
+        &cards,
+        &row_serials,
+        reader.is_some(),
+    );
+    for s in &usb.node_serials {
+        kf.known.add(s);
+    }
+    let fido_serial = usb.fido_serial;
+    kf.usb = usb.facts;
+    if nodes.is_none() {
+        // Without the HID list, a missing keyboard node proves nothing.
+        kf.usb.keyboard_hid = None;
+    }
+    let yubico = kf
+        .usb
+        .vid_pid
+        .is_some_and(|(vid, _)| vid == crate::VID_YUBICO);
+
+    // FIDO2 over HID, as `fido info` reads it. Its firmware read may connect
+    // to the key's reader too, so with a reader it runs in the sequence.
     if let Some(path) = hid_path.clone() {
         let serial = dev
             .hid_serial
@@ -580,15 +656,19 @@ pub fn collect_key(dev: &Device, number: Option<usize>, budget: &Budget) -> KeyF
             .or(Some(dev.serial.clone()))
             .filter(|s| !s.is_empty());
         let reader = reader.clone();
-        kf.fido = Some(run_part(budget.part, move || {
-            fido_hid(path, serial, reader)
-        }));
+        let with_reader = reader.is_some();
+        let read = move || fido_hid(path, serial, reader);
+        kf.fido = Some(if with_reader {
+            seq.run(read)
+        } else {
+            run_part(budget.part, read)
+        });
     }
 
     let mut card_serials = Vec::new();
     if let Some(r) = reader.clone() {
         let parts = reader_parts(dev, &r, yubico);
-        for (label, outcome) in run_reader_parts(budget.part, parts) {
+        for (label, outcome) in seq.run_all(parts) {
             match outcome {
                 PartOutcome::Done(read) => take_read(&mut kf, &mut card_serials, read),
                 other => take_unread(&mut kf, label, other),
@@ -674,7 +754,7 @@ fn take_unread(kf: &mut KeyFacts, label: &str, o: PartOutcome<Read>) {
         CANOKEY => kf.canokey = Some(no_facts(o)),
         MOLTO => kf.molto = Some(no_facts(o)),
         PROG => kf.prog = Some(no_facts(o)),
-        _ => {}
+        _ => debug_assert!(false, "no field for the reader part {label:?}"),
     }
 }
 
@@ -901,7 +981,7 @@ mod tests {
             ("b", Box::new(|| Err("no".to_string()))),
             ("c", Box::new(|| Ok(3))),
         ];
-        let out = run_reader_parts(Duration::from_secs(1), parts);
+        let out = ReaderSequence::new(Duration::from_secs(1)).run_all(parts);
         let labels: Vec<&str> = out.iter().map(|(l, _)| *l).collect();
         assert_eq!(labels, ["a", "b", "c"]);
         assert!(matches!(out[0].1, PartOutcome::Done(1)));
@@ -937,7 +1017,7 @@ mod tests {
             ),
         ];
         let t = std::time::Instant::now();
-        let out = run_reader_parts(Duration::from_millis(100), parts);
+        let out = ReaderSequence::new(Duration::from_millis(100)).run_all(parts);
         assert!(t.elapsed() < Duration::from_secs(1));
         assert!(matches!(out[0].1, PartOutcome::TimedOut(_)));
         for (_, o) in &out[1..] {
@@ -1173,8 +1253,8 @@ mod tests {
     #[test]
     fn parse_os_release_pretty_name() {
         assert_eq!(
-            parse_os_release("NAME=X\nPRETTY_NAME=\"Fedora Linux 41\"\n"),
-            Some("Fedora Linux 41".into())
+            parse_os_release("NAME=X\nPRETTY_NAME=\"Example Linux 1.0\"\n"),
+            Some("Example Linux 1.0".into())
         );
         assert_eq!(parse_os_release("NAME=X\n"), None);
     }
@@ -1191,12 +1271,109 @@ mod tests {
     #[test]
     fn os_line_format() {
         assert_eq!(
-            os_line("Debian GNU/Linux", "13", "x86_64", None),
-            "OS: Debian GNU/Linux 13 (x86_64)"
+            os_line("Example Linux", "1.0", "x86_64", None),
+            "OS: Example Linux 1.0 (x86_64)"
         );
         assert_eq!(
-            os_line("Fedora Linux", "41", "x86_64", Some("Flatpak")),
-            "OS: Fedora Linux 41 (x86_64) · Flatpak"
+            os_line("Sample OS", "2", "aarch64", Some("Flatpak")),
+            "OS: Sample OS 2 (aarch64) · Flatpak"
         );
+        // An empty name or version leaves no double space.
+        assert_eq!(
+            os_line("Windows 10.0.1", "", "x86_64", None),
+            "OS: Windows 10.0.1 (x86_64)"
+        );
+        assert_eq!(os_line("", " ", "x86_64", None), "OS: (x86_64)");
+    }
+
+    #[test]
+    fn a_timed_out_reader_read_skips_every_later_part() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let mut seq = ReaderSequence::new(Duration::from_millis(100));
+        // A read before the parts (the reader's USB device, the FIDO
+        // firmware read) that stops answering.
+        let first = seq.run(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok::<_, String>(())
+        });
+        assert!(matches!(first, PartOutcome::TimedOut(_)));
+        let parts: Vec<ReaderPart<()>> = vec![(
+            OATH,
+            Box::new(move || {
+                r.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )];
+        let out = seq.run_all(parts);
+        assert!(matches!(
+            out[0].1,
+            PartOutcome::Skipped("an earlier read on this reader did not finish")
+        ));
+        assert!(!ran.load(Ordering::SeqCst), "a later part ran");
+    }
+
+    #[test]
+    fn piv_credential_metadata_is_skipped_where_metadata_is_not_sent() {
+        let ran = AtomicBool::new(false);
+        let read = || {
+            ran.store(true, Ordering::SeqCst);
+            (Some("AES-192"), Some(3u8))
+        };
+        assert_eq!(piv_credential_metadata(false, read), (None, None));
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "read on a card the gate refuses"
+        );
+        assert_eq!(
+            piv_credential_metadata(true, read),
+            (Some("AES-192"), Some(3))
+        );
+        assert!(ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn only_a_key_reader_is_connected_for_its_usb_device() {
+        for kind in [DeviceKind::Token, DeviceKind::ProgToken] {
+            // A Molto2 or programmable token is connected only by its own
+            // session; Windows answers from the device tree, no connection.
+            assert_eq!(reader_usb_read_allowed(kind), cfg!(windows), "{kind:?}");
+        }
+        assert_eq!(
+            reader_usb_read_allowed(DeviceKind::Key),
+            cfg!(any(windows, target_os = "linux"))
+        );
+    }
+
+    #[test]
+    fn reader_name_serials_need_a_digit() {
+        assert_eq!(
+            reader_name_serial("Vendor Key (0A1B2C3D4E) 00 00").as_deref(),
+            Some("0A1B2C3D4E")
+        );
+        assert_eq!(reader_name_serial("Vendor Key (CCID) 00 00"), None);
+        assert_eq!(reader_name_serial("Vendor Key 00 00"), None);
+    }
+
+    #[test]
+    fn windows_instance_id_gives_vid_and_pid() {
+        assert_eq!(
+            vid_pid_from_instance_id("USB\\VID_1050&PID_0407\\ABC"),
+            Some((0x1050, 0x0407))
+        );
+        assert_eq!(
+            vid_pid_from_instance_id("usb\\vid_349e&pid_0300\\x"),
+            Some((0x349E, 0x0300))
+        );
+        assert_eq!(vid_pid_from_instance_id("ROOT\\SOMETHING\\0000"), None);
+        let u = usb_read(
+            &[],
+            None,
+            Some(UsbDeviceKey::WinNode("USB\\VID_1050&PID_0407\\ABC".into())),
+            &[],
+            &[],
+            true,
+        );
+        assert_eq!(u.facts.vid_pid, Some((0x1050, 0x0407)));
     }
 }

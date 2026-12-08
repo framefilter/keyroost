@@ -3269,6 +3269,16 @@ impl<'tx> PivSession<'tx> {
         self.metadata_reply(key_ref).1
     }
 
+    /// Whether this session sends GET METADATA to this card at all: the
+    /// compatibility gate every GET METADATA here passes, the per-slot
+    /// reads [`Self::status_detailed`] makes included. `false` for a card
+    /// the table lists unsupported (unless [`Self::set_send_unsupported_reads`]
+    /// overrode it). Sends nothing once the card's identity is read.
+    pub fn sends_metadata(&mut self) -> bool {
+        let gate = self.extension_gate(keyroost_piv::compat::PivExtension::GetMetadata);
+        internal_read_decision(gate, self.state.send_unsupported_reads).0
+    }
+
     /// [`Self::metadata`] plus the reply's status word (`None` when nothing
     /// was sent or the transmit failed), for a caller that also needs to
     /// know whether the card said "reference data not found".
