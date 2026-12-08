@@ -125,12 +125,20 @@ impl OpenPgpFacts {
     }
 
     /// [`Self::from_parts`] from an `openpgp info` status read. Name, URL
-    /// and fingerprints are never passed on.
+    /// and fingerprints are never passed on: a fingerprint only says whether
+    /// its slot holds a key ([`pgp_key_present`]), together with
+    /// `key_read`, whether each slot's public key read back.
     pub fn from_status(
         st: &keyroost_transport::OpenPgpStatus,
-        key_present: [Option<bool>; 3],
+        key_read: [Option<bool>; 3],
     ) -> Self {
         use keyroost_openpgp::KeyCrt;
+        let [r_sig, r_dec, r_aut] = key_read;
+        let key_present = [
+            pgp_key_present(&st.fingerprint_sig, r_sig),
+            pgp_key_present(&st.fingerprint_dec, r_dec),
+            pgp_key_present(&st.fingerprint_aut, r_aut),
+        ];
         Self::from_parts(
             &st.aid,
             [
@@ -144,6 +152,13 @@ impl OpenPgpFacts {
             key_present,
         )
     }
+}
+
+/// Whether an OpenPGP slot holds a key, as `openpgp info` tells: its
+/// fingerprint in the application data is set, or its public key read back
+/// (`key_read`). An all-zero fingerprint with no key read back is no key.
+pub fn pgp_key_present(fingerprint: &[u8; 20], key_read: Option<bool>) -> Option<bool> {
+    Some(fingerprint.iter().any(|&b| b != 0) || key_read == Some(true))
 }
 
 /// One PIV slot: occupancy only, never a certificate's subject or contents.
@@ -290,6 +305,7 @@ pub struct KeyFacts {
     pub model: String,
     /// `"key"`, `"token"` or `"prog-token"`, as `list --json` says.
     pub kind: &'static str,
+    /// The firmware `list` shows for the key (empty when it shows none).
     pub firmware: String,
     pub reader: Option<String>,
     pub usb: UsbFacts,
@@ -311,4 +327,23 @@ pub struct KeyFacts {
     pub serial_alias: Option<(String, String)>,
     /// Every full serial read, so free text can be cleaned of them.
     pub known: KnownSerials,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_slot_holds_a_key_when_its_fingerprint_is_set_or_its_key_reads_back() {
+        let zero = [0u8; 20];
+        let mut set = [0u8; 20];
+        set[19] = 1;
+        // The fingerprint in the application data decides.
+        assert_eq!(pgp_key_present(&zero, None), Some(false));
+        assert_eq!(pgp_key_present(&set, None), Some(true));
+        // A key whose public key reads back is there even with no fingerprint
+        // (as `openpgp info` says: "(none), but a key is present").
+        assert_eq!(pgp_key_present(&zero, Some(true)), Some(true));
+        assert_eq!(pgp_key_present(&set, Some(false)), Some(true));
+    }
 }

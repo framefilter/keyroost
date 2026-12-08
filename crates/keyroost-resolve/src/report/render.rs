@@ -419,10 +419,11 @@ fn prog_rows(f: &ProgFacts) -> Rows {
 fn key_rows(f: &KeyFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Kind", f.kind);
-    let firmware = Some(f.firmware.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    r.add("Firmware", or_unavailable(firmware));
+    // What `list` shows for the key; nothing when it shows none (each part
+    // below carries its own firmware).
+    if !f.firmware.trim().is_empty() {
+        r.add("Firmware", f.firmware.trim());
+    }
     if let Some(reader) = &f.reader {
         r.add("Reader", reader.clone());
     }
@@ -584,6 +585,18 @@ mod tests {
         text.lines()
             .find_map(|l| l.strip_prefix(head.as_str()))
             .map(str::trim)
+    }
+
+    #[test]
+    fn key_firmware_row_only_when_the_key_list_has_one() {
+        // The key's own Firmware row is what `list` shows; when that is
+        // nothing, the row is left out (each part carries its own).
+        let mut f = base();
+        assert_eq!(row(&render_key(&f), "Firmware"), Some("3.4"));
+        f.firmware = String::new();
+        let text = render_key(&f);
+        assert_eq!(row(&text, "Firmware"), None, "{text}");
+        assert!(!text.contains("(unavailable)"), "{text}");
     }
 
     #[test]

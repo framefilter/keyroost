@@ -7186,7 +7186,7 @@ const HID_PERMISSION_HINT: &str = "";
 /// [`keyroost_resolve::smart_cards_without_reader`]).
 // Used on Linux and by the tests.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn no_reader_hint(card: &keyroost_hid::UsbSmartCard, report: bool) -> String {
+fn no_reader_hint(card: &keyroost_hid::UsbSmartCard, report: Option<&KnownSerials>) -> String {
     let ids = format!("{:04x}:{:04x}", card.vendor_id, card.product_id);
     let who = if card.product_name.trim().is_empty() {
         ids
@@ -7205,7 +7205,7 @@ fn no_reader_hint(card: &keyroost_hid::UsbSmartCard, report: bool) -> String {
 /// (no APDU, never a Molto2); says nothing when any reader's position can't
 /// be read.
 #[cfg(target_os = "linux")]
-fn no_reader_hints(report: bool) -> Vec<String> {
+fn no_reader_hints(report: Option<&KnownSerials>) -> Vec<String> {
     let cards = keyroost_hid::usb_smart_cards();
     if cards.is_empty() {
         return Vec::new();
@@ -7219,47 +7219,78 @@ fn no_reader_hints(report: bool) -> Vec<String> {
     }
 }
 
+// In the `doctor` helpers below, `report` is `None` for plain `doctor`,
+// and in a report the serials known from every key and reader name.
+
 /// A reader name or USB product string as `doctor` shows it: made safe for
 /// the terminal, and in a report with its serials shortened too.
-fn doctor_name(text: &str, report: bool) -> String {
-    if report {
-        redact_device_text(text, &KnownSerials::new())
-    } else {
-        sanitize_terminal(text)
+fn doctor_name(text: &str, report: Option<&KnownSerials>) -> String {
+    match report {
+        Some(known) => redact_device_text(text, known),
+        None => sanitize_terminal(text),
     }
 }
 
 /// An error as `doctor` shows it: as it is, or in a report without the HID
 /// `path` it may name and with its serials shortened.
-fn doctor_error(text: &str, path: Option<&Path>, report: bool) -> String {
-    if !report {
+fn doctor_error(text: &str, path: Option<&Path>, report: Option<&KnownSerials>) -> String {
+    let Some(known) = report else {
         return text.to_string();
-    }
+    };
     let text = match path {
         Some(p) => text.replace(&p.display().to_string(), "the key's HID device"),
         None => text.to_string(),
     };
-    redact_device_text(&text, &KnownSerials::new())
+    redact_device_text(&text, known)
 }
 
 /// A FIDO HID device as `doctor` names it: product and path, or in a
 /// report the product alone (a HID path names the device, on Windows by its
 /// instance ID).
-fn doctor_hid_device(product: &str, path: &Path, report: bool) -> String {
-    if report {
-        doctor_name(product, true)
-    } else {
-        format!("{} ({})", sanitize_terminal(product), path.display())
+fn doctor_hid_device(product: &str, path: &Path, report: Option<&KnownSerials>) -> String {
+    match report {
+        Some(_) => doctor_name(product, report),
+        None => format!("{} ({})", sanitize_terminal(product), path.display()),
     }
 }
 
 /// A file path as `doctor` shows it: in a report relative to the home
 /// folder, so a username in it stays out.
-fn doctor_path(path: &Path, report: bool) -> String {
-    if report {
-        home_relative(path)
-    } else {
-        path.display().to_string()
+fn doctor_path(path: &Path, report: Option<&KnownSerials>) -> String {
+    match report {
+        Some(_) => home_relative(path),
+        None => path.display().to_string(),
+    }
+}
+
+/// The report's line for keys that could not be listed (the environment
+/// check above it still says why, where it can).
+fn keys_unlisted_line(error: &str, known: &KnownSerials) -> String {
+    format!(
+        "✗ could not list the keys: {}",
+        doctor_error(error, None, Some(known))
+    )
+}
+
+#[cfg(test)]
+fn test_device(serial: &str) -> keyroost_resolve::Device {
+    keyroost_resolve::Device {
+        id: "x".into(),
+        name: None,
+        vendor: "V".into(),
+        model: "M".into(),
+        serial: serial.into(),
+        transport: String::new(),
+        firmware: String::new(),
+        caps: keyroost_resolve::Caps::default(),
+        unverified: keyroost_resolve::Caps::default(),
+        kind: keyroost_resolve::DeviceKind::Key,
+        hid_path: None,
+        reader: None,
+        hid_serial: None,
+        former_serial: None,
+        naming: Default::default(),
+        smart_card_unlisted: false,
     }
 }
 
@@ -7269,15 +7300,22 @@ fn doctor_path(path: &Path, report: bool) -> String {
 /// connected key (or the one `device` names).
 fn run_doctor(report: bool, device: Option<&str>) -> Result<(), Box<dyn std::error::Error>> {
     if !report {
-        for line in doctor_lines(false) {
-            outln!("{line}");
-        }
+        // Each line as its check finishes.
+        doctor_lines(None, &mut |line| outln!("{line}"));
         return Ok(());
     }
     // Keys first: a -d that names no key fails before any of the report is
-    // printed.
-    let devices = target::enumerate()?;
-    let rows = filter_rows(&devices, device)?;
+    // printed. A listing that fails still gets the rest of the report.
+    let (devices, unlisted) = match target::enumerate() {
+        Ok(d) => (d, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+    let rows = match unlisted {
+        None => filter_rows(&devices, device)?,
+        Some(_) => Vec::new(),
+    };
+    let readers = Session::list_readers().unwrap_or_default();
+    let known = keyroost_resolve::report::known_serials(&devices, &readers);
     let budget = Budget::default();
     let header = ReportHeader {
         program: "keyroostctl",
@@ -7285,10 +7323,12 @@ fn run_doctor(report: bool, device: Option<&str>) -> Result<(), Box<dyn std::err
     };
     outln!("{}", header_text(&header, &budget));
     outln!();
-    for line in doctor_lines(true) {
-        outln!("{line}");
-    }
+    doctor_lines(Some(&known), &mut |line| outln!("{line}"));
     outln!();
+    if let Some(e) = unlisted {
+        outln!("{}", keys_unlisted_line(&e, &known));
+        return Ok(());
+    }
     if rows.is_empty() {
         outln!("– no keys connected");
         return Ok(());
@@ -7305,30 +7345,27 @@ fn run_doctor(report: bool, device: Option<&str>) -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// The title `doctor` opens with, and the blank line after it.
-fn doctor_title_lines() -> [&'static str; 2] {
-    ["keyroost doctor — environment check", ""]
-}
-
-/// What `doctor` prints, one entry per line. With `report`, reader names
-/// and product strings have their serials shortened, HID device paths are
-/// left out and every other path is shown relative to the home folder.
-fn doctor_lines(report: bool) -> Vec<String> {
-    let mut out: Vec<String> = doctor_title_lines().map(str::to_owned).into();
+/// What `doctor` prints, handed to `out` one line at a time as each check
+/// finishes. With `report` (the serials to shorten), reader names and
+/// product strings have their serials shortened, HID device paths are left
+/// out and every other path is shown relative to the home folder.
+fn doctor_lines(report: Option<&KnownSerials>, out: &mut dyn FnMut(String)) {
+    out("keyroost doctor — environment check".to_string());
+    out(String::new());
 
     // PC/SC service + readers.
     match Session::list_readers() {
         Ok(readers) => {
-            out.push("✓ PC/SC service reachable".to_string());
+            out("✓ PC/SC service reachable".to_string());
             if readers.is_empty() {
-                out.push(
+                out(
                     "– no smart-card readers present (plug in a key/token to test further)"
                         .to_string(),
                 );
             } else {
-                out.push(format!("✓ {} reader(s):", readers.len()));
+                out(format!("✓ {} reader(s):", readers.len()));
                 for r in &readers {
-                    out.push(format!(
+                    out(format!(
                         "    {}{}",
                         doctor_name(r, report),
                         doctor_reader_tag(r)
@@ -7336,30 +7373,32 @@ fn doctor_lines(report: bool) -> Vec<String> {
                 }
             }
             #[cfg(target_os = "linux")]
-            out.extend(no_reader_hints(report));
+            for hint in no_reader_hints(report) {
+                out(hint);
+            }
         }
-        Err(e) => out.push(format!(
+        Err(e) => out(format!(
             "✗ PC/SC unavailable: {}",
             doctor_error(&e.to_string(), None, report)
         )),
     }
-    out.push(String::new());
+    out(String::new());
 
     // FIDO HID devices + node access.
     if !keyroost_hid::hid_supported() {
-        out.push("– FIDO HID enumeration not supported on this platform/backend".to_string());
+        out("– FIDO HID enumeration not supported on this platform/backend".to_string());
     } else {
         match keyroost_hid::enumerate() {
             Ok(devices) => {
                 let fido: Vec<_> = devices.iter().filter(|d| d.is_fido()).collect();
                 if fido.is_empty() {
-                    out.push("– no FIDO HID devices present".to_string());
+                    out("– no FIDO HID devices present".to_string());
                     if admin_only_fido_key_present() {
-                        out.push(format!("  {ADMIN_ONLY_FIDO_NOTE}"));
+                        out(format!("  {ADMIN_ONLY_FIDO_NOTE}"));
                     }
                     for d in &devices {
                         if let Some(label) = d.bootloader_label() {
-                            out.push(if report {
+                            out(if report.is_some() {
                                 format!("  note: {label} — re-plug it")
                             } else {
                                 format!("  note: {} at {} — re-plug it", label, d.path.display())
@@ -7374,7 +7413,7 @@ fn doctor_lines(report: bool) -> Vec<String> {
                         // hidapi's platform path elsewhere), sending nothing.
                         // On Linux a permission error here is the udev-rules
                         // litmus test.
-                        out.push(
+                        out(
                             match keyroost_ctap::hid::CtapHidDevice::check_access(&d.path) {
                                 Ok(()) => format!("✓ {who} is accessible"),
                                 Err(keyroost_ctap::hid::HidTransportError::Io(e))
@@ -7391,13 +7430,13 @@ fn doctor_lines(report: bool) -> Vec<String> {
                     }
                 }
             }
-            Err(e) => out.push(format!(
+            Err(e) => out(format!(
                 "✗ HID enumeration failed: {}",
                 doctor_error(&e.to_string(), None, report)
             )),
         }
     }
-    out.push(String::new());
+    out(String::new());
 
     // udev rules (Linux only; elsewhere access is the OS's department).
     #[cfg(target_os = "linux")]
@@ -7405,14 +7444,14 @@ fn doctor_lines(report: bool) -> Vec<String> {
         let rules = std::path::Path::new("/etc/udev/rules.d/70-keyroost-fido.rules");
         let shown = doctor_path(rules, report);
         if rules.exists() {
-            out.push(format!("✓ udev rules installed ({shown})"));
+            out(format!("✓ udev rules installed ({shown})"));
         } else {
-            out.push(format!(
+            out(format!(
                 "– udev rules not found at {shown} — FIDO commands will need them; \
                  PC/SC features work without (see README)"
             ));
         }
-        out.push(String::new());
+        out(String::new());
     }
 
     // Registry file permissions.
@@ -7422,7 +7461,7 @@ fn doctor_lines(report: bool) -> Vec<String> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                out.push(match std::fs::metadata(&path) {
+                out(match std::fs::metadata(&path) {
                     Ok(m) if m.permissions().mode() & 0o077 != 0 => format!(
                         "– {shown} is readable by other users (next save tightens it to 0600)"
                     ),
@@ -7434,15 +7473,14 @@ fn doctor_lines(report: bool) -> Vec<String> {
                 });
             }
             #[cfg(not(unix))]
-            out.push(format!("✓ registry present at {shown}"));
+            out(format!("✓ registry present at {shown}"));
         }
-        Some(path) => out.push(format!(
+        Some(path) => out(format!(
             "– no registry yet ({}) — created on first `name set`",
             doctor_path(&path, report)
         )),
-        None => out.push("– no config dir resolvable (HOME/XDG unset?)".to_string()),
+        None => out("– no config dir resolvable (HOME/XDG unset?)".to_string()),
     }
-    out
 }
 
 /// The tag `doctor` puts after a reader's name. Token2's FIDO keys have
@@ -18895,19 +18933,37 @@ mod human_style_tests {
 
     #[test]
     fn doctor_report_shortens_serials_in_device_text() {
+        let none = keyroost_resolve::report::KnownSerials::new();
         let reader = "Vendor Key (0123456789AB) 00 00";
-        assert_eq!(doctor_name(reader, false), reader);
-        let report = doctor_name(reader, true);
+        assert_eq!(doctor_name(reader, None), reader);
+        let report = doctor_name(reader, Some(&none));
         assert!(!report.contains("0123456789AB"), "{report}");
         assert!(report.contains("89AB"), "{report}");
-        let hint = no_reader_hint(&smart_card("Key 0123456789AB"), true);
+        let hint = no_reader_hint(&smart_card("Key 0123456789AB"), Some(&none));
         assert!(!hint.contains("0123456789AB"), "{hint}");
+    }
+
+    #[test]
+    fn doctor_report_shortens_a_key_serial_as_its_section_does() {
+        // Not hex: only the serials the keys carry can shorten it.
+        let reader = "Token2 PIN+ (SEED20220712345) 00 00";
+        let mut dev = test_device("SEED20220712345");
+        dev.reader = Some(reader.into());
+        let known = keyroost_resolve::report::known_serials(&[dev], &[]);
+        let shown = doctor_name(reader, Some(&known));
+        assert_eq!(
+            shown,
+            keyroost_resolve::report::redact_device_text(reader, &known)
+        );
+        assert!(!shown.contains("SEED20220712345"), "{shown}");
+        let hint = no_reader_hint(&smart_card("PIN+ SEED20220712345"), Some(&known));
+        assert!(!hint.contains("SEED20220712345"), "{hint}");
     }
 
     #[test]
     fn doctor_no_reader_hint_text() {
         assert_eq!(
-            no_reader_hint(&smart_card("PIN+ Key"), false),
+            no_reader_hint(&smart_card("PIN+ Key"), None),
             "– PIN+ Key (349e:0024) has a smart-card interface, but the smart-card \
              service lists no reader for it.\n  \
              Its PIV/OpenPGP features can't be reached on this system. The usual \
@@ -18918,14 +18974,17 @@ mod human_style_tests {
 
     #[test]
     fn doctor_no_reader_hint_neutralizes_the_product_name() {
-        let hint = no_reader_hint(&smart_card("Evil\x1b[2J\nKey"), false);
-        assert!(!hint.contains('\x1b'), "{hint:?}");
-        assert_eq!(hint.lines().count(), 3, "{hint:?}");
+        let none = keyroost_resolve::report::KnownSerials::new();
+        for report in [None, Some(&none)] {
+            let hint = no_reader_hint(&smart_card("Evil\x1b[2J\nKey"), report);
+            assert!(!hint.contains('\x1b'), "{hint:?}");
+            assert_eq!(hint.lines().count(), 3, "{hint:?}");
+        }
     }
 
     #[test]
     fn doctor_no_reader_hint_without_a_product_name() {
-        let hint = no_reader_hint(&smart_card(""), false);
+        let hint = no_reader_hint(&smart_card(""), None);
         assert!(
             hint.starts_with("– 349e:0024 has a smart-card interface"),
             "{hint:?}"
@@ -30730,29 +30789,30 @@ mod cli_tests {
     }
 
     #[test]
-    fn doctor_lines_plain_matches_todays_header() {
-        // `doctor_lines` itself reads the real readers and HID devices, so a
-        // unit test checks only its first lines; the output-contract golden
-        // test runs the whole of it with every key hidden.
-        assert_eq!(
-            doctor_title_lines(),
-            ["keyroost doctor \u{2014} environment check", ""]
-        );
-    }
-
-    #[test]
     fn doctor_report_leaves_hid_paths_out() {
+        let none = keyroost_resolve::report::KnownSerials::new();
         let path = std::path::Path::new("/dev/hidraw7");
         assert_eq!(
-            doctor_hid_device("Key 1234", path, false),
+            doctor_hid_device("Key 1234", path, None),
             "Key 1234 (/dev/hidraw7)"
         );
-        let report = doctor_hid_device("Key 1234", path, true);
+        let report = doctor_hid_device("Key 1234", path, Some(&none));
         assert_eq!(report, "Key 1234");
         // Error text naming the path loses it too.
         let e = format!("cannot open {}", path.display());
-        assert!(!doctor_error(&e, Some(path), true).contains("hidraw"));
-        assert_eq!(doctor_error(&e, Some(path), false), e);
+        assert!(!doctor_error(&e, Some(path), Some(&none)).contains("hidraw"));
+        assert_eq!(doctor_error(&e, Some(path), None), e);
+    }
+
+    #[test]
+    fn doctor_report_names_a_key_listing_failure() {
+        let mut dev = test_device("SEED20220712345");
+        dev.reader = None;
+        let known = keyroost_resolve::report::known_serials(&[dev], &[]);
+        let line = keys_unlisted_line("HID enumeration failed: SEED20220712345 busy", &known);
+        assert!(line.starts_with("\u{2717} "), "{line}");
+        assert!(line.contains("HID enumeration failed"), "{line}");
+        assert!(!line.contains("SEED20220712345"), "{line}");
     }
 
     #[test]

@@ -13,7 +13,7 @@ use super::facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
     PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
 };
-use super::redact::{sanitize_text, SerialPart};
+use super::redact::{sanitize_text, KnownSerials, SerialPart};
 use super::render::{hid_caps_text, render_key};
 use crate::{Caps, Device, DeviceKind};
 
@@ -340,6 +340,33 @@ fn serial_parts(dev: &Device, hid_serial: Option<&str>, card: Vec<SerialPart>) -
     usb.into_iter().chain(card).collect()
 }
 
+/// The serials `list` knows for `dev`: its own, the HID one, a former
+/// one, and the one its reader name carries.
+fn device_serials(dev: &Device) -> Vec<String> {
+    [
+        Some(dev.serial.clone()),
+        dev.hid_serial.clone(),
+        dev.former_serial.clone(),
+        dev.reader.as_deref().and_then(reader_name_serial),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.trim().is_empty())
+    .collect()
+}
+
+/// Every serial of `devices` and the serials in the `readers`' names, for
+/// text printed before any key is read (the environment check): a serial
+/// there is shortened as it is in that key's own section.
+pub fn known_serials(devices: &[Device], readers: &[String]) -> KnownSerials {
+    let mut known = KnownSerials::new();
+    let from_readers = readers.iter().filter_map(|r| reader_name_serial(r));
+    for s in devices.iter().flat_map(device_serials).chain(from_readers) {
+        known.add(&s);
+    }
+    known
+}
+
 /// The serial a reader name carries in parentheses (`… (0123456789) 00 00`),
 /// when that text has a digit in it: a word such as `(CCID)` is no serial.
 fn reader_name_serial(reader: &str) -> Option<String> {
@@ -617,16 +644,7 @@ pub fn collect_key(
     };
     let reader = dev.reader.clone();
     let hid_path = dev.hid_path.clone();
-    let row_serials: Vec<String> = [
-        Some(dev.serial.clone()),
-        dev.hid_serial.clone(),
-        dev.former_serial.clone(),
-        reader.as_deref().and_then(reader_name_serial),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|s| !s.trim().is_empty())
-    .collect();
+    let row_serials = device_serials(dev);
     for s in &row_serials {
         kf.known.add(s);
     }
@@ -1426,6 +1444,26 @@ mod tests {
             reader_usb_read_allowed(DeviceKind::Key),
             cfg!(any(windows, target_os = "linux"))
         );
+    }
+
+    #[test]
+    fn known_serials_cover_every_key_and_reader_name() {
+        // A non-hex serial in a reader name: only `known` can shorten it.
+        let reader = "Token2 PIN+ (SEED20220712345) 00 00";
+        let mut dev = device(DeviceKind::Key, Some(reader), &[]);
+        dev.serial = "SN1234".into();
+        let other = "Vendor Key (ABCXYZ0042) 00 00";
+        let known = known_serials(&[dev], &[other.to_string()]);
+        let shown = super::super::redact_device_text(reader, &known);
+        assert!(!shown.contains("SEED20220712345"), "{shown}");
+        assert!(
+            shown.contains(&super::super::shorten_serial("SEED20220712345")),
+            "{shown}"
+        );
+        let shown = super::super::redact_device_text(other, &known);
+        assert!(!shown.contains("ABCXYZ0042"), "{shown}");
+        let shown = super::super::redact_device_text("Key SN1234", &known);
+        assert!(!shown.contains("SN1234"), "{shown}");
     }
 
     #[test]
