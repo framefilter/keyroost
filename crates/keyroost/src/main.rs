@@ -16999,8 +16999,7 @@ const SUB_TAB_GAP: f32 = 4.0;
 
 /// Whether a [`sub_tab_strip`] row of tabs `widths` wide (each tab's whole
 /// width, padding included) fits in `avail` points after `lead` points of
-/// inset, with room left for a help dot after the last tab (so a dot that
-/// shows only on one tab doesn't switch the labels when that tab opens).
+/// inset, with `reserve` points left for what follows the last tab.
 fn sub_tabs_fit(widths: &[f32], lead: f32, reserve: f32, avail: f32) -> bool {
     let gaps = SUB_TAB_GAP * widths.len().saturating_sub(1) as f32;
     lead + widths.iter().sum::<f32>() + gaps + reserve <= avail
@@ -17009,8 +17008,9 @@ fn sub_tabs_fit(widths: &[f32], lead: f32, reserve: f32, avail: f32) -> bool {
 /// A strip of sub-tabs (FIDO2 views, OpenPGP keys, PIV slots). The open tab
 /// is drawn in the card color with an accent bar along its top that slides
 /// to a newly clicked tab, and the others light up under the pointer, so a
-/// click visibly lands even when the panels below look alike. `trailing`
-/// adds anything that sits after the last tab (a help dot).
+/// click visibly lands even when the panels below look alike. `trailing` is
+/// anything that sits after the last tab (a help dot): the width it takes
+/// this frame (0 when it adds nothing) and what draws it.
 ///
 /// Each tab is `(value, label, short label)`. The strip stays on one line:
 /// when the full labels don't fit the width, every tab shows its short label
@@ -17029,8 +17029,9 @@ fn sub_tab_strip<T: Copy>(
     tabs: &[(T, String, String)],
     is_active: impl Fn(T) -> bool,
     joined: bool,
-    trailing: impl FnOnce(&mut egui::Ui),
+    trailing: (f32, impl FnOnce(&mut egui::Ui)),
 ) -> SubTabs<T> {
+    let (trailing_room, trailing) = trailing;
     let id = ui.scope_id().with(id_salt);
     let font = theme::f_sb(13.5);
     let pad = egui::vec2(12.0, 7.0);
@@ -17046,7 +17047,9 @@ fn sub_tab_strip<T: Copy>(
         .iter()
         .map(|(_, label, _)| text_width(ui, label, font.clone()) + 2.0 * pad.x)
         .collect();
-    let short = !sub_tabs_fit(&full_widths, lead, help_dot_room(ui), ui.available_width());
+    let short = !sub_tabs_fit(&full_widths, lead, trailing_room, ui.available_width());
+    // Deliberately kept as a last resort: wrapping only happens when even
+    // the short labels don't fit (very narrow panes at large text sizes).
     let row = ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(SUB_TAB_GAP, 8.0);
         if joined {
@@ -22095,23 +22098,21 @@ impl App {
                         } else {
                             "Name this key"
                         };
-                        let title_font = theme::f_bold(21.0);
-                        let link_room = 8.0
-                            + ui.spacing().item_spacing.x
-                            + text_width(ui, label, theme::f_sb(12.0));
-                        // The name and its "?" share the title line. When
-                        // the naming link doesn't fit after them too, it
-                        // moves to a line of its own; when the name alone
-                        // is too long for the line, it ends in "…" (full
-                        // name on hover) rather than push the "?" off it.
-                        let one_line = text_width(ui, &dev.title(), title_font.clone())
-                            + help_dot_room(ui)
-                            + link_room
-                            <= ui.available_width();
+                        // The name, its "?" and the naming link always
+                        // share one line, so the header is the same height
+                        // for every key: a name too long for what is left
+                        // ends in "…" (full name on hover).
                         let title = egui::RichText::new(dev.title())
-                            .font(title_font)
+                            .font(theme::f_bold(21.0))
                             .color(p.txt);
-                        let mut link = |ui: &mut egui::Ui| {
+                        ui.horizontal(|ui| {
+                            let link_room = 8.0
+                                + ui.spacing().item_spacing.x
+                                + text_width(ui, label, theme::f_sb(12.0));
+                            shrink_label(ui, title, help_dot_room(ui) + link_room);
+                            ui.add_space(5.0);
+                            self.help_dot(ui, p, "device");
+                            ui.add_space(8.0);
                             if ui
                                 .add(
                                     egui::Label::new(
@@ -22125,23 +22126,7 @@ impl App {
                             {
                                 open_rename = true;
                             }
-                        };
-                        if one_line {
-                            ui.horizontal(|ui| {
-                                ui.label(title);
-                                ui.add_space(5.0);
-                                self.help_dot(ui, p, "device");
-                                ui.add_space(8.0);
-                                link(ui);
-                            });
-                        } else {
-                            ui.horizontal(|ui| {
-                                shrink_label(ui, title, help_dot_room(ui));
-                                ui.add_space(5.0);
-                                self.help_dot(ui, p, "device");
-                            });
-                            ui.horizontal(|ui| link(ui));
-                        }
+                        });
                     }
                     if self.rename_target.is_some() {
                         (do_confirm, do_unconfirm, pin_enter, do_finger) =
@@ -23482,7 +23467,7 @@ impl App {
                 &tabs,
                 |v| v == current,
                 false,
-                |_| {},
+                (0.0, |_: &mut egui::Ui| {}),
             )
             .clicked
             {
@@ -29043,7 +29028,7 @@ impl App {
             &key_tabs,
             |k| k == selected,
             true,
-            |_| {},
+            (0.0, |_: &mut egui::Ui| {}),
         );
         if let Some(key) = strip.clicked {
             clicked_key = Some(key);
@@ -30013,6 +29998,12 @@ impl App {
         let retired_active = matches!(selected, PivSlotSel::Retired(_));
         // `None` is the retired-keys tab.
         let slot_tabs = piv_slot_tabs();
+        // Room for the retired tab's "?", only while it shows.
+        let retired_dot_room = if retired_active {
+            2.0 + help_dot_room(ui)
+        } else {
+            0.0
+        };
         // The strip sits on the slot's card, so the open tab is that card's
         // title.
         let strip = sub_tab_strip(
@@ -30028,12 +30019,12 @@ impl App {
             // Anchored to the tab rather than a line of prose above the list:
             // the list's own dots already say what is occupied. Shown while
             // the tab is active so the strip stays clean the rest of the time.
-            |ui| {
+            (retired_dot_room, |ui: &mut egui::Ui| {
                 if retired_active {
                     ui.add_space(2.0);
                     self.help_dot(ui, p, "piv-retired");
                 }
-            },
+            }),
         );
         match strip.clicked {
             Some(Some(slot)) => clicked_slot = Some(slot),
@@ -38106,6 +38097,41 @@ mod tests {
                 (None, "Retired keys (82\u{2013}95)", "82\u{2013}95"),
             ]
         );
+    }
+
+    /// The PIV strip's full labels (no help dot showing) and the width they
+    /// get on a key page: the window less the full device list, then the
+    /// readable column's content width.
+    fn piv_strip_full_vs_avail(window_w: f32) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut need = 0.0;
+        for _ in 0..2 {
+            ctx.test_frame(egui::RawInput::default(), |ui| {
+                let widths: Vec<f32> = piv_slot_tabs()
+                    .iter()
+                    .map(|(_, full, _)| text_width(ui, full, theme::f_sb(13.5)) + 24.0)
+                    .collect();
+                let gaps = SUB_TAB_GAP * (widths.len() - 1) as f32;
+                need = SUB_TAB_INSET - SUB_TAB_GAP + widths.iter().sum::<f32>() + gaps;
+            });
+        }
+        let pane = window_w - SIDEBAR_FULL_W;
+        let avail = readable_column_width(pane) - 2.0 * READABLE_SIDE_MARGIN;
+        (need, avail)
+    }
+
+    /// At 100% text the PIV slot tabs keep their full labels in a 1400-point
+    /// window (no help dot showing). At 1100 the full labels are wider than
+    /// the column, so the strip shows the short ones there.
+    #[test]
+    fn piv_full_slot_labels_fit_at_1400() {
+        for w in [900.0, 1100.0, 1400.0] {
+            let (need, avail) = piv_strip_full_vs_avail(w);
+            println!("window {w}: full labels need {need:.1}, available {avail:.1}");
+        }
+        let (need, avail) = piv_strip_full_vs_avail(1400.0);
+        assert!(need <= avail, "need {need}, avail {avail}");
     }
 
     /// A sub-tab strip keeps its full labels only while every tab, the gaps
