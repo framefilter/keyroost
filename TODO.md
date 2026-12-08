@@ -29,6 +29,16 @@ Being worked on right now — check with whoever holds it before starting.
 
 **Later:**
 
+- **Key health, shown only to the key's owner.** Separate from the
+  compatibility report, which says what a key is, not its state. Candidates,
+  each read without a PIN or touch: PIN tries left (FIDO2, PIV PIN/PUK,
+  OpenPGP); the key's firmware against the vendors' published advisories,
+  and whether it can be updated; a TOTP token's clock drift against the
+  computer's clock; storage left (passkey slots, largeBlob, vendor-reported
+  storage); vendor self-test status where documented (Nitrokey 3). Design
+  first: what each line means for a normal user, and where it shows (FIDO2
+  tab, `fido info`, Overview).
+
 - **Token2 serial on Windows for keys before R3.4 ([#51](https://github.com/framefilter/keyroost/issues/51)).**
   The duplicate rows are fixed (v0.15.0), and a PIN+ R3.4 shows its full
   printed serial on Windows since v0.16.0, read from its OTP applet
