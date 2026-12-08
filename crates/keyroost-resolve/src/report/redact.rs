@@ -129,9 +129,27 @@ pub fn redact_device_text(text: &str, known: &KnownSerials) -> String {
     out
 }
 
-fn home_relative_with(path: &Path, home: Option<&Path>) -> String {
+/// `path` without its leading `home`, comparing component by component;
+/// `fold_case` ignores letter case, as Windows paths do.
+fn strip_home<'p>(path: &'p Path, home: &Path, fold_case: bool) -> Option<&'p Path> {
+    if !fold_case {
+        return path.strip_prefix(home).ok();
+    }
+    let mut rest = path.components();
+    for h in home.components() {
+        let p = rest.next()?;
+        let same = p.as_os_str().to_string_lossy().to_lowercase()
+            == h.as_os_str().to_string_lossy().to_lowercase();
+        if !same {
+            return None;
+        }
+    }
+    Some(rest.as_path())
+}
+
+fn home_relative_with(path: &Path, home: Option<&Path>, fold_case: bool) -> String {
     if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
-        if let Ok(rest) = path.strip_prefix(home) {
+        if let Some(rest) = strip_home(path, home, fold_case) {
             return if rest.as_os_str().is_empty() {
                 "~".to_string()
             } else {
@@ -143,11 +161,11 @@ fn home_relative_with(path: &Path, home: Option<&Path>) -> String {
 }
 
 /// Show a path relative to the home directory (`~/…`) so a username in it
-/// never reaches the report.
+/// never reaches the report. On Windows the home matches in any letter case.
 pub fn home_relative(path: &Path) -> String {
     let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let home = std::env::var_os(var);
-    home_relative_with(path, home.as_deref().map(Path::new))
+    home_relative_with(path, home.as_deref().map(Path::new), cfg!(windows))
 }
 
 /// One serial read from one source (USB descriptor, PIV, OpenPGP, …). Holds a
@@ -336,6 +354,39 @@ mod tests {
         );
     }
     #[test]
+    fn home_relative_ignores_letter_case_where_the_platform_does() {
+        // Windows paths ignore letter case: the same home spelled with other
+        // capitals is still the home.
+        let (home, path) = if cfg!(windows) {
+            ("C:\\Users\\Someone", "c:\\users\\SOMEONE\\x\\keys.json")
+        } else {
+            ("/home/Someone", "/HOME/someone/x/keys.json")
+        };
+        let (home, path) = (Path::new(home), Path::new(path));
+        assert_eq!(
+            home_relative_with(path, Some(home), true),
+            format!("~{MAIN_SEPARATOR}x{MAIN_SEPARATOR}keys.json")
+        );
+        if !cfg!(windows) {
+            // Elsewhere letter case counts.
+            assert_eq!(
+                home_relative_with(path, Some(home), false),
+                path.display().to_string()
+            );
+        }
+        // A longer name that only starts like the home is not the home.
+        let near = if cfg!(windows) {
+            "C:\\Users\\Someone2\\keys.json"
+        } else {
+            "/home/Someone2/keys.json"
+        };
+        assert_eq!(
+            home_relative_with(Path::new(near), Some(home), true),
+            Path::new(near).display().to_string()
+        );
+    }
+
+    #[test]
     fn home_relative_hides_the_home_dir() {
         let home = Path::new(if cfg!(windows) {
             "C:\\Users\\someone"
@@ -343,13 +394,13 @@ mod tests {
             "/home/someone"
         });
         let p = home.join("x").join("keys.json");
-        let out = home_relative_with(&p, Some(home));
+        let out = home_relative_with(&p, Some(home), cfg!(windows));
         assert!(out.starts_with('~'));
         assert!(!out.contains("someone"));
         assert!(out.ends_with("keys.json"));
         let other = Path::new("/elsewhere/keys.json");
         assert_eq!(
-            home_relative_with(other, Some(home)),
+            home_relative_with(other, Some(home), cfg!(windows)),
             other.display().to_string()
         );
     }

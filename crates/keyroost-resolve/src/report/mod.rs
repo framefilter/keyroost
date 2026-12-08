@@ -17,7 +17,7 @@ pub use facts::{
 
 pub use collect::{
     collect_key, header_text, key_report, key_section, os_description, os_line, parse_os_release,
-    parse_windows_ver, run_part, Budget, ReportHeader,
+    parse_windows_ver, run_part, Budget, ReportHeader, SharedReads,
 };
 pub use redact::{
     home_relative, redact_device_text, sanitize_text, serial_agreement, serials_agree,

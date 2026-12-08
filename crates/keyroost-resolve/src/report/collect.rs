@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use keyroost_hid::{same_usb_device, HidDevice, UsbDeviceKey, UsbSmartCard};
@@ -31,6 +32,36 @@ impl Default for Budget {
             part: Duration::from_secs(8),
             os: Duration::from_secs(3),
         }
+    }
+}
+
+/// Reads shared by every key of one report, each made at most once. Clones
+/// share the same reads. When the first key's read is still running, a later
+/// key's waits for it, within that key's own budget.
+#[derive(Clone, Default)]
+pub struct SharedReads {
+    /// Every YubiKey reader's serial: reading it connects to each YubiKey
+    /// reader, so one report reads it once, not once per key.
+    yubikey_ccid: Arc<OnceLock<Result<Vec<keyroost_transport::YubiKeyCcid>, String>>>,
+}
+
+impl SharedReads {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The YubiKey readers and their serials, read on first use.
+    fn yubikey_ccid(&self) -> Result<Vec<keyroost_transport::YubiKeyCcid>, String> {
+        self.yubikey_ccid_with(|| keyroost_transport::yubikey_ccid_serials().map_err(err))
+    }
+
+    /// [`Self::yubikey_ccid`] with the read given. A failed read is kept
+    /// too, so a later key doesn't try again.
+    fn yubikey_ccid_with(
+        &self,
+        read: impl FnOnce() -> Result<Vec<keyroost_transport::YubiKeyCcid>, String>,
+    ) -> Result<Vec<keyroost_transport::YubiKeyCcid>, String> {
+        self.yubikey_ccid.get_or_init(read).clone()
     }
 }
 
@@ -132,13 +163,19 @@ pub fn key_report(dev: &Device, h: &ReportHeader) -> String {
     format!(
         "{}\n\n{}",
         header_text(h, &budget),
-        key_section(dev, None, &budget)
+        key_section(dev, None, &budget, &SharedReads::new())
     )
 }
 
 /// The report section for one key (`number` is its number in `list`).
-pub fn key_section(dev: &Device, number: Option<usize>, budget: &Budget) -> String {
-    render_key(&collect_key(dev, number, budget))
+/// Every key of one report gets the same `shared`.
+pub fn key_section(
+    dev: &Device,
+    number: Option<usize>,
+    budget: &Budget,
+    shared: &SharedReads,
+) -> String {
+    render_key(&collect_key(dev, number, budget, shared))
 }
 
 /// The `OS:` line: `OS: {name} {version} ({arch})`, then ` · {packaging}`
@@ -561,8 +598,14 @@ fn openpgp(reader: &str) -> Result<(OpenPgpFacts, Vec<String>), String> {
 
 /// Read every part of `dev` the report covers, each bounded by
 /// `budget.part`. The parts on its reader run one at a time, in a fixed
-/// order. Never reads or shows the key's name (`Device::name`).
-pub fn collect_key(dev: &Device, number: Option<usize>, budget: &Budget) -> KeyFacts {
+/// order. Never reads or shows the key's name (`Device::name`). Reads in
+/// `shared` are made once for all the keys that get it.
+pub fn collect_key(
+    dev: &Device,
+    number: Option<usize>,
+    budget: &Budget,
+    shared: &SharedReads,
+) -> KeyFacts {
     let mut kf = KeyFacts {
         number,
         vendor: dev.vendor.clone(),
@@ -667,7 +710,7 @@ pub fn collect_key(dev: &Device, number: Option<usize>, budget: &Budget) -> KeyF
 
     let mut card_serials = Vec::new();
     if let Some(r) = reader.clone() {
-        let parts = reader_parts(dev, &r, yubico);
+        let parts = reader_parts(dev, &r, yubico, shared);
         for (label, outcome) in seq.run_all(parts) {
             match outcome {
                 PartOutcome::Done(read) => take_read(&mut kf, &mut card_serials, read),
@@ -781,7 +824,12 @@ const MOLTO: &str = "Molto2";
 const PROG: &str = "Programmable token";
 
 /// The parts read through `reader`, in the order they run.
-fn reader_parts(dev: &Device, reader: &str, yubico: bool) -> Vec<ReaderPart<Read>> {
+fn reader_parts(
+    dev: &Device,
+    reader: &str,
+    yubico: bool,
+    shared: &SharedReads,
+) -> Vec<ReaderPart<Read>> {
     let mut parts: Vec<ReaderPart<Read>> = Vec::new();
     let r = reader.to_string();
     let molto = dev.kind == DeviceKind::Token;
@@ -815,11 +863,11 @@ fn reader_parts(dev: &Device, reader: &str, yubico: bool) -> Vec<ReaderPart<Read
         ));
     }
     if yubico {
-        let r = r.clone();
+        let (r, shared) = (r.clone(), shared.clone());
         parts.push((
             YUBIKEY_OTP,
             Box::new(move || {
-                let all = keyroost_transport::yubikey_ccid_serials().map_err(err)?;
+                let all = shared.yubikey_ccid()?;
                 let this = all
                     .into_iter()
                     .find(|y| y.reader_name == r)
@@ -910,6 +958,36 @@ mod tests {
     use crate::{Caps, DeviceKind, Naming};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn shared_reads_read_the_yubikey_readers_once_per_report() {
+        use std::sync::atomic::AtomicUsize;
+        let shared = SharedReads::new();
+        let calls = AtomicUsize::new(0);
+        let read = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![keyroost_transport::YubiKeyCcid {
+                reader_name: "Reader A".into(),
+                usb_device: None,
+                serial: Some("12345678".into()),
+            }])
+        };
+        // Two keys of one report, the second through a clone.
+        let first = shared.yubikey_ccid_with(read).unwrap();
+        let second = shared.clone().yubikey_ccid_with(read).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(second[0].reader_name, "Reader A");
+        // A failed read is kept too: not retried for the next key.
+        let failed = SharedReads::new();
+        let once = || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Err("no service".to_string())
+        };
+        assert!(failed.yubikey_ccid_with(once).is_err());
+        assert!(failed.yubikey_ccid_with(once).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
 
     fn device(kind: DeviceKind, reader: Option<&str>, caps: &[Caps]) -> Device {
         let mut all = Caps::default();
@@ -1153,10 +1231,15 @@ mod tests {
     #[test]
     fn reader_parts_run_in_the_set_order_and_only_where_they_apply() {
         let labels = |dev: &Device, yubico| -> Vec<&'static str> {
-            reader_parts(dev, dev.reader.as_deref().unwrap(), yubico)
-                .into_iter()
-                .map(|(l, _)| l)
-                .collect()
+            reader_parts(
+                dev,
+                dev.reader.as_deref().unwrap(),
+                yubico,
+                &SharedReads::new(),
+            )
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect()
         };
         let all = [
             Caps::FIDO2,
