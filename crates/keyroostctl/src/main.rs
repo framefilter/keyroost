@@ -11891,7 +11891,7 @@ fn run_piv(cmd: &PivCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> 
                 debug,
                 |session| -> Result<(), Box<dyn std::error::Error>> {
                     let status = session.status()?;
-                    let retired = read_retired_slots(session);
+                    let retired = session.retired_slots();
 
                     if json_output() {
                         let firmware = status
@@ -13654,36 +13654,6 @@ fn piv_metadata_quirky(
     use keyroost_piv::compat::PivQuirk;
     quirks.contains(&PivQuirk::InsF7MetadataAlgorithmInvalid)
         || quirks.contains(&PivQuirk::InsF7MetadataPinTouchPolicyInvalid)
-}
-
-/// What `piv info` read of the twenty retired slots (82–95).
-struct RetiredSlots {
-    /// The retired slots holding a key or a certificate, in slot order.
-    in_use: Vec<keyroost_transport::PivSlotStatus>,
-    /// Whether every retired slot answered.
-    all_read: bool,
-}
-
-/// Read the retired slots for `piv info`, which lists only the ones in use,
-/// as `ykman piv info` does: twenty empty rows would bury the four standard
-/// slots on a key that, like most, has never used them.
-fn read_retired_slots(session: &mut keyroost_transport::PivSession) -> RetiredSlots {
-    let mut in_use = Vec::new();
-    let mut all_read = true;
-    for slot in keyroost_piv::Slot::retired_all() {
-        match session.slot_status(slot) {
-            Ok(st) if piv_slot_in_use(st.cert_present, st.key) => in_use.push(st),
-            Ok(_) => {}
-            Err(_) => all_read = false,
-        }
-    }
-    RetiredSlots { in_use, all_read }
-}
-
-/// Whether a slot holds anything: a certificate (readable or not) or a key
-/// the card says is there.
-fn piv_slot_in_use(cert_present: bool, key: keyroost_transport::SlotKeyPresence) -> bool {
-    cert_present || key == keyroost_transport::SlotKeyPresence::Present
 }
 
 /// The `piv info` words for one slot. A slot without a certificate reads
@@ -17174,16 +17144,7 @@ fn run_fido_info(
         crate::target::debug_on(),
     );
     let json = json_output();
-    let mut caps = Vec::new();
-    if init.supports_wink() {
-        caps.push("WINK");
-    }
-    if init.supports_cbor() {
-        caps.push("CBOR");
-    }
-    if init.supports_u2f() {
-        caps.push("U2F");
-    }
+    let caps = keyroost_resolve::report::hid_cap_words(&init);
     if !json {
         outln!(
             "{}",
@@ -17200,10 +17161,7 @@ fn run_fido_info(
                     "Firmware",
                     firmware.clone().unwrap_or_else(|| "unknown".into())
                 ),
-                (
-                    "Caps",
-                    format!("{} (raw 0x{:02X})", caps.join("+"), init.capabilities),
-                ),
+                ("Caps", keyroost_resolve::report::hid_caps_text(&init)),
             ])
         );
     }
@@ -29494,18 +29452,6 @@ mod cli_tests {
         let v = serde_json::to_value(slot(None)).expect("serialize");
         assert!(v["cert_unreadable"].is_null(), "{v}");
         assert!(v.as_object().unwrap().contains_key("cert_unreadable"));
-    }
-
-    #[test]
-    fn piv_slot_in_use_needs_a_certificate_or_a_known_key() {
-        use keyroost_transport::SlotKeyPresence as K;
-        assert!(piv_slot_in_use(false, K::Present));
-        assert!(piv_slot_in_use(true, K::NoKey));
-        assert!(piv_slot_in_use(true, K::Unknown));
-        assert!(!piv_slot_in_use(false, K::NoKey));
-        // A card that can't say whether a key is there lists no row for an
-        // empty-looking retired slot, as `ykman piv info` doesn't either.
-        assert!(!piv_slot_in_use(false, K::Unknown));
     }
 
     #[test]

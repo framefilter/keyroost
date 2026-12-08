@@ -36,6 +36,32 @@ fn cose_name(alg: i64) -> Option<&'static str> {
     })
 }
 
+/// The CTAPHID capability words `fido info` shows (`WINK`, `CBOR`, `U2F`),
+/// in that order.
+pub fn hid_cap_words(init: &keyroost_ctap::InitResponse) -> Vec<&'static str> {
+    let mut caps = Vec::new();
+    if init.supports_wink() {
+        caps.push("WINK");
+    }
+    if init.supports_cbor() {
+        caps.push("CBOR");
+    }
+    if init.supports_u2f() {
+        caps.push("U2F");
+    }
+    caps
+}
+
+/// `fido info`'s `Caps` value: the words, then the raw flags
+/// (`CBOR+U2F (raw 0x05)`).
+pub fn hid_caps_text(init: &keyroost_ctap::InitResponse) -> String {
+    format!(
+        "{} (raw 0x{:02X})",
+        hid_cap_words(init).join("+"),
+        init.capabilities
+    )
+}
+
 /// `fido info`'s CTAP2 block, one `(label, value)` row per field the
 /// authenticator reported; a field it left out has no row. The report
 /// shows the same rows.

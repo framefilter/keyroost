@@ -194,8 +194,8 @@ pub mod piv_import;
 pub use piv::{
     random_chuid_guid, random_management_key, self_test_wanted_pin, CertCompression, CertImport,
     CertUnreadable, CurrentMgmtAuth, FactoryResetOutcome, FactoryResetPlan, PinProtectMaintenance,
-    PivResetPreview, PivSession, PivSessionState, PivSlotDetail, PivSlotStatus, PivStatus,
-    PivStatusDetailed, SlotKeyPresence,
+    PivResetPreview, PivRetiredSlots, PivSession, PivSessionState, PivSlotDetail, PivSlotStatus,
+    PivStatus, PivStatusDetailed, SlotKeyPresence,
 };
 
 /// Fuzzing-only entry points for the compressed-certificate reader. Not
@@ -259,6 +259,9 @@ pub enum TransportError {
     PcscUnavailable(pcsc::Error),
     /// No connected reader matches the Molto2 name hint.
     NoMolto2Reader,
+    /// A read that connects to a reader of its own was asked for a Molto2
+    /// reader, which is read only through its own [`Session`].
+    Molto2ReaderRefused,
     /// Underlying PC/SC error during transmit / connect.
     Pcsc(pcsc::Error),
     /// Device returned a non-success status word.
@@ -635,6 +638,10 @@ impl fmt::Display for TransportError {
                     "no Token2 Molto2 reader found. Is the device plugged in?"
                 )
             }
+            TransportError::Molto2ReaderRefused => write!(
+                f,
+                "a Molto2 is read only through its own session, so this read leaves its reader alone"
+            ),
             TransportError::Pcsc(e) => write!(f, "PC/SC error: {}", e),
             TransportError::Apdu { label, sw1, sw2 } => {
                 write!(f, "device rejected {}: SW={:02X}{:02X}", label, sw1, sw2)?;
@@ -1200,6 +1207,12 @@ impl Session {
         })
     }
 
+    /// The card's ATR, from this session's open connection. Sends nothing;
+    /// `None` when the status can't be read.
+    pub fn atr(&self) -> Option<Vec<u8>> {
+        self.card.status2_owned().ok().map(|s| s.atr().to_vec())
+    }
+
     /// List the names of all connected PC/SC readers, Molto2 or not. Useful for diagnostics.
     pub fn list_readers() -> Result<Vec<String>, TransportError> {
         let ctx = crate::establish_context().map_err(TransportError::PcscUnavailable)?;
@@ -1516,13 +1529,54 @@ pub fn reader_usb_devices() -> Result<Vec<Option<UsbDeviceKey>>, TransportError>
             if cfg!(windows) || keyroost_proto::is_molto2_reader(&name.to_string_lossy()) {
                 return tree_key;
             }
-            let card = crate::connect_shared(&ctx, name.as_c_str()).ok()?;
-            let key = read_channel_id(&card);
-            // Release without resetting (pcsc's `Drop` would reset the card).
-            let _ = card.disconnect(pcsc::Disposition::LeaveCard);
-            key
+            reader_channel_key(&ctx, &name)
         })
         .collect())
+}
+
+/// [`reader_usb_devices`] for the one reader named `reader`. Sends no APDU.
+/// `None` for a Molto2 reader (never connected for this), and for a reader
+/// that can't be told or connected.
+pub fn reader_usb_device(reader: &str) -> Option<UsbDeviceKey> {
+    if keyroost_proto::is_molto2_reader(reader) {
+        return None;
+    }
+    let ctx = crate::establish_context().ok()?;
+    let name = std::ffi::CString::new(reader).ok()?;
+    if cfg!(windows) {
+        return reader_devtree_keys(std::slice::from_ref(&name))
+            .pop()
+            .and_then(|(key, _)| key);
+    }
+    reader_channel_key(&ctx, &name)
+}
+
+/// Connect `name` shared, read its `CHANNEL_ID` and release it with
+/// `LeaveCard` (pcsc's `Drop` would reset the card). Sends no APDU.
+fn reader_channel_key(ctx: &Context, name: &std::ffi::CStr) -> Option<UsbDeviceKey> {
+    let card = crate::connect_shared(ctx, name).ok()?;
+    let key = read_channel_id(&card);
+    let _ = card.disconnect(pcsc::Disposition::LeaveCard);
+    key
+}
+
+/// The ATR of the card in `reader`. Sends no APDU: the reader is connected
+/// shared, its status read, and the connection released with `LeaveCard`.
+/// A Molto2 reader is refused ([`TransportError::Molto2ReaderRefused`]): a
+/// Molto2 is read only through its own [`Session`] ([`Session::atr`]), so it
+/// is never connected twice.
+pub fn reader_atr(reader: &str) -> Result<Vec<u8>, TransportError> {
+    if keyroost_proto::is_molto2_reader(reader) {
+        return Err(TransportError::Molto2ReaderRefused);
+    }
+    let ctx = crate::establish_context().map_err(TransportError::PcscUnavailable)?;
+    let name = std::ffi::CString::new(reader)
+        .map_err(|_| TransportError::MalformedResponse("reader name contained NUL"))?;
+    let card = crate::connect_shared(&ctx, &name)?;
+    let atr = card.status2_owned().map(|s| s.atr().to_vec());
+    // Release without resetting (pcsc's `Drop` would reset the card).
+    let _ = card.disconnect(pcsc::Disposition::LeaveCard);
+    Ok(atr?)
 }
 
 /// One PC/SC reader, probed in a single connection: which applets it answers,
@@ -3190,6 +3244,26 @@ mod ct_eq_tests {
         }
         assert!(!ct_eq(&a, &a[..31]));
         assert!(!ct_eq(b"", b"x"));
+    }
+}
+
+#[cfg(test)]
+mod molto2_one_connection_tests {
+    // A Molto2 is refused before any PC/SC context is made, so these never
+    // reach a reader.
+    const MOLTO2: &str = "Token2 Molto2 (TEST0000) 00 00";
+
+    #[test]
+    fn reader_atr_refuses_a_molto2() {
+        assert!(matches!(
+            super::reader_atr(MOLTO2),
+            Err(super::TransportError::Molto2ReaderRefused)
+        ));
+    }
+
+    #[test]
+    fn reader_usb_device_leaves_a_molto2_alone() {
+        assert!(super::reader_usb_device(MOLTO2).is_none());
     }
 }
 
