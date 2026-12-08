@@ -24058,7 +24058,7 @@ impl App {
                                 .color(p.err),
                         );
                         ui.add_space(6.0);
-                        app.help_dot(ui, p, "reset");
+                        app.help_dot(ui, p, "fido-reset");
                     },
                     |_, ui| {
                         if theme::button(ui, p, BtnKind::Danger, "Reset FIDO2\u{2026}").clicked() {
@@ -41665,7 +41665,7 @@ mod tests {
             }
         }
         // The topics added for the danger cards and the policy card.
-        for topic in ["oath-reset", "factory-reset", "policy"] {
+        for topic in ["fido-reset", "oath-reset", "factory-reset", "policy"] {
             assert!(crate::ui::help::help(topic).is_some(), "{topic}");
         }
         assert!(seen > 20, "{seen}");

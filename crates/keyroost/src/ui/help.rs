@@ -24,7 +24,7 @@ pub struct Help {
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
 ///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
-///   molto, custkey, reset, oath-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
+///   molto, custkey, reset, fido-reset, oath-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
 ///   piv-retired, vault
 pub fn help(topic: &str) -> Option<&'static Help> {
@@ -180,8 +180,13 @@ pub fn help(topic: &str) -> Option<&'static Help> {
             slug: "/molto2#customer-key",
         },
         "reset" => &Help {
-            title: "Resetting a key",
-            body: "A factory reset wipes every credential and PIN on the applet. It cannot be undone — keyroost asks you to type a confirmation and touch the key first.",
+            title: "Resetting an applet",
+            body: "A reset wipes every credential and PIN on the applet. It cannot be undone, so keyroost asks you to type a confirmation first.",
+            slug: "/reset",
+        },
+        "fido-reset" => &Help {
+            title: "Resetting FIDO2",
+            body: "Wipes every passkey and the PIN on this key's FIDO2 side; its other applets are not touched, and it cannot be undone. keyroost asks you to type a confirmation, then a USB key is unplugged, plugged back in and touched within a few seconds, while a card on a reader is reset in place.",
             slug: "/reset",
         },
         "oath-reset" => &Help {
