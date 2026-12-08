@@ -474,15 +474,12 @@ pub fn render_key(f: &KeyFacts) -> String {
     push_part(&mut out, k, "OpenPGP", f.openpgp.as_ref(), openpgp_rows);
     push_part(&mut out, k, "PIV", f.piv.as_ref(), piv_rows);
     if f.token2_otp {
+        // No read of its own: the scan's SELECT already answered.
         let mut r = Rows::default();
         r.add("Applet", "answers");
-        push_part(
-            &mut out,
-            k,
-            "Token2 OTP",
-            Some(&PartOutcome::Done(())),
-            |_| r,
-        );
+        out.push(String::new());
+        out.push("Token2 OTP".to_string());
+        out.extend(r.lines(k));
     }
     push_part(
         &mut out,
@@ -820,7 +817,90 @@ mod tests {
     #[test]
     fn cose_names() {
         assert_eq!(cose_algorithm_name(-7), "ES256");
+        assert_eq!(cose_algorithm_name(-47), "ES256K");
+        assert_eq!(cose_algorithm_name(-48), "ML-DSA-44");
+        assert_eq!(cose_algorithm_name(-49), "ML-DSA-65");
+        assert_eq!(cose_algorithm_name(-50), "ML-DSA-87");
         assert_eq!(cose_algorithm_name(-257), "RS256");
+        // An unregistered ID stays unnamed.
         assert_eq!(cose_algorithm_name(-54), "unknown");
+    }
+
+    #[test]
+    fn part_outcome_debug_never_shows_the_failure_text() {
+        let failed = PartOutcome::<u8>::Failed("reader Key (SEED20220712345) 00".into());
+        let shown = format!("{failed:?}");
+        assert!(!shown.contains("SEED20220712345"), "{shown}");
+        assert_eq!(shown, "Failed(..)");
+        assert_eq!(format!("{:?}", PartOutcome::Done(7u8)), "Done(7)");
+    }
+
+    /// The block after `heading`: its lines up to the next blank line.
+    fn block<'a>(text: &'a str, heading: &str) -> Vec<&'a str> {
+        text.split("\n\n")
+            .find_map(|b| {
+                let mut lines = b.lines();
+                (lines.next() == Some(heading)).then(|| lines.collect())
+            })
+            .unwrap_or_else(|| panic!("no {heading} block:\n{text}"))
+    }
+
+    #[test]
+    fn every_block_renders_its_heading_and_rows() {
+        let mut f = base();
+        f.usb = UsbFacts {
+            fido_hid: true,
+            keyboard_hid: None,
+            ..Default::default()
+        };
+        f.atr = Some(PartOutcome::Done(vec![0x3B, 0x8F, 0x01]));
+        f.token2_otp = true;
+        f.feitian_otp = Some(PartOutcome::Done(FeitianOtpFacts {
+            version: Some((1, 2, 3)),
+        }));
+        f.yubikey_otp = Some(PartOutcome::Done(YubiKeyOtpFacts { serial_read: true }));
+        f.oath = Some(PartOutcome::Done(OathFacts {
+            version: Some((5, 7, 1)),
+            password_set: false,
+        }));
+        f.canokey = Some(PartOutcome::Done(CanoKeyFacts { firmware: None }));
+        f.prog = Some(PartOutcome::Done(ProgFacts {
+            model: Some("C301".into()),
+            serial: "1234567890".into(),
+            clock_drift_s: -3,
+        }));
+        let text = render_key(&f);
+        assert_eq!(row(&text, "ATR"), Some("3B 8F 01"));
+        assert_eq!(row(&text, "Interfaces"), Some("FIDO HID, keyboard HID?"));
+        assert_eq!(block(&text, "Token2 OTP"), ["Applet: answers"]);
+        assert_eq!(block(&text, "Feitian OTP"), ["Version: 1.2.3"]);
+        assert_eq!(block(&text, "YubiKey OTP"), ["Serial read: yes"]);
+        assert_eq!(
+            block(&text, "OATH"),
+            ["Version:  5.7.1", "Password: not set"]
+        );
+        assert_eq!(block(&text, "CanoKey"), ["Firmware: (unavailable)"]);
+        assert_eq!(
+            block(&text, "Programmable token"),
+            [
+                "Model:       C301",
+                "Serial:      10 digits, ends …7890",
+                "Clock drift: -3 s",
+            ]
+        );
+
+        f.atr = Some(PartOutcome::Done(Vec::new()));
+        f.usb = UsbFacts {
+            keyboard_hid: Some(false),
+            ..Default::default()
+        };
+        let text = render_key(&f);
+        assert_eq!(row(&text, "ATR"), Some("(none)"));
+        assert_eq!(row(&text, "Interfaces"), Some("(none)"));
+        f.atr = Some(PartOutcome::Failed("card removed".into()));
+        assert_eq!(
+            row(&render_key(&f), "ATR"),
+            Some("(unavailable: card removed)")
+        );
     }
 }

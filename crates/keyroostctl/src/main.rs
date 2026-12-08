@@ -30857,22 +30857,6 @@ mod fido_reset_touch {
     }
 }
 
-#[cfg(test)]
-mod cose_names {
-    use super::cose_algorithm_name;
-
-    #[test]
-    fn the_registered_post_quantum_and_k256_algorithms_are_named() {
-        assert_eq!(cose_algorithm_name(-7), "ES256");
-        assert_eq!(cose_algorithm_name(-47), "ES256K");
-        assert_eq!(cose_algorithm_name(-48), "ML-DSA-44");
-        assert_eq!(cose_algorithm_name(-49), "ML-DSA-65");
-        assert_eq!(cose_algorithm_name(-50), "ML-DSA-87");
-        // An unregistered ID stays unnamed.
-        assert_eq!(cose_algorithm_name(-54), "unknown");
-    }
-}
-
 /// Randomized coverage (proptest, dev-only) for the pure device-selection and
 /// terminal-sanitizing helpers — the CLI's fail-closed / output-hygiene
 /// decisions, unreachable by the libfuzzer workspace because they live in a

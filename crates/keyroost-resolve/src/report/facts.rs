@@ -5,15 +5,18 @@
 //! computer, no account or credential names, no certificate subjects, no
 //! OpenPGP name, URL, fingerprints or AID hex, no CHUID contents, no slot
 //! titles. A full serial is held only where the renderer shortens it, and
-//! no struct that can hold one (a serial field, a reader name, a USB product
-//! string) derives `Debug`.
+//! nothing that can hold one (a serial field, a reader name, a USB product
+//! string, a failure text) shows it through `Debug`: those structs don't
+//! derive it, and [`PartOutcome`]'s elides the failure text.
 
 use std::time::Duration;
 
 use super::redact::{KnownSerials, SerialPart};
 
 /// How one part of the report went: read, failed, timed out or not tried.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its `Debug` elides the failure text, which can quote a reader name with
+/// a full serial in it.
+#[derive(Clone, PartialEq, Eq)]
 pub enum PartOutcome<T> {
     Done(T),
     /// The read failed; the text says why.
@@ -22,6 +25,17 @@ pub enum PartOutcome<T> {
     TimedOut(Duration),
     /// The part was not tried; the text says why.
     Skipped(&'static str),
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for PartOutcome<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PartOutcome::Done(t) => f.debug_tuple("Done").field(t).finish(),
+            PartOutcome::Failed(_) => f.write_str("Failed(..)"),
+            PartOutcome::TimedOut(d) => f.debug_tuple("TimedOut").field(d).finish(),
+            PartOutcome::Skipped(why) => f.debug_tuple("Skipped").field(why).finish(),
+        }
+    }
 }
 
 /// The key's USB side, as enumeration sees it. Reading it sends nothing.
