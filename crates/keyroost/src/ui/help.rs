@@ -186,17 +186,17 @@ pub fn help(topic: &str) -> Option<&'static Help> {
         },
         "fido-reset" => &Help {
             title: "Resetting FIDO2",
-            body: "Wipes every passkey and the PIN on this key's FIDO2 side; its other applets are not touched, and it cannot be undone. keyroost asks you to type a confirmation, then a USB key is unplugged, plugged back in and touched within a few seconds, while a card on a reader is reset in place.",
+            body: "Wipes every passkey and the PIN on this key's FIDO2 side; its other applets are not touched, and it cannot be undone. After you type a confirmation you unplug and replug a USB key, because a key only accepts a reset within about 10 seconds of plug-in, then touch it (some keys want the touch held); most cards on a reader are reset in place instead.",
             slug: "/reset",
         },
         "oath-reset" => &Help {
             title: "Resetting the authenticator",
-            body: "Removes every stored TOTP/HOTP account and clears the applet password; the key's other applets are not touched. It needs no password to run, which makes it the way back from a forgotten one, and it cannot be undone.",
+            body: "Removes every stored TOTP/HOTP account and clears the applet password; the key's other applets are not touched, and it cannot be undone. It needs no password, which makes it the way back from a forgotten one; a Nitrokey 3 also asks for a touch, and a CanoKey resets it through its Admin applet and asks for its Admin PIN.",
             slug: "/reset",
         },
         "factory-reset" => &Help {
             title: "Factory reset",
-            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped, including a name stored on the key. It cannot be undone, and each applet reports its own outcome.",
+            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped. It cannot be undone, and each applet reports its own outcome.",
             slug: "/reset#whole-key",
         },
         "policy" => &Help {

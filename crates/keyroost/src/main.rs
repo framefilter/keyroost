@@ -31480,6 +31480,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(26, 4))
             .show(ui, |ui| {
                 theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.label(egui::RichText::new("Program a slot").font(theme::f_sb(14.5)).color(p.txt));
                     ui.add_space(4.0);
                     ui.label(
@@ -41644,7 +41645,10 @@ mod tests {
     }
 
     /// Every "?" the panes draw opens a help text: a topic id with no entry
-    /// would show nothing when clicked.
+    /// would show nothing when clicked. Covers the two call shapes that name
+    /// a topic as a string literal, `help_dot(ui, p, <topic>)` and
+    /// `on_help_dot(ui, &r, <topic>)` (the latter after `pane_head`), in
+    /// main.rs and the pane modules.
     #[test]
     fn every_help_dot_has_a_help_text() {
         let sources = [
@@ -41663,10 +41667,6 @@ mod tests {
                     seen += 1;
                 }
             }
-        }
-        // The topics added for the danger cards and the policy card.
-        for topic in ["fido-reset", "oath-reset", "factory-reset", "policy"] {
-            assert!(crate::ui::help::help(topic).is_some(), "{topic}");
         }
         assert!(seen > 20, "{seen}");
     }
