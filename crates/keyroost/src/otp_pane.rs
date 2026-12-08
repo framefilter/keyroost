@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use keyroost_transport::{OtpTransportError, Token2OtpSession};
 
+use crate::code_window::CodeWindow;
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{wipe, App, Severity, TypedSecrets};
 
@@ -133,6 +134,21 @@ pub struct OtpRow {
 }
 
 impl OtpRow {
+    /// Whether this is a TOTP entry (the rest are HOTP).
+    pub(crate) fn is_totp(&self) -> bool {
+        self.type_str.eq_ignore_ascii_case("TOTP")
+    }
+
+    /// The TOTP period in seconds: the entry's own time-step, 30 when the
+    /// record says 0.
+    pub(crate) fn period_secs(&self) -> u64 {
+        if self.period == 0 {
+            30
+        } else {
+            u64::from(self.period)
+        }
+    }
+
     /// Display label `app:account`, or just `account` when the app name is empty.
     fn label(&self) -> String {
         if self.app_name.is_empty() {
@@ -140,6 +156,29 @@ impl OtpRow {
         } else {
             format!("{}:{}", self.app_name, self.account_name)
         }
+    }
+}
+
+/// A code read on request for a touch-required entry.
+pub struct OtpTouchCode {
+    pub code: String,
+    /// For a TOTP code: the time window it was computed for. It shows, and
+    /// counts down, until that ends, refreshes of the list included. `None`
+    /// for an HOTP code, which has no window.
+    pub window: Option<CodeWindow>,
+}
+
+impl OtpTouchCode {
+    /// Whether the code still shows at `now`.
+    pub(crate) fn shown_at(&self, now: u64) -> bool {
+        self.window.is_none_or(|w| w.shown_at(now))
+    }
+}
+
+// A code dropped from the map (expired, replaced, or with the pane) is wiped.
+impl Drop for OtpTouchCode {
+    fn drop(&mut self) {
+        wipe(&mut self.code);
     }
 }
 
@@ -431,10 +470,11 @@ pub struct OtpState {
     /// Pending keyboard-HID toggle confirmation: the target state and the typed
     /// confirmation phrase. `Some` while the confirm dialog is open.
     pub kbd_confirm: Option<KbdToggle>,
-    /// Codes read on-demand for touch-required TOTP entries, keyed by
-    /// `(app_name, account_name)`. Populated when the user presses "Read code" and
-    /// touches the key; shown in place of "touch to view" until the list reloads.
-    pub touch_codes: std::collections::HashMap<(String, String), String>,
+    /// Codes read on-demand for touch-required entries, keyed by
+    /// `(app_name, account_name)`. Populated when the user presses "Read code"
+    /// and touches the key. A TOTP code shows until its time window ends,
+    /// across list reloads; an HOTP code until the list reloads.
+    pub touch_codes: std::collections::HashMap<(String, String), OtpTouchCode>,
     /// Cached button-HOTP slot status from the device config: whether a seed is
     /// configured, and the current send-Enter / long-touch / numpad settings.
     /// `None` until read. Drives the "seed configured" indicator and the
@@ -462,6 +502,37 @@ impl Drop for OtpState {
     /// `String` because egui edits it in place, so it needs this.
     fn drop(&mut self) {
         self.wipe_typed();
+    }
+}
+
+impl OtpState {
+    /// Whether a TOTP code is showing: its countdown, and its removal when
+    /// its window ends, need a repaint.
+    pub(crate) fn shows_totp_code(&self) -> bool {
+        self.rows.iter().any(|r| r.is_totp() && r.code.is_some())
+            || self.touch_codes.values().any(|c| c.window.is_some())
+    }
+
+    /// Drop (wiping) the touch codes whose window has ended at `now`.
+    pub(crate) fn expire_touch_codes(&mut self, now: u64) {
+        self.touch_codes.retain(|_, c| c.shown_at(now));
+    }
+
+    /// After the list was read again at `now`: keep each touch TOTP code
+    /// still in its window whose entry is still listed as one, and drop
+    /// (wiping) the rest. An HOTP code goes with the reload, as before.
+    fn keep_touch_codes(&mut self, now: u64) {
+        let rows = &self.rows;
+        self.touch_codes.retain(|(app, account), c| {
+            c.window.is_some()
+                && c.shown_at(now)
+                && rows.iter().any(|r| {
+                    r.button_required
+                        && r.is_totp()
+                        && &r.app_name == app
+                        && &r.account_name == account
+                })
+        });
     }
 }
 
@@ -809,9 +880,9 @@ impl App {
                         app.otp.totp_supported = load.totp_supported;
                         app.otp.iface = load.iface;
                         app.otp.button_hotp_status = load.button_hotp_status;
-                        // Codes read on touch are tied to the old time-window;
-                        // drop them so the freshly-loaded list governs display.
-                        app.otp.touch_codes.clear();
+                        // A code read on touch stays for its own time window;
+                        // the rest go with the old list.
+                        app.otp.keep_touch_codes(unix_now());
                         app.otp.error = None;
                         // A successful read means either the key isn't protected
                         // or the stored PIN worked — leave the prompt state off.
@@ -1449,7 +1520,8 @@ impl App {
     }
 
     /// the button-prompt). The returned code is stashed in `touch_codes` and
-    /// shown in place of "touch to view" until the next list reload.
+    /// shown in place of "Read code": a TOTP code until its time window ends,
+    /// an HOTP code until the next list reload.
     pub(crate) fn read_touch_otp_entry(&mut self, app_name: String, account_name: String) {
         self.otp.error = None;
         let target = match self.otp_target() {
@@ -1459,6 +1531,17 @@ impl App {
                 return;
             }
         };
+        // A TOTP code is read a few seconds ahead, as the Authenticator tab
+        // reads a touch code (the read sends the key the time to compute the
+        // code for), so it doesn't run out right after the touch. `None` for
+        // HOTP.
+        let totp_period = self
+            .otp
+            .rows
+            .iter()
+            .find(|r| r.app_name == app_name && r.account_name == account_name)
+            .filter(|r| r.is_totp())
+            .map(OtpRow::period_secs);
         let for_device = self.selected_device.clone();
         let key = (app_name.clone(), account_name.clone());
         // A protected key answers a code read only on the connection that
@@ -1467,16 +1550,23 @@ impl App {
         // dropped in the worker thread.
         let pin: Option<zeroize::Zeroizing<String>> = self.otp.pin.clone();
         self.spawn_job("Reading code \u{2014} touch your key\u{2026}", move || {
-            let result = (|| -> Result<Option<String>, OtpTransportError> {
+            let result = (|| -> Result<Option<OtpTouchCode>, OtpTransportError> {
                 let mut session = target.open()?;
                 let now = unix_now();
+                let (at, window) = match totp_period {
+                    Some(period) => {
+                        let (at, window) = CodeWindow::touch_read(now, period);
+                        (at, Some(window))
+                    }
+                    None => (now, None),
+                };
                 let entry = session.read_entry_pinned(
-                    now,
+                    at,
                     &app_name,
                     &account_name,
                     pin.as_ref().map(|p| p.as_str()),
                 )?;
-                Ok(entry.code)
+                Ok(entry.code.map(|code| OtpTouchCode { code, window }))
             })();
             Box::new(move |app: &mut App| {
                 if app.selected_device != for_device {
@@ -1591,6 +1681,8 @@ impl App {
             self.otp_tried = true;
             self.load_otp_entries();
         }
+        let now = unix_now();
+        self.otp.expire_touch_codes(now);
 
         // Same header as the Authenticator tab: title and help dot, then
         // "+ Add entry", "Import file…" and the "…" menu. When the row runs
@@ -1999,9 +2091,9 @@ impl App {
         let mut read_touch: Option<(String, String)> = None;
         // Which row shows the check after a copy, as the Authenticator rows do.
         let copied = self.copied.as_ref().map(|(k, _)| k.clone());
-        // Snapshot on-demand-read codes so the row loop (which borrows
-        // `self.otp.rows`) can look them up without also borrowing `self.otp`.
-        let touch_codes = self.otp.touch_codes.clone();
+        let touch_codes = &self.otp.touch_codes;
+        let mut wait_help: Option<egui::Response> = None;
+        let wait_help_open = self.help_open == Some(crate::CODE_WAIT_HELP);
         theme::card_frame(p).show(ui, |ui| {
             let n = self.otp.rows.len();
             for (i, row) in self.otp.rows.iter().enumerate() {
@@ -2031,39 +2123,41 @@ impl App {
                         let rkey = (row.app_name.clone(), row.account_name.clone());
                         let copy_key = otp_copy_key(row);
                         let is_copied = copied.as_ref().is_some_and(|k| k == &copy_key);
-                        // A code read now, or one read on touch earlier this
-                        // session (the key gives no countdown for those).
+                        // A code the listing read, for the current window, or
+                        // one read on touch, for the window it was read for.
+                        // TOTP codes count down on the entry's own time-step
+                        // (30 or 60s, etc.; 30 if the record reported 0);
+                        // HOTP codes are counter-based and have no window.
                         let shown = row
                             .code
                             .as_ref()
-                            .map(|c| (c, true))
-                            .or_else(|| touch_codes.get(&rkey).map(|c| (c, false)));
+                            .map(|c| {
+                                let window =
+                                    row.is_totp().then(|| CodeWindow::listed(row.period_secs()));
+                                (c, window)
+                            })
+                            .or_else(|| {
+                                touch_codes
+                                    .get(&rkey)
+                                    .filter(|c| c.shown_at(now))
+                                    .map(|c| (&c.code, c.window))
+                            });
                         match shown {
-                            Some((code, live)) => {
-                                // TOTP codes are time-based: show the live
-                                // countdown, on the entry's own time-step (30
-                                // or 60s, etc.; 30 if the record reported 0).
-                                // HOTP codes are counter-based and have no
-                                // window.
-                                let is_totp = row.type_str.eq_ignore_ascii_case("TOTP");
-                                let period = if row.period == 0 {
-                                    30
-                                } else {
-                                    row.period as u64
-                                };
-                                let totp = (live && is_totp).then(|| theme::totp_window(period));
-                                let code_color =
-                                    crate::code_row_color(p, totp.map(|(secs, _)| secs));
+                            Some((code, window)) => {
+                                let countdown = window.map(|w| crate::totp_countdown(p, now, &w));
+                                let code_color = countdown
+                                    .as_ref()
+                                    .map_or_else(|| crate::code_row_color(p, None), |c| c.color);
                                 crate::code_row_code(ui, code, code_color);
                                 ui.add_space(crate::CODE_ROW_CODE_GAP);
-                                if let Some((secs, pct)) = totp {
-                                    crate::code_row_countdown(
+                                if let Some(c) = &countdown {
+                                    let dot = crate::code_row_totp_countdown(
                                         ui,
                                         p,
-                                        &format!("{secs}s"),
-                                        pct,
-                                        code_color,
+                                        c,
+                                        Some(wait_help_open),
                                     );
+                                    crate::keep_wait_help(&mut wait_help, dot);
                                 }
                                 ui.add_space(crate::CODE_ROW_COPY_GAP);
                                 if crate::code_row_copy(ui, p, is_copied) {
@@ -2131,6 +2225,9 @@ impl App {
         }
         if let Some((a, acct)) = delete {
             self.otp.confirm_delete = Some((a, acct));
+        }
+        if let Some(r) = &wait_help {
+            self.on_help_dot(ui, r, crate::CODE_WAIT_HELP);
         }
         if let Some((a, acct)) = read_touch {
             self.read_touch_otp_entry(a, acct);
@@ -2562,6 +2659,114 @@ fn otp_algo_str(a: keyroost_token2otp::Algorithm) -> &'static str {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    /// The start of a 30 s window, for the fake clock below.
+    const START: u64 = 33_334 * 30;
+
+    fn entry(account: &str, type_str: &'static str, touch: bool, period: u16) -> OtpRow {
+        OtpRow {
+            app_name: "Example".into(),
+            account_name: account.into(),
+            type_str,
+            algo_str: "SHA1",
+            button_required: touch,
+            code: None,
+            period,
+        }
+    }
+
+    fn key(account: &str) -> (String, String) {
+        ("Example".into(), account.into())
+    }
+
+    /// The code a touch read at `now` stores for `row`, as
+    /// `read_touch_otp_entry` builds it.
+    fn touch_code(row: &OtpRow, now: u64) -> OtpTouchCode {
+        OtpTouchCode {
+            code: "123456".into(),
+            window: row
+                .is_totp()
+                .then(|| CodeWindow::touch_read(now, row.period_secs()).1),
+        }
+    }
+
+    /// On-device OTP tab: a touch TOTP code read at t counts down
+    /// `period - t % period` seconds and is gone at the end of its window,
+    /// with nothing but the clock moving. Read late in a window, it is the
+    /// next window's code and says wait until that one begins. A record whose
+    /// period reads 0 runs on 30 s.
+    #[test]
+    fn otp_touch_code_expires_at_its_window_end_and_waits_when_read_ahead() {
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let countdown = |c: &OtpTouchCode, now| crate::totp_countdown(&p, now, &c.window.unwrap());
+        let row = entry("alice", "TOTP", true, 0);
+        assert_eq!(row.period_secs(), 30);
+        let mut state = OtpState::default();
+        for t in [START, START + 5, START + 19] {
+            let code = touch_code(&row, t);
+            assert_eq!(countdown(&code, t).text, format!("{}s", 30 - t % 30));
+            state.touch_codes.insert(key("alice"), code);
+        }
+        assert!(state.shows_totp_code(), "it keeps the repaints coming");
+        state.expire_touch_codes(START + 29);
+        assert!(state.touch_codes[&key("alice")].shown_at(START + 29));
+        state.expire_touch_codes(START + 30);
+        assert!(state.touch_codes.is_empty(), "back to Read code");
+        assert!(!state.shows_totp_code());
+
+        let code = touch_code(&row, START + 25);
+        let c = countdown(&code, START + 25);
+        assert_eq!((c.text.as_str(), c.waiting), ("wait 5s", true));
+        state.touch_codes.insert(key("alice"), code);
+        state.expire_touch_codes(START + 59);
+        assert_eq!(state.touch_codes.len(), 1);
+        state.expire_touch_codes(START + 60);
+        assert!(state.touch_codes.is_empty());
+
+        // A 60 s entry read at :05 of its window: 55 s.
+        let code = touch_code(&entry("bob", "TOTP", true, 60), 33_334 * 60 + 5);
+        assert_eq!(countdown(&code, 33_334 * 60 + 5).text, "55s");
+    }
+
+    /// A reload keeps a touch TOTP code until its window ends, but only for
+    /// an entry still listed as one; an HOTP code goes with the reload, as
+    /// it always did, and never expires on its own.
+    #[test]
+    fn a_reload_keeps_touch_totp_codes_in_their_window_and_drops_hotp_codes() {
+        let totp = entry("alice", "TOTP", true, 30);
+        let hotp = entry("carol", "HOTP", true, 0);
+        let fill = |state: &mut OtpState| {
+            state
+                .touch_codes
+                .insert(key("alice"), touch_code(&totp, START + 5));
+            state
+                .touch_codes
+                .insert(key("carol"), touch_code(&hotp, START + 5));
+            state
+                .touch_codes
+                .insert(key("gone"), touch_code(&totp, START + 5));
+        };
+        let mut state = OtpState::default();
+        state.rows = vec![
+            entry("alice", "TOTP", true, 30),
+            entry("carol", "HOTP", true, 0),
+        ];
+        fill(&mut state);
+        assert_eq!(state.touch_codes[&key("carol")].window, None);
+        state.expire_touch_codes(u64::MAX - 1);
+        assert!(
+            state.touch_codes.contains_key(&key("carol")),
+            "an HOTP code has no window"
+        );
+
+        fill(&mut state);
+        state.keep_touch_codes(START + 29);
+        let mut kept: Vec<_> = state.touch_codes.keys().cloned().collect();
+        kept.sort();
+        assert_eq!(kept, [key("alice")]);
+        state.keep_touch_codes(START + 30);
+        assert!(state.touch_codes.is_empty());
+    }
 
     /// A config block of `len` bytes whose capability byte (9) is `ext`.
     fn config_block(len: usize, ext: u8) -> keyroost_token2otp::DeviceInfo {

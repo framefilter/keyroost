@@ -803,18 +803,6 @@ pub fn ring(ui: &mut egui::Ui, pct: f32, size: f32, color: Color32, track: Color
     p.add(egui::Shape::line(pts, Stroke::new(2.5, color)));
 }
 
-/// Remaining seconds + fraction for a TOTP window. Use:
-///   let (secs, pct) = totp_window(30);
-///   ring(ui, pct, 20.0, code_color, p.line);
-pub fn totp_window(period: u64) -> (u64, f32) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let rem = period - (now % period);
-    (rem, rem as f32 / period as f32)
-}
-
 // --- UI scale ("Text size") --------------------------------------------------
 //
 // egui's global zoom factor scales the whole UI uniformly — fonts AND painted
