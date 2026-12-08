@@ -771,43 +771,47 @@ impl App {
         }
         self.ftotp_expire_codes();
 
-        // The button moves to a line of its own under the title when the
-        // window is too narrow for both.
-        self.adaptive_row(
+        // Same header as the Authenticator tab: when the row runs short,
+        // "Import file…" moves into a "…" menu, so the row stays one line and
+        // the applet line below stays under the title.
+        let (dot, chosen) = crate::pane_head(
             ui,
-            |app, ui| {
-                ui.label(
-                    egui::RichText::new("Feitian OTP")
-                        .font(theme::f_sb(14.5))
-                        .color(p.txt),
-                );
-                ui.add_space(6.0);
-                app.help_dot(ui, p, "feitian");
-            },
-            |app, ui| {
-                if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked() {
-                    if let Some(id) = app.selected_device.clone() {
-                        app.import_pick_file(crate::import_flow::Origin::View(
-                            crate::import_flow::DestKey {
-                                device: id,
-                                store: crate::import_flow::StoreKind::FeitianOtp,
-                            },
-                        ));
-                    }
-                }
-                ui.add_space(6.0);
-                if theme::button(ui, p, BtnKind::Primary, "+ Add account").clicked() {
-                    // FtotpAddDialog has a Drop impl (wipes the typed seed),
-                    // so `..Default` struct-update isn't allowed.
-                    let mut dlg = FtotpAddDialog::default();
-                    dlg.open = true;
-                    app.ftotp.add = dlg;
-                    // A reopened form starts masked, whatever a reveal
-                    // toggle was left at.
-                    app.secret_reveal.insert("ftotp-add-secret", false);
-                }
-            },
+            p,
+            "Feitian OTP",
+            self.help_open == Some("feitian"),
+            &[
+                crate::HeadButton::new("+ Add account", BtnKind::Primary),
+                crate::HeadButton::new("Import file\u{2026}", BtnKind::Default),
+            ],
+            "ftotp_more_menu",
+            None,
         );
+        if let Some(r) = dot {
+            self.on_help_dot(ui, &r, "feitian");
+        }
+        match chosen {
+            Some(0) => {
+                // FtotpAddDialog has a Drop impl (wipes the typed seed),
+                // so `..Default` struct-update isn't allowed.
+                let mut dlg = FtotpAddDialog::default();
+                dlg.open = true;
+                self.ftotp.add = dlg;
+                // A reopened form starts masked, whatever a reveal
+                // toggle was left at.
+                self.secret_reveal.insert("ftotp-add-secret", false);
+            }
+            Some(1) => {
+                if let Some(id) = self.selected_device.clone() {
+                    self.import_pick_file(crate::import_flow::Origin::View(
+                        crate::import_flow::DestKey {
+                            device: id,
+                            store: crate::import_flow::StoreKind::FeitianOtp,
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
         if let Some((a, b, c)) = self.ftotp.version {
             ui.label(
                 egui::RichText::new(format!("applet {a}.{b}.{c}"))
@@ -992,6 +996,7 @@ impl App {
         let mut confirm = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.colored_label(
                 p.err,
                 "Reset Feitian OTP? This wipes ALL its accounts and cannot be undone.",
@@ -1040,6 +1045,7 @@ impl App {
         let mut submit = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Add OTP account")
                     .font(theme::f_sb(13.5))
@@ -1162,6 +1168,7 @@ impl App {
         let mut confirm = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.colored_label(p.err, format!("Delete OTP account \"{label}\"?"));
             ui.add_space(4.0);
             ui.label(

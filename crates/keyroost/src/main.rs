@@ -3928,7 +3928,7 @@ fn factory_reset_report_summary(reports: &[keyroost_resolve::StepReport]) -> Str
 
 /// Fold the FIDO finale's outcome into the factory-reset report, replacing the
 /// row seeded when the card sweep handed off. A FIDO reset that isn't part of
-/// a factory-reset run (the standalone "Reset key" button) finds no FIDO row
+/// a factory-reset run (the standalone "Reset FIDO2" button) finds no FIDO row
 /// and leaves the report untouched.
 ///
 /// An already-answered FIDO row is replaced too, not just a pending one: the
@@ -3941,7 +3941,7 @@ fn factory_reset_report_summary(reports: &[keyroost_resolve::StepReport]) -> Str
 /// else takes [`resolve_pending_fido_reset_row`].
 ///
 /// Returns whether a row was actually found and replaced — `false` means this
-/// wasn't part of a factory-reset run at all (a standalone "Reset key"), which
+/// wasn't part of a factory-reset run at all (a standalone "Reset FIDO2"), which
 /// callers use to decide whether the finale is also worth a permanent
 /// activity-log line rather than just an Overview-pane update (see
 /// [`App::apply_factory_reset_sweep`]'s doc on why that permanent record
@@ -3968,7 +3968,7 @@ fn resolve_fido_reset_row(
 ///
 /// For callers that end a *dialog* rather than a wipe: cancelling the modal, or
 /// refusing to arm it. They can't know whether the dialog they just closed was
-/// the factory reset's finale or a standalone "Reset key" the user opened
+/// the factory reset's finale or a standalone "Reset FIDO2" the user opened
 /// afterwards — and the report survives both a tab switch and a replug, so a
 /// stale one is still on screen. Overwriting an answered row from here turns a
 /// finished "FIDO2 wiped" into "FIDO2 failed" the moment the user opens the
@@ -17272,6 +17272,10 @@ const HEAD_BUTTON_GAP: f32 = 6.0;
 /// edge, and the title ends in "…" only if even that is not enough. Returns
 /// the help dot's response and the index of the button chosen, inline or
 /// from the menu.
+///
+/// A pane with menu items of its own passes them as `menu`: the "…" menu
+/// then always shows, rightmost, with any folded buttons at its top and the
+/// pane's items under them.
 fn pane_head(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -17279,13 +17283,20 @@ fn pane_head(
     help_active: bool,
     buttons: &[HeadButton<'_>],
     menu_id: &str,
+    mut menu: Option<&mut dyn FnMut(&mut egui::Ui)>,
 ) -> (Option<egui::Response>, Option<usize>) {
     let font = theme::f_sb(14.5);
     let gap = HEAD_BUTTON_GAP + ui.spacing().item_spacing.x;
+    let menu_w = if menu.is_some() {
+        button_width(ui, "...") + gap
+    } else {
+        0.0
+    };
     let all_buttons: f32 = buttons
         .iter()
         .map(|b| button_width(ui, b.label) + gap)
-        .sum();
+        .sum::<f32>()
+        + menu_w;
     let full = text_width(ui, title, font.clone())
         + help_dot_room(ui)
         + ui.spacing().item_spacing.x
@@ -17312,7 +17323,7 @@ fn pane_head(
                     false
                 }
             };
-            if fold {
+            if fold || menu.is_some() {
                 let more =
                     theme::button(ui, p, BtnKind::Default, "...").on_hover_text("More actions");
                 egui::Popup::menu(&more)
@@ -17320,19 +17331,34 @@ fn pane_head(
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
                     .show(|ui| {
                         ui.set_min_width(160.0);
-                        for (i, b) in buttons.iter().enumerate().skip(1) {
-                            let item =
-                                ui.add_enabled(b.enabled, egui::Button::selectable(false, b.label));
-                            if item.clicked() {
-                                chosen = Some(i);
+                        if fold {
+                            for (i, b) in buttons.iter().enumerate().skip(1) {
+                                let item = ui.add_enabled(
+                                    b.enabled,
+                                    egui::Button::selectable(false, b.label),
+                                );
+                                if item.clicked() {
+                                    chosen = Some(i);
+                                }
                             }
                         }
+                        if let Some(menu) = menu.as_mut() {
+                            if fold {
+                                ui.separator();
+                            }
+                            menu(ui);
+                        }
                     });
+            }
+            if fold {
                 ui.add_space(HEAD_BUTTON_GAP);
                 if buttons.first().is_some_and(|b| pressed(ui, b)) {
                     chosen = Some(0);
                 }
             } else {
+                if menu.is_some() && !buttons.is_empty() {
+                    ui.add_space(HEAD_BUTTON_GAP);
+                }
                 for (i, b) in buttons.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(HEAD_BUTTON_GAP);
@@ -18541,7 +18567,7 @@ fn text_field(
     let resp = ui.horizontal(|ui| {
         fixed_label(
             ui,
-            [96.0, 22.0],
+            [TEXT_FIELD_LABEL_W, 22.0],
             egui::Label::new(
                 egui::RichText::new(label)
                     .font(theme::f_reg(13.0))
@@ -18558,6 +18584,69 @@ fn text_field(
     ui.add_space(4.0);
     resp.inner.changed()
 }
+
+/// A [`text_field`] with the buttons that act on it right after it, on one
+/// row in reading order. The field is `w` wide; with `fill` it takes the room
+/// the buttons leave, never less than `w`. When the row runs short the
+/// buttons wrap to the next line, left-aligned, in the same order. Returns
+/// whether the text changed and which button, if any, was clicked.
+#[allow(clippy::too_many_arguments)]
+fn field_with_buttons(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    buf: &mut String,
+    hint: &str,
+    w: f32,
+    fill: bool,
+    buttons: &[&str],
+) -> (bool, Option<usize>) {
+    let gap = ui.spacing().item_spacing.x;
+    let field_w = if fill {
+        let buttons_w: f32 = buttons.iter().map(|b| button_width(ui, b) + gap).sum();
+        // The field's frame margin and a little slack sit outside its
+        // desired width.
+        let frame = theme::TEXT_EDIT_MARGIN.sum().x + 4.0;
+        (ui.available_width() - TEXT_FIELD_LABEL_W - gap - frame - buttons_w).max(w)
+    } else {
+        w
+    };
+    let mut clicked = None;
+    let changed = ui
+        .horizontal_wrapped(|ui| {
+            fixed_label(
+                ui,
+                [TEXT_FIELD_LABEL_W, 22.0],
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .font(theme::f_reg(13.0))
+                        .color(p.txt2),
+                ),
+            );
+            let resp = ui.add(
+                egui::TextEdit::singleline(buf)
+                    .margin(theme::TEXT_EDIT_MARGIN)
+                    .hint_text(hint)
+                    .desired_width(field_w),
+            );
+            for (i, b) in buttons.iter().enumerate() {
+                if theme::button(ui, p, BtnKind::Default, b).clicked() {
+                    clicked = Some(i);
+                }
+            }
+            resp.changed()
+        })
+        .inner;
+    ui.add_space(4.0);
+    (changed, clicked)
+}
+
+/// The width of the OpenPGP card's text fields (Name, URL, and the floor of
+/// the import path field).
+const PGP_DETAIL_FIELD_W: f32 = 240.0;
+
+/// The label column of [`text_field`] and [`field_with_buttons`].
+const TEXT_FIELD_LABEL_W: f32 = 96.0;
 
 /// Width for the New CHUID dialog's GUID input (and, to keep the two fields
 /// visually aligned, its management-key input): the actually-rendered width
@@ -22962,28 +23051,33 @@ impl App {
                     theme::card_frame(p)
                         .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Factory reset")
-                                        .font(theme::f_sb(14.5))
-                                        .color(p.err),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if theme::button(
-                                            ui,
-                                            p,
-                                            BtnKind::Danger,
-                                            "Factory reset\u{2026}",
-                                        )
-                                        .clicked()
-                                        {
-                                            arm = true;
-                                        }
-                                    },
-                                );
-                            });
+                            // Same shape as the applet reset cards: title and
+                            // help dot, the red button flush right (or under
+                            // the title when the row runs short).
+                            self.adaptive_row(
+                                ui,
+                                |app, ui| {
+                                    ui.label(
+                                        egui::RichText::new("Factory reset")
+                                            .font(theme::f_sb(14.5))
+                                            .color(p.err),
+                                    );
+                                    ui.add_space(6.0);
+                                    app.help_dot(ui, p, "factory-reset");
+                                },
+                                |_, ui| {
+                                    if theme::button(
+                                        ui,
+                                        p,
+                                        BtnKind::Danger,
+                                        "Factory reset\u{2026}",
+                                    )
+                                    .clicked()
+                                    {
+                                        arm = true;
+                                    }
+                                },
+                            );
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Resets every applet keyroost can reset on this key \
@@ -23355,6 +23449,7 @@ impl App {
             // the PIN.
             let finger = self.finger_ready();
             theme::card_frame(p).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Unlock this key")
@@ -23372,7 +23467,7 @@ impl App {
                             .margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
                             .password(true)
-                            .hint_text("Enter PIN to unlock this key"),
+                            .hint_text("FIDO2 PIN"),
                     );
                     guard_secret_field(ui.ctx(), &resp);
                     let submit =
@@ -23436,11 +23531,15 @@ impl App {
             if !rows.is_empty() {
                 ui.add_space(14.0);
                 theme::card_frame(p).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("Security policy")
-                            .font(theme::f_sb(14.5))
-                            .color(p.txt),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Security policy")
+                                .font(theme::f_sb(14.5))
+                                .color(p.txt),
+                        );
+                        ui.add_space(6.0);
+                        self.help_dot(ui, p, "policy");
+                    });
                     ui.add_space(8.0);
 
                     let row = |ui: &mut egui::Ui, label: &str, value: String| {
@@ -23939,7 +24038,7 @@ impl App {
         ui.set_opacity(restore_opacity);
     }
 
-    /// The destructive "Reset this key" card (red stroke; arms the
+    /// The destructive "Reset FIDO2" card (red stroke; arms the
     /// typed-confirm ResetDialog, rendered app-level). Shown inside the
     /// Settings subview when unlocked, and standalone when the key can't be
     /// unlocked — authenticatorReset needs no PIN and is the recovery path
@@ -23954,7 +24053,7 @@ impl App {
                     ui,
                     |app, ui| {
                         ui.label(
-                            egui::RichText::new("Reset this key")
+                            egui::RichText::new("Reset FIDO2")
                                 .font(theme::f_sb(14.5))
                                 .color(p.err),
                         );
@@ -23962,7 +24061,7 @@ impl App {
                         app.help_dot(ui, p, "reset");
                     },
                     |_, ui| {
-                        if theme::button(ui, p, BtnKind::Danger, "Reset key\u{2026}").clicked() {
+                        if theme::button(ui, p, BtnKind::Danger, "Reset FIDO2\u{2026}").clicked() {
                             arm_reset = true;
                         }
                     },
@@ -28538,6 +28637,7 @@ impl App {
                 HeadButton::new("Import file\u{2026}", BtnKind::Default),
             ],
             "oath_more_menu",
+            None,
         );
         if let Some(r) = dot {
             self.on_help_dot(ui, &r, "oath");
@@ -28735,12 +28835,14 @@ impl App {
             .show(ui, |ui| {
                 self.adaptive_row(
                     ui,
-                    |_, ui| {
+                    |app, ui| {
                         ui.label(
                             egui::RichText::new("Reset applet")
                                 .font(theme::f_sb(14.5))
                                 .color(p.err),
                         );
+                        ui.add_space(6.0);
+                        app.help_dot(ui, p, "oath-reset");
                     },
                     |_, ui| {
                         if theme::button(ui, p, BtnKind::Danger, "Reset applet\u{2026}").clicked() {
@@ -28881,37 +28983,43 @@ impl App {
                     ui.add_space(6.0);
                     app.help_dot(ui, p, "pgp-card-details");
                 },
-                |_, ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Set name\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::SetName);
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Default, "Set URL\u{2026}").clicked() {
-                        open_modal = Some(OpenPgpCredKind::SetUrl);
-                    }
-                },
+                |_, _| {},
             );
             ui.add_space(6.0);
-            if text_field(
+            // Each field with the button that writes it, both fields the
+            // same width.
+            let (changed, set) = field_with_buttons(
                 ui,
                 p,
                 "Name",
                 &mut self.openpgp.name_input,
                 "Surname<<Given",
-                200.0,
-            ) {
+                PGP_DETAIL_FIELD_W,
+                false,
+                &["Set name\u{2026}"],
+            );
+            if changed {
                 self.openpgp.name_dirty = true;
             }
+            if set.is_some() {
+                open_modal = Some(OpenPgpCredKind::SetName);
+            }
             ui.add_space(4.0);
-            if text_field(
+            let (changed, set) = field_with_buttons(
                 ui,
                 p,
                 "URL",
                 &mut self.openpgp.url_input,
                 "https://\u{2026}",
-                240.0,
-            ) {
+                PGP_DETAIL_FIELD_W,
+                false,
+                &["Set URL\u{2026}"],
+            );
+            if changed {
                 self.openpgp.url_dirty = true;
+            }
+            if set.is_some() {
+                open_modal = Some(OpenPgpCredKind::SetUrl);
             }
 
             // PINs: change user / admin, unblock user, set / change / remove
@@ -29116,7 +29224,8 @@ impl App {
 
             ui.add_space(12.0);
             // Import from a file: an RSA key (PEM/DER) or an OpenPGP backup
-            // this key is loaded from. File path + Browse, Import pinned right.
+            // this key is loaded from. Path field (filling the row), Browse
+            // and Import on one row, wrapping in reading order.
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("Import from a file")
@@ -29127,38 +29236,22 @@ impl App {
                 self.help_dot(ui, p, "pgp-keys");
             });
             ui.add_space(6.0);
-            self.adaptive_row(
+            let (_, pressed) = field_with_buttons(
                 ui,
-                |app, ui| {
-                    text_field(
-                        ui,
-                        p,
-                        "From file",
-                        &mut app.openpgp.import_path,
-                        "/path/to/key (PEM, DER or OpenPGP)",
-                        240.0,
-                    );
-                },
-                |_, ui| {
-                    browse_import_key =
-                        theme::button(ui, p, BtnKind::Default, "Browse\u{2026}").clicked();
-                },
+                p,
+                "From file",
+                &mut self.openpgp.import_path,
+                "/path/to/key (PEM, DER or OpenPGP)",
+                PGP_DETAIL_FIELD_W,
+                true,
+                &["Browse\u{2026}", "Import file\u{2026}"],
             );
             let have_path = !self.openpgp.import_path.trim().is_empty();
-            ui.add_space(6.0);
-            // A bare right-to-left layout would take every point of height
-            // left in the card; give the button row just one line.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 32.0),
-                egui::Layout::right_to_left(egui::Align::Center),
-                |ui| {
-                    if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked()
-                        && have_path
-                    {
-                        open_modal = Some(OpenPgpCredKind::ImportKeyFile);
-                    }
-                },
-            );
+            match pressed {
+                Some(0) => browse_import_key = true,
+                Some(_) if have_path => open_modal = Some(OpenPgpCredKind::ImportKeyFile),
+                _ => {}
+            }
         });
         join_open_tab(ui, p, strip.joinable);
         ui.set_opacity(restore_opacity);
@@ -30819,7 +30912,7 @@ impl App {
             ui.add_space(12.0);
 
             // Reset applet — its own destructive card with a red stroke at the
-            // bottom of the pane (mirrors the FIDO2 "Reset this key" card exactly),
+            // bottom of the pane (mirrors the FIDO2 "Reset FIDO2" card exactly),
             // full width, description left + red button right.
             theme::card_frame(p)
                 .stroke(egui::Stroke::new(1.0, theme::tint(p.err, 90)))
@@ -31158,8 +31251,15 @@ impl App {
         let mut do_cancel = false;
         // Hero (no amber band — the orange comes from the clock glyph + accents,
         // matching the security-key hero layout and avoiding a muddy brown tint).
+        // No bottom margin: the divider under the header closes it, as on the
+        // security-key pages.
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 16))
+            .inner_margin(egui::Margin {
+                left: 26,
+                right: 26,
+                top: 16,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 // Same rules as the security-key hero: "Connected" goes first
                 // against the right edge (only the dot when the name column
@@ -31251,6 +31351,12 @@ impl App {
                         theme::status_dot(ui, p.ok, 8.0);
                     },
                 );
+                // The divider under the header, spaced as on the
+                // security-key pages.
+                ui.add_space(14.0);
+                let y = ui.cursor().top();
+                ui.painter()
+                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
             });
         self.apply_rename_actions(dev, open_rename, do_cancel, do_save);
 
@@ -31273,6 +31379,7 @@ impl App {
             .inner_margin(egui::Margin::symmetric(26, 14))
             .show(ui, |ui| {
                 theme::card_frame(p).show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new("Device").font(theme::f_sb(14.5)).color(p.txt));
                         ui.add_space(6.0);
@@ -31393,8 +31500,9 @@ impl App {
                         ui.vertical(|ui| {
                             // Wide enough for "Slot NN · " plus a full 12-char
                             // title (the device's title limit) in the mono font,
-                            // with the seed dot clear of the text.
-                            ui.set_width(212.0);
+                            // with the seed dot clear of the text. Above the
+                            // editor it spans the card, like the editor under it.
+                            ui.set_width(if side_by_side { 212.0 } else { ui.available_width() });
                             // Fill the rest of the window's height so the rail
                             // isn't a fixed block jammed at the window bottom;
                             // leave a margin. Measured from the page top, not
@@ -31583,10 +31691,6 @@ impl App {
                                     self.apply_title_only();
                                 }
                                 ui.add_space(6.0);
-                                if theme::button(ui, p, BtnKind::Danger, "Delete seed\u{2026}").clicked() {
-                                    self.molto_delete_confirm = true;
-                                }
-                                ui.add_space(6.0);
                                 if theme::button(ui, p, BtnKind::Default, "Import otpauth\u{2026}").clicked() {
                                     self.import_dialog.open = true;
                                 }
@@ -31601,6 +31705,12 @@ impl App {
                                 ui.add_space(6.0);
                                 if theme::key_button(ui, p, BtnKind::Default, "Sync time", waiting.as_deref()).clicked() {
                                     self.sync_time_selected();
+                                }
+                                // The destructive action goes last, after the
+                                // ones that keep the seed.
+                                ui.add_space(6.0);
+                                if theme::button(ui, p, BtnKind::Danger, "Delete seed\u{2026}").clicked() {
+                                    self.molto_delete_confirm = true;
                                 }
                             });
                             if self.molto_delete_confirm {
@@ -33760,7 +33870,7 @@ mod tests {
         assert_eq!(text, "FIDO2  failed: no touch");
         assert_eq!(tone, RowTone::Bad);
 
-        // A standalone "Reset key" (no factory reset in flight) must not invent
+        // A standalone "Reset FIDO2" (no factory reset in flight) must not invent
         // a report row.
         let mut plain = vec![FactoryResetRow::Step(StepReport {
             step: ResetStep::Oath,
@@ -33809,7 +33919,7 @@ mod tests {
         );
 
         // Still nothing invented when no FIDO row exists — an empty report
-        // (standalone "Reset key" with no factory reset ever run) stays empty,
+        // (standalone "Reset FIDO2" with no factory reset ever run) stays empty,
         // and a report of card steps only keeps exactly those steps.
         let mut empty: Vec<FactoryResetRow> = Vec::new();
         resolve_fido_reset_row(&mut empty, StepOutcome::Wiped);
@@ -40834,12 +40944,7 @@ mod tests {
 
         let texts = fido2_texts(&mut app);
         assert!(texts.iter().any(|(t, _)| t == "Unlock"), "{texts:?}");
-        assert!(
-            texts
-                .iter()
-                .any(|(t, _)| t == "Enter PIN to unlock this key"),
-            "{texts:?}"
-        );
+        assert!(texts.iter().any(|(t, _)| t == "FIDO2 PIN"), "{texts:?}");
         assert!(texts.iter().any(|(t, _)| t.contains(&text)), "{texts:?}");
         assert!(!texts.iter().any(|(t, _)| t == FIDO_RELOCKED));
     }
@@ -41536,6 +41641,34 @@ mod tests {
             .contains("Requires the PIN, or a fingerprint on keys that allow it, to manage."));
         assert!(body("vault").contains("opened with the key's PIN or a fingerprint, and a touch"));
         assert!(!body("large_blobs").contains("needs your PIN"));
+    }
+
+    /// Every "?" the panes draw opens a help text: a topic id with no entry
+    /// would show nothing when clicked.
+    #[test]
+    fn every_help_dot_has_a_help_text() {
+        let sources = [
+            include_str!("main.rs"),
+            include_str!("otp_pane.rs"),
+            include_str!("ftotp_pane.rs"),
+            include_str!("vault_pane.rs"),
+        ];
+        let mut seen = 0;
+        for src in sources {
+            for call in ["help_dot(ui, p, \"", "on_help_dot(ui, &r, \""] {
+                for (at, _) in src.match_indices(call) {
+                    let rest = &src[at + call.len()..];
+                    let topic = &rest[..rest.find('"').expect("closing quote")];
+                    assert!(crate::ui::help::help(topic).is_some(), "{topic}");
+                    seen += 1;
+                }
+            }
+        }
+        // The topics added for the danger cards and the policy card.
+        for topic in ["oath-reset", "factory-reset", "policy"] {
+            assert!(crate::ui::help::help(topic).is_some(), "{topic}");
+        }
+        assert!(seen > 20, "{seen}");
     }
 
     /// Selecting another device closes (and thereby zeroizes) the dialog.

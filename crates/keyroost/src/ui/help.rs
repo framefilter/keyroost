@@ -24,7 +24,7 @@ pub struct Help {
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
 ///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
-///   molto, custkey, reset, piv-generate, piv-certificate,
+///   molto, custkey, reset, oath-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
 ///   piv-retired, vault
 pub fn help(topic: &str) -> Option<&'static Help> {
@@ -183,6 +183,21 @@ pub fn help(topic: &str) -> Option<&'static Help> {
             title: "Resetting a key",
             body: "A factory reset wipes every credential and PIN on the applet. It cannot be undone — keyroost asks you to type a confirmation and touch the key first.",
             slug: "/reset",
+        },
+        "oath-reset" => &Help {
+            title: "Resetting the authenticator",
+            body: "Removes every stored TOTP/HOTP account and clears the applet password; the key's other applets are not touched. It needs no password to run, which makes it the way back from a forgotten one, and it cannot be undone.",
+            slug: "/reset",
+        },
+        "factory-reset" => &Help {
+            title: "Factory reset",
+            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped, including a name stored on the key. It cannot be undone, and each applet reports its own outcome.",
+            slug: "/reset#whole-key",
+        },
+        "policy" => &Help {
+            title: "Security policy",
+            body: "The rules this key enforces, read without the PIN: for example whether it always asks for user verification and the shortest PIN it accepts. On keys that let you change them, unlock the key and use the Settings tab.",
+            slug: "/settings",
         },
         "settings" => &Help {
             title: "Security policy",

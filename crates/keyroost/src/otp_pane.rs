@@ -1583,244 +1583,242 @@ impl App {
             self.load_otp_entries();
         }
 
-        // The buttons move to a line of their own under the title when the
-        // window is too narrow for both.
-        self.adaptive_row(
-            ui,
-            |app, ui| {
+        // Same header as the Authenticator tab: title and help dot, then
+        // "+ Add entry", "Import file…" and the "…" menu. When the row runs
+        // short "Import file…" moves into the menu, so the row stays one
+        // line and the transport line below stays under the title.
+        // "+ Add entry" and "Import file…" are dropped entirely on a key that
+        // told us it has no on-device OTP function: there is nothing to add
+        // to. Refresh stays, so the read can be retried.
+        let buttons: &[crate::HeadButton<'_>] = if self.otp.totp_supported != Some(false) {
+            &[
+                crate::HeadButton::new("+ Add entry", BtnKind::Primary),
+                crate::HeadButton::new("Import file\u{2026}", BtnKind::Default),
+            ]
+        } else {
+            &[]
+        };
+        // The "…" menu's own items: HID-HOTP configure, the interface toggle,
+        // the transport selector, the OTP PIN and fingerprint. Choices are
+        // accumulated as locals and applied after the header, to keep `self`
+        // borrows simple.
+        let mut open_touch = false;
+        let mut kbd_target: Option<bool> = None;
+        let mut new_transport: Option<OtpTransportSel> = None;
+        let mut pin_dialog_open: Option<PinDialogKind> = None;
+        let mut pin_lock = false;
+        let mut fp_toggle: Option<bool> = None;
+        let help_active = self.help_open == Some("otp");
+        let (dot, chosen) = {
+            let otp = &self.otp;
+            let mut menu = |ui: &mut egui::Ui| {
+                ui.set_min_width(180.0);
+
+                // Transport selector.
                 ui.label(
-                    egui::RichText::new("On-device OTP")
-                        .font(theme::f_sb(14.5))
-                        .color(p.txt),
+                    egui::RichText::new("Transport")
+                        .font(theme::f_reg(11.0))
+                        .color(p.txt3),
                 );
-                ui.add_space(6.0);
-                app.help_dot(ui, p, "otp");
-            },
-            |app, ui| {
-                // Primary actions, then the overflow menu at the far right.
-                // "+ Add entry" is dropped entirely on a key that told us it has
-                // no on-device OTP function — there is nothing to add it to.
-                // Refresh stays, so the read can be retried.
-                if app.otp.totp_supported != Some(false) {
-                    if theme::button(ui, p, BtnKind::Default, "Import file\u{2026}").clicked() {
-                        if let Some(id) = app.selected_device.clone() {
-                            app.import_pick_file(crate::import_flow::Origin::View(
-                                crate::import_flow::DestKey {
-                                    device: id,
-                                    store: crate::import_flow::StoreKind::Token2Otp,
-                                },
-                            ));
+                for sel in [
+                    OtpTransportSel::Auto,
+                    OtpTransportSel::Hid,
+                    OtpTransportSel::Ccid,
+                ] {
+                    if ui
+                        .selectable_label(otp.transport == sel, sel.label())
+                        .clicked()
+                    {
+                        new_transport = Some(sel);
+                    }
+                }
+                ui.separator();
+
+                // Configure HID-HOTP — disabled (with reason) when the
+                // keyboard interface is off or unsupported.
+                let touch_blocked = otp.touch_hotp_ok == Some(false);
+                ui.add_enabled_ui(!touch_blocked, |ui| {
+                    let r = ui.selectable_label(false, "Configure HID-HOTP\u{2026}");
+                    let r = match otp.touch_hotp_why {
+                        Some(why) if touch_blocked => r.on_disabled_hover_text(why),
+                        _ => r,
+                    };
+                    if r.clicked() {
+                        open_touch = true;
+                    }
+                });
+
+                // Enable/Disable the keyboard-HID interface.
+                if let Some(iface) = otp.iface {
+                    let (label, target) = if iface.keyboard {
+                        ("Disable HID-HOTP", false)
+                    } else {
+                        ("Enable HID-HOTP", true)
+                    };
+                    let would_underflow = !target && {
+                        let after = IfaceState {
+                            keyboard: false,
+                            ..iface
+                        };
+                        after.enabled_count() < 2
+                    };
+                    // Enabling the keyboard interface is pointless on a
+                    // model that doesn't have the HOTP-on-touch feature,
+                    // so block it (the interface toggle only makes sense
+                    // for keys that actually support it).
+                    let unsupported = target && otp.hotp_supported == Some(false);
+                    let blocked = would_underflow || unsupported;
+                    ui.add_enabled_ui(!blocked, |ui| {
+                        let r = ui.selectable_label(false, label);
+                        let r = if unsupported {
+                            r.on_disabled_hover_text(
+                                "this key was supplied without the HOTP-on-touch \
+                             function; keys aren't upgradable after purchase, so \
+                             it can't be enabled here",
+                            )
+                        } else if would_underflow {
+                            r.on_disabled_hover_text("at least two interfaces must stay enabled")
+                        } else {
+                            r
+                        };
+                        if r.clicked() {
+                            kbd_target = Some(target);
                         }
-                    }
-                    ui.add_space(6.0);
-                    if theme::button(ui, p, BtnKind::Primary, "+ Add entry").clicked() {
-                        // OtpAddDialog has a Drop impl (wipes the typed seed), so
-                        // `..Default` struct-update isn't allowed; build via default()
-                        // then flip `open`.
-                        let mut dlg = OtpAddDialog::default();
-                        dlg.open = true;
-                        app.otp.add = dlg;
-                        // A reopened dialog must default to masked, regardless of a
-                        // reveal toggle left set from a prior entry.
-                        app.secret_reveal.insert("otp-add-secret", false);
-                    }
-                    ui.add_space(6.0);
+                    });
                 }
 
-                // Secondary actions live in an overflow menu so the header row
-                // doesn't crowd: HID-HOTP configure, the interface toggle, and the
-                // transport selector. Rendered last so it sits at the far right
-                // edge, after the primary actions. Actions are
-                // accumulated as locals and applied after the menu closure to keep
-                // `self` borrows simple.
-                let mut open_touch = false;
-                let mut kbd_target: Option<bool> = None;
-                let mut new_transport: Option<OtpTransportSel> = None;
-                let mut pin_dialog_open: Option<PinDialogKind> = None;
-                let mut pin_lock = false;
-                let mut fp_toggle: Option<bool> = None;
-
-                let menu_btn =
-                    theme::button(ui, p, BtnKind::Default, "...").on_hover_text("More actions");
-                let menu_id = ui.make_persistent_id("otp_more_menu");
-                egui::Popup::menu(&menu_btn)
-                    .id(menu_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
-                    .show(|ui| {
-                        ui.set_min_width(180.0);
-
-                        // Transport selector.
-                        ui.label(
-                            egui::RichText::new("Transport")
-                                .font(theme::f_reg(11.0))
-                                .color(p.txt3),
-                        );
-                        for sel in [
-                            OtpTransportSel::Auto,
-                            OtpTransportSel::Hid,
-                            OtpTransportSel::Ccid,
-                        ] {
-                            if ui
-                                .selectable_label(app.otp.transport == sel, sel.label())
-                                .clicked()
-                            {
-                                new_transport = Some(sel);
-                            }
+                // --- OTP PIN (R3.4+ privacy protection) ---
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("OTP PIN")
+                        .font(theme::f_reg(11.0))
+                        .color(p.txt3),
+                );
+                match otp.pin_set {
+                    Some(false) => {
+                        if ui.selectable_label(false, "Set PIN\u{2026}").clicked() {
+                            pin_dialog_open = Some(PinDialogKind::Set);
                         }
-                        ui.separator();
-
-                        // Configure HID-HOTP — disabled (with reason) when the
-                        // keyboard interface is off or unsupported.
-                        let touch_blocked = app.otp.touch_hotp_ok == Some(false);
-                        ui.add_enabled_ui(!touch_blocked, |ui| {
-                            let r = ui.selectable_label(false, "Configure HID-HOTP\u{2026}");
-                            let r = match app.otp.touch_hotp_why {
-                                Some(why) if touch_blocked => r.on_disabled_hover_text(why),
-                                _ => r,
-                            };
-                            if r.clicked() {
-                                open_touch = true;
+                    }
+                    Some(true) => {
+                        if ui.selectable_label(false, "Change PIN\u{2026}").clicked() {
+                            pin_dialog_open = Some(PinDialogKind::Change);
+                        }
+                        if ui.selectable_label(false, "Remove PIN\u{2026}").clicked() {
+                            pin_dialog_open = Some(PinDialogKind::Remove);
+                        }
+                        // Lock is only meaningful once unlocked this session.
+                        ui.add_enabled_ui(otp.pin.is_some(), |ui| {
+                            if ui.selectable_label(false, "Lock now").clicked() {
+                                pin_lock = true;
                             }
                         });
-
-                        // Enable/Disable the keyboard-HID interface.
-                        if let Some(iface) = app.otp.iface {
-                            let (label, target) = if iface.keyboard {
-                                ("Disable HID-HOTP", false)
-                            } else {
-                                ("Enable HID-HOTP", true)
-                            };
-                            let would_underflow = !target && {
-                                let after = IfaceState {
-                                    keyboard: false,
-                                    ..iface
-                                };
-                                after.enabled_count() < 2
-                            };
-                            // Enabling the keyboard interface is pointless on a
-                            // model that doesn't have the HOTP-on-touch feature,
-                            // so block it (the interface toggle only makes sense
-                            // for keys that actually support it).
-                            let unsupported = target && app.otp.hotp_supported == Some(false);
-                            let blocked = would_underflow || unsupported;
-                            ui.add_enabled_ui(!blocked, |ui| {
-                                let r = ui.selectable_label(false, label);
-                                let r = if unsupported {
-                                    r.on_disabled_hover_text(
-                                        "this key was supplied without the HOTP-on-touch \
-                                     function; keys aren't upgradable after purchase, so \
-                                     it can't be enabled here",
-                                    )
-                                } else if would_underflow {
-                                    r.on_disabled_hover_text(
-                                        "at least two interfaces must stay enabled",
-                                    )
-                                } else {
-                                    r
-                                };
-                                if r.clicked() {
-                                    kbd_target = Some(target);
-                                }
-                            });
-                        }
-
-                        // --- OTP PIN (R3.4+ privacy protection) ---
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new("OTP PIN")
-                                .font(theme::f_reg(11.0))
-                                .color(p.txt3),
-                        );
-                        match app.otp.pin_set {
-                            Some(false) => {
-                                if ui.selectable_label(false, "Set PIN\u{2026}").clicked() {
-                                    pin_dialog_open = Some(PinDialogKind::Set);
-                                }
-                            }
-                            Some(true) => {
-                                if ui.selectable_label(false, "Change PIN\u{2026}").clicked() {
-                                    pin_dialog_open = Some(PinDialogKind::Change);
-                                }
-                                if ui.selectable_label(false, "Remove PIN\u{2026}").clicked() {
-                                    pin_dialog_open = Some(PinDialogKind::Remove);
-                                }
-                                // Lock is only meaningful once unlocked this session.
-                                ui.add_enabled_ui(app.otp.pin.is_some(), |ui| {
-                                    if ui.selectable_label(false, "Lock now").clicked() {
-                                        pin_lock = true;
-                                    }
-                                });
-                            }
-                            None => {
-                                ui.add_enabled_ui(false, |ui| {
-                                    let _ = ui.selectable_label(false, "No PIN feature reported");
-                                });
-                            }
-                        }
-
-                        // Fingerprint protection (only meaningful once a PIN is
-                        // set, since enabling/disabling it authenticates with the
-                        // PIN). Requires an enrolled fingerprint on the key; the
-                        // device rejects enabling otherwise, surfaced as an error.
-                        if app.otp.pin_set == Some(true) {
-                            ui.separator();
-                            ui.label(
-                                egui::RichText::new("Fingerprint")
-                                    .font(theme::f_reg(11.0))
-                                    .color(p.txt3),
-                            );
-                            // Some(false) -> offer Enable; Some(true) -> offer
-                            // Disable; None (unknown) -> no toggle item.
-                            let toggle = match app.otp.fp_enabled {
-                                Some(false) => Some((true, "Enable fingerprint unlock\u{2026}")),
-                                Some(true) => Some((false, "Disable fingerprint unlock\u{2026}")),
-                                None => None,
-                            };
-                            if let Some((target, label)) = toggle {
-                                if ui.selectable_label(false, label).clicked() {
-                                    fp_toggle = Some(target);
-                                }
-                            }
-                        }
-                    });
-
-                // Apply menu selections after the closure.
-                if let Some(sel) = new_transport {
-                    app.otp.transport = sel;
-                    app.otp.active = None;
-                    app.otp.serial = None;
-                    app.load_otp_entries();
-                }
-                if open_touch {
-                    let mut dlg = ButtonHotpDialog::default();
-                    dlg.open = true;
-                    if let Some(st) = app.otp.button_hotp_status {
-                        dlg.send_enter = st.send_enter;
-                        dlg.long_touch = st.long_touch;
-                        dlg.numpad = st.numpad;
                     }
-                    app.otp.button_hotp = dlg;
-                    // A reopened dialog must default to masked, regardless of a
-                    // reveal toggle left set from a prior entry.
-                    app.secret_reveal.insert("otp-buttonhotp-secret", false);
+                    None => {
+                        ui.add_enabled_ui(false, |ui| {
+                            let _ = ui.selectable_label(false, "No PIN feature reported");
+                        });
+                    }
                 }
-                if let Some(target) = kbd_target {
-                    app.otp.kbd_confirm = Some(KbdToggle {
-                        enable: target,
-                        typed: String::new(),
-                    });
+
+                // Fingerprint protection (only meaningful once a PIN is
+                // set, since enabling/disabling it authenticates with the
+                // PIN). Requires an enrolled fingerprint on the key; the
+                // device rejects enabling otherwise, surfaced as an error.
+                if otp.pin_set == Some(true) {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("Fingerprint")
+                            .font(theme::f_reg(11.0))
+                            .color(p.txt3),
+                    );
+                    // Some(false) -> offer Enable; Some(true) -> offer
+                    // Disable; None (unknown) -> no toggle item.
+                    let toggle = match otp.fp_enabled {
+                        Some(false) => Some((true, "Enable fingerprint unlock\u{2026}")),
+                        Some(true) => Some((false, "Disable fingerprint unlock\u{2026}")),
+                        None => None,
+                    };
+                    if let Some((target, label)) = toggle {
+                        if ui.selectable_label(false, label).clicked() {
+                            fp_toggle = Some(target);
+                        }
+                    }
                 }
-                if let Some(kind) = pin_dialog_open {
-                    app.otp.pin_dialog = Some(PinDialog::for_kind(kind));
+            };
+            crate::pane_head(
+                ui,
+                p,
+                "On-device OTP",
+                help_active,
+                buttons,
+                "otp_more_menu",
+                Some(&mut menu),
+            )
+        };
+        if let Some(r) = dot {
+            self.on_help_dot(ui, &r, "otp");
+        }
+        match chosen {
+            Some(0) => {
+                // OtpAddDialog has a Drop impl (wipes the typed seed), so
+                // `..Default` struct-update isn't allowed; build via default()
+                // then flip `open`.
+                let mut dlg = OtpAddDialog::default();
+                dlg.open = true;
+                self.otp.add = dlg;
+                // A reopened dialog must default to masked, regardless of a
+                // reveal toggle left set from a prior entry.
+                self.secret_reveal.insert("otp-add-secret", false);
+            }
+            Some(1) => {
+                if let Some(id) = self.selected_device.clone() {
+                    self.import_pick_file(crate::import_flow::Origin::View(
+                        crate::import_flow::DestKey {
+                            device: id,
+                            store: crate::import_flow::StoreKind::Token2Otp,
+                        },
+                    ));
                 }
-                if pin_lock {
-                    app.lock_otp_pin();
-                }
-                if let Some(enable) = fp_toggle {
-                    app.set_otp_fp_protection(enable);
-                }
-            },
-        );
+            }
+            _ => {}
+        }
+
+        // Apply menu selections after the header.
+        if let Some(sel) = new_transport {
+            self.otp.transport = sel;
+            self.otp.active = None;
+            self.otp.serial = None;
+            self.load_otp_entries();
+        }
+        if open_touch {
+            let mut dlg = ButtonHotpDialog::default();
+            dlg.open = true;
+            if let Some(st) = self.otp.button_hotp_status {
+                dlg.send_enter = st.send_enter;
+                dlg.long_touch = st.long_touch;
+                dlg.numpad = st.numpad;
+            }
+            self.otp.button_hotp = dlg;
+            // A reopened dialog must default to masked, regardless of a
+            // reveal toggle left set from a prior entry.
+            self.secret_reveal.insert("otp-buttonhotp-secret", false);
+        }
+        if let Some(target) = kbd_target {
+            self.otp.kbd_confirm = Some(KbdToggle {
+                enable: target,
+                typed: String::new(),
+            });
+        }
+        if let Some(kind) = pin_dialog_open {
+            self.otp.pin_dialog = Some(PinDialog::for_kind(kind));
+        }
+        if pin_lock {
+            self.lock_otp_pin();
+        }
+        if let Some(enable) = fp_toggle {
+            self.set_otp_fp_protection(enable);
+        }
         // Transport + serial on their own line, so neither collides with the
         // controls on the header row.
         if self.otp.active.is_some() || self.otp.serial.is_some() {
@@ -2140,6 +2138,7 @@ impl App {
         let mut submit = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Add OTP entry")
                     .font(theme::f_sb(13.5))
@@ -2250,6 +2249,7 @@ impl App {
         let mut clear = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new("HID-HOTP (keystroke)")
@@ -2420,6 +2420,7 @@ impl App {
         let mut apply = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             let title = if enable {
                 "Enable HID-HOTP (keyboard interface)?"
             } else {
@@ -2489,6 +2490,7 @@ impl App {
         let mut confirm = false;
         let mut cancel = false;
         theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
             let msg = if erase_all {
                 "Erase ALL OTP entries on this key? This cannot be undone.".to_string()
             } else if app_name.is_empty() {
