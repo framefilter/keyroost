@@ -523,14 +523,6 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
-/// Seconds the device clock is ahead of this computer's.
-fn clock_drift(device_utc: u32) -> i64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    i64::from(device_utc) - i64::try_from(now).unwrap_or(i64::MAX)
-}
-
 /// An error's text with the HID `path` it names left out: a HID path names
 /// the device it opens (on Windows, its instance ID).
 fn without_path(e: impl std::fmt::Display, path: &Path) -> String {
@@ -588,52 +580,30 @@ fn feitian(reader: Option<String>, path: Option<PathBuf>) -> Result<FeitianOtpFa
     })
 }
 
-/// The PIV part: the app's status read, the retired slots `piv info` lists,
-/// the management key's algorithm and the PUK's retries. The last two are
-/// GET METADATA, the command the status read already sends per slot (and
-/// management-key authentication sends for the management key), sent only
-/// to a card the per-slot reads go to ([`piv_credential_metadata`]). No PIN,
-/// no certificate subjects.
+/// The PIV part: what the applet says it is (the identity `piv info`
+/// starts with) and the management key's algorithm. The latter is GET
+/// METADATA, which `piv info` sends per slot and management-key
+/// authentication sends for the management key, sent only to a card that
+/// gets GET METADATA at all ([`piv_mgmt_key_algorithm`]). No PIN, and no
+/// read of the card's state: no retries, CHUID or slots.
 fn piv(reader: &str) -> Result<(PivFacts, Option<u128>), String> {
     keyroost_transport::PivSession::with_transaction(reader, |s| {
-        let detailed = s.status_detailed()?;
-        let retired = s.retired_slots();
-        let mut algorithms: Vec<_> = detailed
-            .slots
-            .iter()
-            .map(|d| (d.slot, d.algorithm))
-            .collect();
-        for st in &retired.in_use {
-            // Sends nothing new: `retired_slots` has already read this
-            // slot's key answer and certificate.
-            algorithms.push((st.slot, s.slot_key_algorithm(st.slot)));
-        }
+        let id = s.applet_identity();
         let sends = s.sends_metadata();
-        let (mgmt, puk) = piv_credential_metadata(sends, || {
-            let puk = s
-                .metadata(keyroost_piv::PIN_REF_PUK)
-                .and_then(|m| m.retries)
-                .map(|(remaining, _)| remaining);
-            (s.reported_management_key_algorithm(), puk)
-        });
-        let status = detailed.status;
-        let facts = PivFacts::from_status(&status, &algorithms, &retired.in_use, mgmt, puk);
-        Ok::<_, keyroost_transport::TransportError>((facts, status.serial))
+        let mgmt = piv_mgmt_key_algorithm(sends, || s.reported_management_key_algorithm());
+        let facts = PivFacts::from_identity(&id, mgmt);
+        Ok::<_, keyroost_transport::TransportError>((facts, id.serial))
     })
     .map_err(err)
 }
 
-/// The management key's algorithm and the PUK's retries, read only when
-/// `sends` (the card gets GET METADATA at all, as for its slots); neither
-/// read is made otherwise.
-fn piv_credential_metadata<M, P>(
-    sends: bool,
-    read: impl FnOnce() -> (Option<M>, Option<P>),
-) -> (Option<M>, Option<P>) {
+/// The management key's algorithm, read only when `sends` (the card gets
+/// GET METADATA at all); not read otherwise.
+fn piv_mgmt_key_algorithm<M>(sends: bool, read: impl FnOnce() -> Option<M>) -> Option<M> {
     if sends {
         read()
     } else {
-        (None, None)
+        None
     }
 }
 
@@ -653,13 +623,11 @@ fn read_then_leave<S, T>(
     out
 }
 
-/// The OpenPGP part, as `openpgp info` reads it: the status and whether each
-/// slot holds a key. Returns the serials read too, for redaction.
+/// The OpenPGP part: the status read `openpgp info` makes. Returns the
+/// serials read too, for redaction.
 fn openpgp(reader: &str) -> Result<(OpenPgpFacts, Vec<String>), String> {
-    use keyroost_openpgp::KeyCrt;
     let mut s = keyroost_transport::OpenPgpSession::open(reader).map_err(err)?;
     let st = s.status().map_err(err)?;
-    let present = [KeyCrt::Sign, KeyCrt::Decrypt, KeyCrt::Auth].map(|crt| s.key_present(crt));
     let mut serials: Vec<String> = [st.serial_text(), st.serial_text_long()]
         .into_iter()
         .flatten()
@@ -667,7 +635,7 @@ fn openpgp(reader: &str) -> Result<(OpenPgpFacts, Vec<String>), String> {
     if let Some(b) = st.aid.get(10..14) {
         serials.push(b.iter().map(|x| format!("{x:02X}")).collect());
     }
-    Ok((OpenPgpFacts::from_status(&st, present), serials))
+    Ok((OpenPgpFacts::from_status(&st), serials))
 }
 
 /// What the report knows of `dev` before reading it: the row's own facts,
@@ -979,7 +947,6 @@ fn reader_parts(dev: &Device, reader: &str) -> Vec<ReaderPart<Read>> {
                 let s = keyroost_transport::OathSession::open(&r).map_err(err)?;
                 Ok(Read::Oath(OathFacts {
                     version: s.version(),
-                    password_set: s.password_required(),
                 }))
             }),
         ));
@@ -1027,7 +994,6 @@ fn reader_parts(dev: &Device, reader: &str) -> Vec<ReaderPart<Read>> {
                     keyroost_transport::Session::close_leaving_card,
                 )?;
                 let facts = MoltoFacts {
-                    clock_drift_s: clock_drift(info.utc_time),
                     serial: info.serial,
                 };
                 Ok(Read::Molto(facts, atr))
@@ -1046,7 +1012,6 @@ fn reader_parts(dev: &Device, reader: &str) -> Vec<ReaderPart<Read>> {
                 )?;
                 Ok(Read::Prog(ProgFacts {
                     model: info.model().map(str::to_owned),
-                    clock_drift_s: clock_drift(info.utc_time),
                     serial: info.serial,
                 }))
             }),
@@ -1422,7 +1387,6 @@ mod tests {
             Read::Molto(
                 MoltoFacts {
                     serial: "MOLTOSERIAL1".into(),
-                    clock_drift_s: 0,
                 },
                 Some(vec![0x3B]),
             ),
@@ -1526,21 +1490,18 @@ mod tests {
     }
 
     #[test]
-    fn piv_credential_metadata_is_skipped_where_metadata_is_not_sent() {
+    fn piv_mgmt_key_algorithm_is_skipped_where_metadata_is_not_sent() {
         let ran = AtomicBool::new(false);
         let read = || {
             ran.store(true, Ordering::SeqCst);
-            (Some("AES-192"), Some(3u8))
+            Some("AES-192")
         };
-        assert_eq!(piv_credential_metadata(false, read), (None, None));
+        assert_eq!(piv_mgmt_key_algorithm(false, read), None);
         assert!(
             !ran.load(Ordering::SeqCst),
             "read on a card the gate refuses"
         );
-        assert_eq!(
-            piv_credential_metadata(true, read),
-            (Some("AES-192"), Some(3))
-        );
+        assert_eq!(piv_mgmt_key_algorithm(true, read), Some("AES-192"));
         assert!(ran.load(Ordering::SeqCst));
     }
 
@@ -1637,7 +1598,6 @@ mod tests {
                 Box::new(|| {
                     Ok(Read::Oath(OathFacts {
                         version: Some((5, 7, 1)),
-                        password_set: false,
                     }))
                 }),
             ),

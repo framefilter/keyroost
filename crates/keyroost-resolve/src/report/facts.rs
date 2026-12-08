@@ -1,10 +1,11 @@
-//! What the compatibility report says about one key, as plain data.
+//! What the compatibility report says about one key, as plain data: what
+//! the key is and what it supports, not the state it is in (no PIN retries,
+//! no keys or certificates held, no clock).
 //!
 //! These structs are the report's only input, and they have no field for
 //! anything the report must never show: no names stored on a key or on this
 //! computer, no account or credential names, no certificate subjects, no
-//! OpenPGP name, URL, fingerprints or AID hex, no CHUID contents, no slot
-//! titles. A full serial is held only where the renderer shortens it, and
+//! OpenPGP name, URL, fingerprints or AID hex, no CHUID, no slot titles. A full serial is held only where the renderer shortens it, and
 //! nothing that can hold one (a serial field, a reader name, a USB product
 //! string, a failure text) shows it through `Debug`: those structs don't
 //! derive it, and [`PartOutcome`]'s elides the failure text.
@@ -63,22 +64,11 @@ pub struct FidoFacts {
     pub info: Option<keyroost_ctap::AuthenticatorInfo>,
 }
 
-/// The OATH applet: its version and whether a password is set.
+/// The OATH applet: its version.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
 pub struct OathFacts {
     pub version: Option<(u8, u8, u8)>,
-    pub password_set: bool,
-}
-
-/// One OpenPGP key slot.
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct PgpSlotFacts {
-    /// The algorithm attributes as `openpgp info` words them.
-    pub algorithm: String,
-    /// `Some(true)` a key is there, `Some(false)` none, `None` unknown.
-    pub key_present: Option<bool>,
 }
 
 /// The OpenPGP applet.
@@ -91,13 +81,11 @@ pub struct OpenPgpFacts {
     pub manufacturer: Option<u16>,
     /// The full serial; shortened when rendered.
     pub serial: Option<String>,
-    /// Retry counters: PW1, reset code, PW3.
-    pub tries: (u8, u8, u8),
     /// The KDF label (`off`, `on (SHA-256)`, …); `None` when unreadable.
     pub kdf: Option<String>,
-    pub reset_code_set: bool,
-    /// Signature, decryption, authentication.
-    pub slots: [PgpSlotFacts; 3],
+    /// The key algorithm attributes as `openpgp info` words them:
+    /// signature, decryption, authentication.
+    pub algorithms: [String; 3],
 }
 
 impl OpenPgpFacts {
@@ -107,43 +95,22 @@ impl OpenPgpFacts {
     pub fn from_parts(
         aid: &[u8],
         algorithms: [String; 3],
-        tries: (u8, u8, u8),
         kdf: Option<String>,
         serial: Option<String>,
-        key_present: [Option<bool>; 3],
     ) -> Self {
-        let [sig, dec, aut] = algorithms;
-        let [p_sig, p_dec, p_aut] = key_present;
-        let slot = |algorithm, key_present| PgpSlotFacts {
-            algorithm,
-            key_present,
-        };
         Self {
             version: keyroost_openpgp::aid_version(aid),
             manufacturer: keyroost_openpgp::aid_manufacturer_id(aid),
             serial,
-            tries,
             kdf,
-            reset_code_set: tries.1 > 0,
-            slots: [slot(sig, p_sig), slot(dec, p_dec), slot(aut, p_aut)],
+            algorithms,
         }
     }
 
-    /// [`Self::from_parts`] from an `openpgp info` status read. Name, URL
-    /// and fingerprints are never passed on: a fingerprint only says whether
-    /// its slot holds a key ([`pgp_key_present`]), together with
-    /// `key_read`, whether each slot's public key read back.
-    pub fn from_status(
-        st: &keyroost_transport::OpenPgpStatus,
-        key_read: [Option<bool>; 3],
-    ) -> Self {
+    /// [`Self::from_parts`] from an `openpgp info` status read. Name, URL,
+    /// fingerprints and retry counters are never passed on.
+    pub fn from_status(st: &keyroost_transport::OpenPgpStatus) -> Self {
         use keyroost_openpgp::KeyCrt;
-        let [r_sig, r_dec, r_aut] = key_read;
-        let key_present = [
-            pgp_key_present(&st.fingerprint_sig, r_sig),
-            pgp_key_present(&st.fingerprint_dec, r_dec),
-            pgp_key_present(&st.fingerprint_aut, r_aut),
-        ];
         Self::from_parts(
             &st.aid,
             [
@@ -151,32 +118,10 @@ impl OpenPgpFacts {
                 st.algorithm_label(KeyCrt::Decrypt),
                 st.algorithm_label(KeyCrt::Auth),
             ],
-            (st.tries_pw1, st.tries_rc, st.tries_pw3),
             st.kdf.as_ref().map(|k| k.label()),
             st.serial_text(),
-            key_present,
         )
     }
-}
-
-/// Whether an OpenPGP slot holds a key, as `openpgp info` tells: its
-/// fingerprint in the application data is set, or its public key read back
-/// (`key_read`). An all-zero fingerprint with no key read back is no key.
-pub fn pgp_key_present(fingerprint: &[u8; 20], key_read: Option<bool>) -> Option<bool> {
-    Some(fingerprint.iter().any(|&b| b != 0) || key_read == Some(true))
-}
-
-/// One PIV slot: occupancy only, never a certificate's subject or contents.
-#[derive(Clone, Debug, Default)]
-#[non_exhaustive]
-pub struct PivSlotFacts {
-    /// The slot as `piv info` names it (`authentication (9A)`).
-    pub slot: String,
-    pub cert_present: bool,
-    /// `"present"`, `"absent"` or `"unknown"`.
-    pub key: &'static str,
-    /// The key algorithm, when the card names one.
-    pub algorithm: Option<String>,
 }
 
 /// The PIV applet.
@@ -190,77 +135,44 @@ pub struct PivFacts {
     pub serial: Option<String>,
     /// Management key algorithm (`AES-192`).
     pub mgmt_key: Option<String>,
-    pub pin_retries: Option<u8>,
-    pub puk_retries: Option<u8>,
-    /// Only whether a CHUID is there: never its FASC-N or GUID.
-    pub chuid_present: bool,
-    pub slots: Vec<PivSlotFacts>,
 }
 
 impl PivFacts {
-    /// Build the facts from a PIV status read, the slots' key algorithms,
-    /// the retired slots in use, the management key algorithm and the PUK
-    /// retries. Certificate subjects are never an input.
-    pub fn from_status(
-        status: &keyroost_transport::PivStatus,
-        algorithms: &[(keyroost_piv::Slot, Option<keyroost_piv::KeyAlg>)],
-        retired_in_use: &[keyroost_transport::PivSlotStatus],
+    /// Build the facts from what the applet says it is and the management
+    /// key's algorithm.
+    pub fn from_identity(
+        id: &keyroost_transport::PivAppletIdentity,
         mgmt: Option<keyroost_piv::MgmtAlg>,
-        puk_remaining: Option<u8>,
     ) -> Self {
-        use keyroost_transport::SlotKeyPresence;
         // `applet_name` is empty when the token named nothing itself; fall
         // back to the fingerprint's name, as `piv info` does.
-        let name = if status.applet_name.is_empty() {
-            status.applet_fingerprint.applet_name().to_string()
+        let name = if id.applet_name.is_empty() {
+            id.applet_fingerprint.applet_name().to_string()
         } else {
-            status.applet_name.clone()
+            id.applet_name.clone()
         };
-        let applet = format!("{name} ({})", status.applet_fingerprint);
+        let applet = format!("{name} ({})", id.applet_fingerprint);
         // The token's own firmware, appended only when it differs from the
         // applet version (as `piv info` prints it).
-        let fw_suffix = status
+        let fw_suffix = id
             .version_firmware
             .as_deref()
-            .filter(|fw| Some(*fw) != status.version.as_deref())
+            .filter(|fw| Some(*fw) != id.version.as_deref())
             .map(|fw| format!(" (FW v{})", keyroost_piv::format_version_bytes(fw)));
-        let version = match (status.version.as_deref(), fw_suffix) {
+        let version = match (id.version.as_deref(), fw_suffix) {
             (Some(v), suffix) => Some(format!(
                 "{}{}",
-                keyroost_piv::fingerprint::format_applet_version(status.applet_fingerprint, v),
+                keyroost_piv::fingerprint::format_applet_version(id.applet_fingerprint, v),
                 suffix.unwrap_or_default()
             )),
             (None, Some(suffix)) => Some(format!("(unavailable){suffix}")),
             (None, None) => None,
         };
-        let slots = status
-            .slots
-            .iter()
-            .chain(retired_in_use)
-            .map(|s| PivSlotFacts {
-                slot: s.slot.label(),
-                cert_present: s.cert_present,
-                key: match s.key {
-                    SlotKeyPresence::Present => "present",
-                    SlotKeyPresence::NoKey => "absent",
-                    _ => "unknown",
-                },
-                algorithm: algorithms
-                    .iter()
-                    .find(|(slot, _)| *slot == s.slot)
-                    .and_then(|(_, alg)| *alg)
-                    .map(|alg| alg.label().to_string()),
-            })
-            .collect();
         Self {
             applet,
             version,
-            serial: status.serial.map(keyroost_piv::format_serial_short),
+            serial: id.serial.map(keyroost_piv::format_serial_short),
             mgmt_key: mgmt.map(|m| m.label().to_string()),
-            pin_retries: status.pin_retries,
-            puk_retries: puk_remaining,
-            chuid_present: status.chuid.is_some(),
-            slots,
         }
     }
 }
@@ -292,8 +204,6 @@ pub struct YubiKeyOtpFacts {
 pub struct MoltoFacts {
     /// The full serial; shortened when rendered.
     pub serial: String,
-    /// Device clock minus this computer's, in seconds.
-    pub clock_drift_s: i64,
 }
 
 /// A single-profile programmable token.
@@ -303,8 +213,6 @@ pub struct ProgFacts {
     pub model: Option<String>,
     /// The full serial; shortened when rendered.
     pub serial: String,
-    /// Device clock minus this computer's, in seconds.
-    pub clock_drift_s: i64,
 }
 
 /// Everything the report says about one key. A part set to `None` is one
@@ -340,23 +248,4 @@ pub struct KeyFacts {
     pub serial_alias: Option<(String, String)>,
     /// Every full serial read, so free text can be cleaned of them.
     pub known: KnownSerials,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_slot_holds_a_key_when_its_fingerprint_is_set_or_its_key_reads_back() {
-        let zero = [0u8; 20];
-        let mut set = [0u8; 20];
-        set[19] = 1;
-        // The fingerprint in the application data decides.
-        assert_eq!(pgp_key_present(&zero, None), Some(false));
-        assert_eq!(pgp_key_present(&set, None), Some(true));
-        // A key whose public key reads back is there even with no fingerprint
-        // (as `openpgp info` says: "(none), but a key is present").
-        assert_eq!(pgp_key_present(&zero, Some(true)), Some(true));
-        assert_eq!(pgp_key_present(&set, Some(false)), Some(true));
-    }
 }

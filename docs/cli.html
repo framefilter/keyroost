@@ -406,10 +406,11 @@ keyroostctl fido pin status --json</code></pre>
 
 ✓ /home/alice/.config/keyroost/keys.json is owner-only</code></pre>
     <p>To report a key that isn't recognized or is missing a feature, run
-      <code>keyroostctl doctor --report</code>. It adds a read-only report on each connected key
-      (or on one key with <code>-d</code>) to paste into a device-support issue. It asks for no PIN
-      or touch, leaves out names, accounts, passkeys and certificate details, and shortens
-      serials. Read it over before you post it. In the app, press
+      <code>keyroostctl doctor --report</code>. It adds a read-only compatibility report on each
+      connected key (or on one key with <code>-d</code>) to paste into a device-support issue:
+      what the key is and what keyroost supports on it, not its PIN retries or the keys it
+      holds. It asks for no PIN or touch, leaves out names, accounts, passkeys and certificate
+      details, and shortens serials. Read it over before you post it. In the app, press
       "Create compatibility report…" on the key's page, read the report it opens, and press
       Copy.</p>
     <p>A <strong>✗</strong> line says what is wrong; a <strong>–</strong> line is

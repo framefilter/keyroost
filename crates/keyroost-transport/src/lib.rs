@@ -194,8 +194,8 @@ pub mod piv_import;
 pub use piv::{
     random_chuid_guid, random_management_key, self_test_wanted_pin, CertCompression, CertImport,
     CertUnreadable, CurrentMgmtAuth, FactoryResetOutcome, FactoryResetPlan, PinProtectMaintenance,
-    PivResetPreview, PivRetiredSlots, PivSession, PivSessionState, PivSlotDetail, PivSlotStatus,
-    PivStatus, PivStatusDetailed, SlotKeyPresence,
+    PivAppletIdentity, PivResetPreview, PivRetiredSlots, PivSession, PivSessionState,
+    PivSlotDetail, PivSlotStatus, PivStatus, PivStatusDetailed, SlotKeyPresence,
 };
 
 /// Fuzzing-only entry points for the compressed-certificate reader. Not

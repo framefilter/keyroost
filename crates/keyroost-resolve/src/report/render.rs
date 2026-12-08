@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
-    PartOutcome, PgpSlotFacts, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
+    PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
 };
 use super::redact::{
     redact_device_text, sanitize_text, serial_agreement, shorten_serial, KnownSerials,
@@ -208,27 +208,11 @@ fn version3(v: Option<(u8, u8, u8)>) -> String {
     or_unavailable(v.map(|(a, b, c)| format!("{a}.{b}.{c}")))
 }
 
-fn retries(n: Option<u8>) -> String {
-    match n {
-        Some(0) => "0 (blocked)".to_string(),
-        Some(n) => n.to_string(),
-        None => UNAVAILABLE.to_string(),
-    }
-}
-
 fn yes_no(b: bool) -> &'static str {
     if b {
         "yes"
     } else {
         "no"
-    }
-}
-
-fn clock_drift(s: i64) -> String {
-    if s == 0 {
-        "0 s".to_string()
-    } else {
-        format!("{s:+} s")
     }
 }
 
@@ -281,18 +265,11 @@ fn fido_rows(f: &FidoFacts) -> Rows {
         r.add("Caps", caps.clone());
     }
     match &f.info {
-        Some(info) => {
-            let pin = match info.option("clientPin") {
-                Some(b) => yes_no(b),
-                None => UNAVAILABLE,
-            };
-            r.add("PIN set", pin);
-            r.rows.extend(
-                fido_info_rows(info)
-                    .into_iter()
-                    .map(|(k, v)| (k.to_string(), v, Clean::Known)),
-            );
-        }
+        Some(info) => r.rows.extend(
+            fido_info_rows(info)
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v, Clean::Known)),
+        ),
         None => r
             .notes
             .push("(device is U2F-only; CTAP2 GetInfo not available)".to_string()),
@@ -303,17 +280,7 @@ fn fido_rows(f: &FidoFacts) -> Rows {
 fn oath_rows(f: &OathFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Version", version3(f.version));
-    r.add("Password", if f.password_set { "set" } else { "not set" });
     r
-}
-
-fn pgp_slots(slots: &[PgpSlotFacts; 3], each: impl Fn(&PgpSlotFacts) -> String) -> String {
-    format!(
-        "sig={} dec={} aut={}",
-        each(&slots[0]),
-        each(&slots[1]),
-        each(&slots[2])
-    )
 }
 
 fn openpgp_rows(f: &OpenPgpFacts) -> Rows {
@@ -335,27 +302,8 @@ fn openpgp_rows(f: &OpenPgpFacts) -> Rows {
             .as_deref()
             .map_or_else(|| "(none)".to_string(), shorten_serial),
     );
-    r.add(
-        "Key algorithms",
-        pgp_slots(&f.slots, |s| s.algorithm.clone()),
-    );
-    r.add(
-        "Keys",
-        pgp_slots(&f.slots, |s| {
-            match s.key_present {
-                Some(true) => "present",
-                Some(false) => "absent",
-                None => "unknown",
-            }
-            .to_string()
-        }),
-    );
-    let (pw1, rc, pw3) = f.tries;
-    r.add("PIN retries", format!("PW1={pw1} RC={rc} PW3={pw3}"));
-    r.add(
-        "Reset code",
-        if f.reset_code_set { "set" } else { "not set" },
-    );
+    let [sig, dec, aut] = &f.algorithms;
+    r.add("Key algorithms", format!("sig={sig} dec={dec} aut={aut}"));
     r.add("KDF", or_unavailable(f.kdf.clone()));
     r
 }
@@ -369,24 +317,6 @@ fn piv_rows(f: &PivFacts) -> Rows {
         or_unavailable(f.serial.as_deref().map(shorten_serial)),
     );
     r.add("Management key", or_unavailable(f.mgmt_key.clone()));
-    r.add("PIN retries", retries(f.pin_retries));
-    r.add("PUK retries", retries(f.puk_retries));
-    r.add("CHUID", if f.chuid_present { "present" } else { "(none)" });
-    if f.slots.is_empty() {
-        r.add("Slots", "(none)");
-    }
-    for s in &f.slots {
-        let alg = s
-            .algorithm
-            .as_deref()
-            .map(|a| format!(" ({a})"))
-            .unwrap_or_default();
-        let cert = if s.cert_present { "present" } else { "absent" };
-        r.add(
-            format!("Slot {}", s.slot),
-            format!("key {}{alg}, certificate {cert}", s.key),
-        );
-    }
     r
 }
 
@@ -411,7 +341,6 @@ fn yubikey_otp_rows(f: &YubiKeyOtpFacts) -> Rows {
 fn molto_rows(f: &MoltoFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Serial", shorten_serial(&f.serial));
-    r.add("Clock drift", clock_drift(f.clock_drift_s));
     r.add("Slots", "100 (0\u{2013}99)");
     r
 }
@@ -420,7 +349,6 @@ fn prog_rows(f: &ProgFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Model", or_unavailable(f.model.clone()));
     r.add("Serial", shorten_serial(&f.serial));
-    r.add("Clock drift", clock_drift(f.clock_drift_s));
     r
 }
 
@@ -554,10 +482,6 @@ mod tests {
         0xD2, 0x76, 0x00, 0x01, 0x24, 0x01, 0x03, 0x04, 0x00, 0x06, 0xDE, 0xAD, 0x12, 0x34, 0x00,
         0x00,
     ];
-    const SEEDED_GUID: [u8; 16] = [
-        0x5E, 0xED, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
-        0xDD,
-    ];
 
     fn part(label: &'static str, value: &str) -> SerialPart {
         SerialPart {
@@ -570,10 +494,8 @@ mod tests {
         OpenPgpFacts::from_parts(
             &PGP_AID,
             ["RSA-2048".into(), "ECC P-256".into(), "none".into()],
-            (3, 0, 3),
             Some("off".into()),
             Some("3735949876".into()),
-            [Some(true), Some(true), None],
         )
     }
 
@@ -620,27 +542,20 @@ mod tests {
             ccid: true,
         };
         f.openpgp = Some(PartOutcome::Done(pgp()));
-        let mut status = keyroost_transport::PivStatus::default();
-        status.serial = Some(0x1234_5678_9ABC);
-        status.chuid = Some(keyroost_piv::Chuid {
-            fasc_n: vec![0xD4, 0x32, 0x10, 0x5E, 0xED, 0x42, 0x42, 0x42],
-            guid: SEEDED_GUID.to_vec(),
-            expiration: b"20301231".to_vec(),
-            signature: Vec::new(),
-            lrc: Vec::new(),
-        });
-        let piv = PivFacts::from_status(
-            &status,
-            &[],
-            &[],
-            Some(keyroost_piv::MgmtAlg::Aes192),
-            Some(3),
-        );
+        let mut id = keyroost_transport::PivAppletIdentity::default();
+        id.serial = Some(0x1234_5678_9ABC);
+        let piv = PivFacts::from_identity(&id, Some(keyroost_piv::MgmtAlg::Aes192));
         f.piv = Some(PartOutcome::Done(piv));
         f.molto = Some(PartOutcome::Done(MoltoFacts {
             serial: "SEEDM0LT0987654".into(),
-            clock_drift_s: 2,
         }));
+        f.prog = Some(PartOutcome::Done(ProgFacts {
+            model: Some("C301".into()),
+            serial: "SEEDPR0G5550123".into(),
+        }));
+        f.atr = Some(PartOutcome::Done(vec![
+            0x3B, 0x88, 0x80, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC,
+        ]));
         f.fido = Some(PartOutcome::Failed(
             "reader Token2 PIN+ (SEED20220712345) 00 00 not answering".into(),
         ));
@@ -655,11 +570,11 @@ mod tests {
             "20015998343868",
             "123456789ABC",
             "SEEDM0LT0987654",
+            "SEEDPR0G5550123",
         ] {
             f.known.add(s);
         }
         let text = render_key(&f);
-        let guid_hex: String = SEEDED_GUID.iter().map(|b| format!("{b:02X}")).collect();
         let upper = text.to_ascii_uppercase();
         for seeded in [
             "SEED20220712345",
@@ -668,10 +583,10 @@ mod tests {
             "20015998343868",
             "123456789ABC",
             "SEEDM0LT0987654",
+            "SEEDPR0G5550123",
             "D2760001240103",
             "DEAD1234",
-            guid_hex.as_str(),
-            "5EED0011-2233",
+            "12 34 56 78 9A BC",
             "My Bank Key",
         ] {
             assert!(
@@ -683,7 +598,54 @@ mod tests {
         // Each seeded field still says something, shortened.
         assert!(text.contains("15 chars, ends …2345"), "{text}");
         assert!(text.contains("14 chars, ends …0123"), "{text}");
-        assert_eq!(row(&text, "CHUID"), Some("present"));
+        assert_eq!(row(&text, "Management key"), Some("AES-192"));
+    }
+
+    /// The report says what the key is and supports, never the state it is
+    /// in: no PIN or PUK retries, no password or reset code, no keys or
+    /// certificates held, no CHUID, no clock.
+    #[test]
+    fn report_shows_no_key_state() {
+        let mut f = base();
+        f.fido = Some(PartOutcome::Done(FidoFacts {
+            firmware: Some("5.7.1".into()),
+            hid_caps: None,
+            info: Some(keyroost_ctap::AuthenticatorInfo {
+                versions: vec!["FIDO_2_1".into()],
+                options: vec![("clientPin".into(), true)],
+                ..Default::default()
+            }),
+        }));
+        f.oath = Some(PartOutcome::Done(OathFacts {
+            version: Some((5, 7, 1)),
+        }));
+        f.openpgp = Some(PartOutcome::Done(pgp()));
+        let mut id = keyroost_transport::PivAppletIdentity::default();
+        id.serial = Some(12345678);
+        f.piv = Some(PartOutcome::Done(PivFacts::from_identity(&id, None)));
+        f.molto = Some(PartOutcome::Done(MoltoFacts {
+            serial: "MOLTO0001".into(),
+        }));
+        f.prog = Some(PartOutcome::Done(ProgFacts {
+            model: None,
+            serial: "PROG0001".into(),
+        }));
+        let text = render_key(&f);
+        for label in [
+            "PIN set",
+            "Password",
+            "PIN retries",
+            "PUK retries",
+            "Reset code",
+            "Keys",
+            "CHUID",
+            "Clock drift",
+        ] {
+            assert_eq!(row(&text, label), None, "{label}:\n{text}");
+        }
+        assert!(!text.lines().any(|l| l.starts_with("Slot ")), "{text}");
+        // The FIDO2 options still say whether a PIN is set.
+        assert_eq!(row(&text, "Options"), Some("clientPin=true"));
     }
 
     #[test]
@@ -709,7 +671,6 @@ mod tests {
             text.contains("cb69481e-8ff7-4039-93ec-0a2729a154a8"),
             "{text}"
         );
-        assert_eq!(row(&text, "PIN set"), Some("yes"));
         assert_eq!(row(&text, "Caps"), Some("WINK+CBOR (raw 0x05)"));
     }
 
@@ -723,7 +684,6 @@ mod tests {
         }));
         let text = render_key(&f);
         assert!(text.contains("U2F-only"), "{text}");
-        assert_eq!(row(&text, "PIN set"), None);
     }
 
     #[test]
@@ -745,10 +705,6 @@ mod tests {
         assert_eq!(
             row(&text, "Key algorithms"),
             Some("sig=RSA-2048 dec=ECC P-256 aut=none")
-        );
-        assert_eq!(
-            row(&text, "Keys"),
-            Some("sig=present dec=present aut=unknown")
         );
         assert_eq!(row(&text, "Manufacturer"), Some("Yubico (0x0006)"));
         for heading in ["OATH", "PIV", "OpenPGP", "CanoKey"] {
@@ -788,18 +744,14 @@ mod tests {
         let p = pgp();
         assert_eq!(p.version, Some((3, 4)));
         assert_eq!(p.manufacturer, Some(0x0006));
-        assert!(!p.reset_code_set);
         let short = OpenPgpFacts::from_parts(
             &PGP_AID[..5],
             ["none".into(), "none".into(), "none".into()],
-            (3, 1, 3),
             None,
             None,
-            [None; 3],
         );
         assert_eq!(short.version, None);
         assert_eq!(short.manufacturer, None);
-        assert!(short.reset_code_set);
     }
 
     #[test]
@@ -909,13 +861,14 @@ mod tests {
         f.yubikey_otp = Some(PartOutcome::Done(YubiKeyOtpFacts { serial_read: true }));
         f.oath = Some(PartOutcome::Done(OathFacts {
             version: Some((5, 7, 1)),
-            password_set: false,
         }));
         f.canokey = Some(PartOutcome::Done(CanoKeyFacts { firmware: None }));
         f.prog = Some(PartOutcome::Done(ProgFacts {
             model: Some("C301".into()),
             serial: "1234567890".into(),
-            clock_drift_s: -3,
+        }));
+        f.molto = Some(PartOutcome::Done(MoltoFacts {
+            serial: "TKN212345678".into(),
         }));
         let text = render_key(&f);
         assert_eq!(row(&text, "ATR"), Some("3B 8F 01"));
@@ -923,18 +876,15 @@ mod tests {
         assert_eq!(block(&text, "Token2 OTP"), ["Applet: answers"]);
         assert_eq!(block(&text, "Feitian OTP"), ["Version: 1.2.3"]);
         assert_eq!(block(&text, "YubiKey OTP"), ["Serial read: yes"]);
-        assert_eq!(
-            block(&text, "OATH"),
-            ["Version:  5.7.1", "Password: not set"]
-        );
+        assert_eq!(block(&text, "OATH"), ["Version: 5.7.1"]);
         assert_eq!(block(&text, "CanoKey"), ["Firmware: (unavailable)"]);
         assert_eq!(
             block(&text, "Programmable token"),
-            [
-                "Model:       C301",
-                "Serial:      10 digits, ends …7890",
-                "Clock drift: -3 s",
-            ]
+            ["Model:  C301", "Serial: 10 digits, ends …7890"]
+        );
+        assert_eq!(
+            block(&text, "Molto2"),
+            ["Serial: 12 chars, ends …5678", "Slots:  100 (0\u{2013}99)"]
         );
 
         f.atr = Some(PartOutcome::Done(Vec::new()));

@@ -403,6 +403,24 @@ impl std::fmt::Display for CertUnreadable {
     }
 }
 
+/// What a PIV applet says it is, as [`PivSession::applet_identity`] reads
+/// it: the fields of [`PivStatus`] that name the applet, without the reads
+/// of its state (PIN retries, CHUID, slots).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct PivAppletIdentity {
+    /// As [`PivStatus::applet_fingerprint`].
+    pub applet_fingerprint: keyroost_piv::fingerprint::AppletFingerprint,
+    /// As [`PivStatus::applet_name`].
+    pub applet_name: String,
+    /// As [`PivStatus::version`].
+    pub version: Option<Vec<u8>>,
+    /// As [`PivStatus::version_firmware`].
+    pub version_firmware: Option<Vec<u8>>,
+    /// As [`PivStatus::serial`].
+    pub serial: Option<u128>,
+}
+
 /// What [`PivSession::retired_slots`] read of the twenty retired slots
 /// (82–95).
 #[non_exhaustive]
@@ -2803,6 +2821,27 @@ impl<'tx> PivSession<'tx> {
         AppletFingerprintResult {
             fingerprint: id,
             name: name.unwrap_or_default(),
+            version,
+            version_firmware,
+            serial,
+        }
+    }
+
+    /// What the applet says it is: the identity [`Self::status`] starts
+    /// with (fingerprint, name, versions, serial), read once per session and
+    /// cached, without the reads of the card's state that follow it there.
+    /// No PIN, no touch.
+    pub fn applet_identity(&mut self) -> PivAppletIdentity {
+        let AppletFingerprintResult {
+            fingerprint,
+            name,
+            version,
+            version_firmware,
+            serial,
+        } = self.applet_fingerprint();
+        PivAppletIdentity {
+            applet_fingerprint: fingerprint,
+            applet_name: name,
             version,
             version_firmware,
             serial,
