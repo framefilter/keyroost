@@ -528,7 +528,7 @@ keyroostctl fido pin status --json</code></pre>
     <div class="kr-table-wrap"><table class="kr-table">
       <tr><th>Command</th><th>What it does</th></tr>
       <tr><td><code>keyroostctl oath list</code></td><td>List the credentials stored on the key</td></tr>
-      <tr><td><code>keyroostctl oath code</code></td><td>Print the current TOTP code for a credential. How long it is valid follows on stderr; a code that waits for a touch is read 10 seconds ahead</td></tr>
+      <tr><td><code>keyroostctl oath code</code></td><td>Print the current TOTP code for a credential</td></tr>
       <tr><td><code>keyroostctl oath add</code></td><td>Add (provision) a TOTP or HOTP credential</td></tr>
       <tr><td><code>keyroostctl oath import</code></td><td>Add every code in an authenticator export to this key&#x27;s OATH storage</td></tr>
       <tr><td><code>keyroostctl oath delete</code></td><td>Delete a credential by name. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>
@@ -542,7 +542,7 @@ keyroostctl fido pin status --json</code></pre>
     <div class="kr-table-wrap"><table class="kr-table">
       <tr><th>Command</th><th>What it does</th></tr>
       <tr><td><code>keyroostctl otp list</code></td><td>List the OTP entries stored on the key, with their live codes where the device returns them (TOTP without button-press)</td></tr>
-      <tr><td><code>keyroostctl otp code</code></td><td>Print the current code for one entry, identified by app and account. A button-required entry will prompt for a touch, and its TOTP code is read 10 seconds ahead. How long a TOTP code is valid follows on stderr</td></tr>
+      <tr><td><code>keyroostctl otp code</code></td><td>Print the current code for one entry, identified by app and account. A button-required entry will prompt for a touch</td></tr>
       <tr><td><code>keyroostctl otp add</code></td><td>Add (or overwrite) an OTP entry</td></tr>
       <tr><td><code>keyroostctl otp import</code></td><td>Add every code in an authenticator export to this key&#x27;s OTP storage</td></tr>
       <tr><td><code>keyroostctl otp delete</code></td><td>Delete one OTP entry by app and account. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>
@@ -570,7 +570,7 @@ keyroostctl fido pin status --json</code></pre>
       <tr><th>Command</th><th>What it does</th></tr>
       <tr><td><code>keyroostctl feitian info</code></td><td>Show the applet version and which slots have an access code</td></tr>
       <tr><td><code>keyroostctl feitian list</code></td><td>List the accounts stored on the key</td></tr>
-      <tr><td><code>keyroostctl feitian code</code></td><td>Print the current code for one account, identified by app and account. The key computes it once it is touched; a TOTP code is read 10 seconds ahead, and how long it is valid follows on stderr</td></tr>
+      <tr><td><code>keyroostctl feitian code</code></td><td>Print the current code for one account, identified by app and account. The key computes it once it is touched</td></tr>
       <tr><td><code>keyroostctl feitian add</code></td><td>Add a TOTP or HOTP account to the key&#x27;s default slot</td></tr>
       <tr><td><code>keyroostctl feitian import</code></td><td>Add every code in an authenticator export to this key&#x27;s default slot</td></tr>
       <tr><td><code>keyroostctl feitian delete</code></td><td>Delete one account by app and account. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>

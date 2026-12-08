@@ -21,7 +21,7 @@ mod settings;
 mod ui;
 mod vault_pane;
 use ftotp_pane::FtotpState;
-use keyroost_proto::code_window::CodeWindow;
+use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use otp_pane::OtpState;
 use settings::{Settings, SidebarSetting};
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
@@ -10554,11 +10554,26 @@ impl App {
                 // apply_oath_rows).
                 wipe(&mut app.oath.password_input);
                 match result {
-                    Ok(Some((code, window))) => {
+                    Ok(Some((mut code, window))) => {
                         // This password worked (or none was needed): retain it,
                         // like a successful listing does.
                         app.oath.unlocked_password = Some(password);
-                        if let Some(row) = app.oath.creds.iter_mut().find(|r| r.name == cred) {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if window.is_some_and(|w| w.expired(now)) {
+                            // The touch came after the code's window ended:
+                            // say so, as the Feitian OTP tab does, rather
+                            // than drop it unseen.
+                            wipe(&mut code);
+                            app.log(
+                                Severity::Err,
+                                format!("Authenticator: {WINDOW_ENDED_DURING_TOUCH}"),
+                            );
+                            app.oath.error = Some(WINDOW_ENDED_DURING_TOUCH.into());
+                        } else if let Some(row) = app.oath.creds.iter_mut().find(|r| r.name == cred)
+                        {
                             row.code = Some(code);
                             row.window = window;
                         }

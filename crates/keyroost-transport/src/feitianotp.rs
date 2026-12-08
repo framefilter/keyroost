@@ -13,6 +13,7 @@ use crate::recover::{self, FirstContact};
 use crate::TransportError;
 use keyroost_ctap::hid::{CtapHidDevice, CTAPHID_MSG};
 use keyroost_feitianotp as fotp;
+use keyroost_proto::code_window::CodeWindow;
 use pcsc::Card;
 use zeroize::Zeroizing;
 
@@ -427,9 +428,9 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// `code`, computed for the window `asked` falls in, with that window, until
-/// `now` is past it (before it began is fine: a code read ahead); else wiped
-/// and refused.
+/// `code`, computed for the window `asked` falls in, with that window's
+/// number (`asked` / `period`, the TOTP counter), until `now` is past it
+/// (before it began is fine: a code read ahead); else wiped and refused.
 fn window_not_ended(
     mut code: fotp::OtpCode,
     asked: u64,
@@ -437,12 +438,11 @@ fn window_not_ended(
     period: u32,
 ) -> Result<(fotp::OtpCode, u64), TransportError> {
     let period = u64::from(period.max(1));
-    let window = asked / period;
-    if now / period > window {
+    if CodeWindow::for_time(asked, period).expired(now) {
         zeroize::Zeroize::zeroize(&mut code.code);
         return Err(TransportError::FeitianOtpWindowEnded);
     }
-    Ok((code, window))
+    Ok((code, asked / period))
 }
 
 /// Read every slot through `exchange` (one APDU in, `(payload, sw)` out).

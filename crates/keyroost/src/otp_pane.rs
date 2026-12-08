@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use keyroost_proto::code_window::CodeWindow;
+use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use keyroost_transport::{OtpTransportError, Token2OtpSession};
 
 use crate::ui::theme::{self, BtnKind, Palette};
@@ -1569,6 +1569,12 @@ impl App {
                     return;
                 }
                 match result {
+                    // The touch came after the code's window ended: say so,
+                    // as the Feitian OTP tab does, rather than drop it unseen
+                    // (it wipes itself as it goes).
+                    Ok(Some(code)) if !code.shown_at(unix_now()) => {
+                        app.otp_failed(WINDOW_ENDED_DURING_TOUCH.into());
+                    }
                     Ok(Some(code)) => {
                         app.otp.touch_codes.insert(key, code);
                     }

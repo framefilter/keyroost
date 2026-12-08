@@ -13,8 +13,17 @@
 /// How far ahead a touch read computes its code, as Yubico Authenticator
 /// does: one read in the last seconds of a window gets the next window's
 /// code (services accept it) instead of one that is about to expire. Each
-/// touch read sends the key the time to compute the code for.
+/// touch read sends the key the time to compute the code for. A credential
+/// with a short period reads ahead a third of it at most
+/// ([`CodeWindow::touch_read`]), so its code is never more than one window
+/// ahead.
 pub const TOUCH_READ_AHEAD_SECS: u64 = 10;
+
+/// Why a code read with a touch is refused: the key answered after the
+/// window it computed the code for had ended. The same words wherever a
+/// touch code is read (the CLI's code commands, the app's tabs).
+pub const WINDOW_ENDED_DURING_TOUCH: &str =
+    "that code's time window ended while the key waited for the touch; read it again";
 
 /// The time window of a TOTP code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +56,11 @@ impl CodeWindow {
     }
 
     /// A touch read starting at `now` (Unix seconds) for a `period`-second
-    /// credential: the time to send the key
-    /// ([`TOUCH_READ_AHEAD_SECS`] ahead), and the window of the code it
-    /// computes for that time.
+    /// credential: the time to send the key ([`TOUCH_READ_AHEAD_SECS`]
+    /// ahead, or a third of the period when that is less), and the window of
+    /// the code it computes for that time.
     pub fn touch_read(now: u64, period: u64) -> (u64, Self) {
-        let at = now + TOUCH_READ_AHEAD_SECS;
+        let at = now + TOUCH_READ_AHEAD_SECS.min(period.max(1) / 3);
         (at, Self::for_time(at, period))
     }
 
@@ -125,6 +134,27 @@ mod tests {
         assert!(w.shown_at(START + 59));
         assert!(w.expired(START + 60));
         assert_eq!(w.left(START + 60).0, 0);
+    }
+
+    /// A 5 s credential reads 1 s ahead, not 10: its code is for this
+    /// window, or in its last second for the next one, never two ahead.
+    #[test]
+    fn a_short_period_reads_ahead_less_than_one_window() {
+        let (at, w) = CodeWindow::touch_read(START + 2, 5);
+        assert_eq!((at, w.valid_until), (START + 3, Some(START + 5)));
+        assert_eq!(w.left(START + 2).0, 3);
+        let (at, w) = CodeWindow::touch_read(START + 4, 5);
+        assert_eq!((at, w.valid_until), (START + 5, Some(START + 10)));
+        assert_eq!(w.wait(START + 4), Some(1));
+        for t in START..START + 5 {
+            let (_, w) = CodeWindow::touch_read(t, 5);
+            assert!(w.wait(t).unwrap_or(0) <= 1, "read at +{}", t - START);
+        }
+        // 1 and 2 s periods don't read ahead at all.
+        assert_eq!(CodeWindow::touch_read(START + 1, 2).0, START + 1);
+        // 30 and 60 s periods read the full 10 s ahead.
+        assert_eq!(CodeWindow::touch_read(START, 30).0, START + 10);
+        assert_eq!(CodeWindow::touch_read(START, 60).0, START + 10);
     }
 
     #[test]
