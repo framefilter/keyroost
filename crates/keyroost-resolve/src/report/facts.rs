@@ -41,6 +41,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for PartOutcome<T> {
 /// The key's USB side, as enumeration sees it. Reading it sends nothing.
 /// No `Debug`: a product string can carry a serial.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct UsbFacts {
     pub vid_pid: Option<(u16, u16)>,
     /// The USB product string.
@@ -53,6 +54,7 @@ pub struct UsbFacts {
 
 /// The FIDO2 part: CTAPHID facts and getInfo.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct FidoFacts {
     pub firmware: Option<String>,
     /// The CTAPHID capability flags as `fido info` words them.
@@ -63,6 +65,7 @@ pub struct FidoFacts {
 
 /// The OATH applet: its version and whether a password is set.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct OathFacts {
     pub version: Option<(u8, u8, u8)>,
     pub password_set: bool,
@@ -70,6 +73,7 @@ pub struct OathFacts {
 
 /// One OpenPGP key slot.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct PgpSlotFacts {
     /// The algorithm attributes as `openpgp info` words them.
     pub algorithm: String,
@@ -79,6 +83,7 @@ pub struct PgpSlotFacts {
 
 /// The OpenPGP applet.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct OpenPgpFacts {
     /// Card spec version from the AID (`(3, 4)`).
     pub version: Option<(u8, u8)>,
@@ -163,6 +168,7 @@ pub fn pgp_key_present(fingerprint: &[u8; 20], key_read: Option<bool>) -> Option
 
 /// One PIV slot: occupancy only, never a certificate's subject or contents.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct PivSlotFacts {
     /// The slot as `piv info` names it (`authentication (9A)`).
     pub slot: String,
@@ -175,6 +181,7 @@ pub struct PivSlotFacts {
 
 /// The PIV applet.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct PivFacts {
     /// Applet name and fingerprint, as `piv info` prints them.
     pub applet: String,
@@ -260,24 +267,28 @@ impl PivFacts {
 
 /// The Feitian OTP applet.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct FeitianOtpFacts {
     pub version: Option<(u8, u8, u8)>,
 }
 
 /// The CanoKey admin applet.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct CanoKeyFacts {
     pub firmware: Option<String>,
 }
 
 /// The YubiKey OTP/management serial read.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct YubiKeyOtpFacts {
     pub serial_read: bool,
 }
 
 /// A Molto2 (100 slots, 0–99).
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct MoltoFacts {
     /// The full serial; shortened when rendered.
     pub serial: String,
@@ -287,6 +298,7 @@ pub struct MoltoFacts {
 
 /// A single-profile programmable token.
 #[derive(Clone, Default)]
+#[non_exhaustive]
 pub struct ProgFacts {
     pub model: Option<String>,
     /// The full serial; shortened when rendered.
@@ -298,6 +310,7 @@ pub struct ProgFacts {
 /// Everything the report says about one key. A part set to `None` is one
 /// the key doesn't have.
 #[derive(Default)]
+#[non_exhaustive]
 pub struct KeyFacts {
     /// The key's number in `list`; `None` when the report covers one key.
     pub number: Option<usize>,

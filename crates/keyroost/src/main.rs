@@ -7413,10 +7413,11 @@ fn compat_report_header() -> keyroost_resolve::report::ReportHeader {
 }
 
 /// The compatibility report for `dev`, built by the same code as the CLI's
-/// `doctor --report`. Reads the key, for up to several seconds: run it on
-/// the worker, never in a frame.
-fn compat_report_text(dev: &Device) -> String {
-    keyroost_resolve::report::key_report(dev, &compat_report_header())
+/// `doctor --report`; the serials of every key in `connected` and in the
+/// `readers`' names are shortened in it too. Reads the key, for up to
+/// several seconds: run it on the worker, never in a frame.
+fn compat_report_text(dev: &Device, connected: &[Device], readers: &[String]) -> String {
+    keyroost_resolve::report::key_report(dev, connected, readers, &compat_report_header())
 }
 
 /// The compatibility report card's text: a Molto2 or a programmable token
@@ -7440,11 +7441,13 @@ impl App {
     /// runs is refused and says so, as every key button's is.
     fn spawn_compat_report(&mut self, dev: &Device) {
         let target = dev.clone();
+        let connected = self.devices.clone();
         // Set before queueing: with no worker (tests) the job, and its
         // finish, run inside the call.
         let before = self.compat_report_on.replace(dev.id.clone());
         let queued = self.spawn_job_on(Some(&dev.id), COMPAT_REPORT_JOB, move || {
-            let text = compat_report_text(&target);
+            let readers = keyroost_transport::Session::list_readers().unwrap_or_default();
+            let text = compat_report_text(&target, &connected, &readers);
             Box::new(move |app: &mut App| app.finish_compat_report(text))
         });
         if !queued {
@@ -36198,16 +36201,21 @@ mod tests {
     /// program named `keyroost`, and the key's name never in it.
     #[test]
     fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
-        use keyroost_resolve::report::{header_text, key_section, Budget, SharedReads};
+        use keyroost_resolve::report::{
+            header_text, key_section, known_serials, Budget, SharedReads,
+        };
         // No reader, no FIDO node, no capabilities: nothing is read from
         // any key.
         let dev = test_key("k", "1234567890", Some("Desk Key Alpha"));
-        let text = compat_report_text(&dev);
+        let other = test_key("o", "OTHERKEY0042", Some("Desk Key Beta"));
+        let connected = [dev.clone(), other];
+        let text = compat_report_text(&dev, &connected, &[]);
         let budget = Budget::default();
+        let shared = SharedReads::with_known(known_serials(&connected, &[]));
         let cli = format!(
             "{}\n\n{}",
             header_text(&compat_report_header(), &budget),
-            key_section(&dev, None, &budget, &SharedReads::new())
+            key_section(&dev, None, &budget, &shared)
         );
         assert_eq!(text, cli);
         assert!(

@@ -1,4 +1,6 @@
-//! The paste-able, privacy-safe compatibility report behind `doctor --report`.
+//! The paste-able compatibility report behind `doctor --report`. It leaves
+//! out names, accounts, passkeys and certificate details, and shortens
+//! serial numbers.
 //!
 //! The CLI and the desktop app both build the report through this module, so
 //! the two cannot drift. Everything but `collect` is pure: no hardware, no
@@ -16,11 +18,11 @@ pub use facts::{
 };
 
 pub use collect::{
-    collect_key, header_text, key_report, key_section, known_serials, os_description, os_line,
-    parse_os_release, parse_windows_ver, run_part, Budget, ReportHeader, SharedReads,
+    collect_key, header_text, key_report, key_section, known_serials, os_description, run_part,
+    Budget, ReportHeader, SharedReads,
 };
 pub use redact::{
-    home_relative, redact_device_text, sanitize_text, serial_agreement, serials_agree,
+    config_file_text, home_relative, redact_device_text, sanitize_text, serial_agreement,
     shorten_serial, KnownSerials, SerialAgreement, SerialPart,
 };
 pub use render::{cose_algorithm_name, fido_info_rows, hid_cap_words, hid_caps_text, render_key};

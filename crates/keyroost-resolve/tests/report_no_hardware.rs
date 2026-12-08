@@ -31,6 +31,8 @@ fn key_report_with_no_hardware_still_renders() {
     };
     let text = key_report(
         &dev,
+        std::slice::from_ref(&dev),
+        &["Vendor Model (1234567890) 00 00".to_string()],
         &ReportHeader {
             program: "keyroostctl",
             version: "0.0.0",

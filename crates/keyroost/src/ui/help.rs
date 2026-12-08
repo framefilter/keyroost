@@ -211,7 +211,7 @@ pub fn help(topic: &str) -> Option<&'static Help> {
         },
         "compat-report" => &Help {
             title: "Compatibility report",
-            body: "Plain text to paste into a device-support issue: the key's model, USB IDs, firmware and how each of its parts (FIDO2, OATH, PIV and so on) answers, using only reads keyroost already makes. keyroost only reads from the key for this: it asks for no PIN or touch and writes nothing. Names, accounts, passkeys, codes and certificates are left out, and serials are shortened. keyroostctl doctor --report prints the same for every connected key.",
+            body: "Plain text to paste into a device-support issue: the key's model, USB IDs, firmware and how each of its parts (FIDO2, OATH, PIV and so on) answers, using only reads keyroost already makes. keyroost only reads from the key for this: it asks for no PIN or touch and writes nothing. keyroost leaves out names, accounts, passkeys, codes and certificates, and shortens serials; read it over before you post it. keyroostctl doctor --report prints the same for each connected key, after an environment check.",
             slug: "",
         },
         "policy" => &Help {

@@ -54,9 +54,82 @@ pub fn sanitize_text(s: &str) -> String {
 }
 
 /// The serials this run knows about, so they can be found inside free text.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct KnownSerials {
     serials: Vec<String>,
+}
+
+/// Serials shorter than this are replaced only where they stand alone
+/// ([`KnownSerials::redact`]).
+const SHORT_SERIAL: usize = 8;
+
+/// Byte forms shorter than this are not looked for in binary data
+/// ([`KnownSerials::mask_bytes`]): they would match unrelated bytes.
+const MIN_BYTE_FORM: usize = 3;
+
+/// Whether the byte at `at`, next to a match, continues a group of letters
+/// and digits: it is one, or it is a `:` or `.` with one beyond it (looking
+/// away from the match: `toward_start` for a byte before it), as in
+/// `1050:0407` or `5.7.1`.
+fn joins_group(bytes: &[u8], at: usize, toward_start: bool) -> bool {
+    let Some(&b) = bytes.get(at) else {
+        return false;
+    };
+    if b.is_ascii_alphanumeric() {
+        return true;
+    }
+    if b != b':' && b != b'.' {
+        return false;
+    }
+    let beyond = if toward_start {
+        at.checked_sub(1)
+    } else {
+        Some(at + 1)
+    };
+    beyond
+        .and_then(|i| bytes.get(i))
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+}
+
+/// Whether `text[start..end]` stands alone: no letter, digit, or `:`/`.`
+/// joined group continues it on either side.
+fn stands_alone(text: &str, start: usize, end: usize) -> bool {
+    let bytes = text.as_bytes();
+    let before = start
+        .checked_sub(1)
+        .is_some_and(|i| joins_group(bytes, i, true));
+    let after = joins_group(bytes, end, false);
+    !before && !after
+}
+
+/// `text` as bytes when it is hex (a `0x` prefix allowed; an odd length
+/// gets a leading zero).
+fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let s = strip_hex_prefix(text);
+    if !is_hex(s) {
+        return None;
+    }
+    let padded = if s.len() % 2 == 1 {
+        format!("0{s}")
+    } else {
+        s.to_string()
+    };
+    (0..padded.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&padded[i..i + 2], 16).ok())
+        .collect()
+}
+
+/// `text` read as a decimal number, as its big-endian bytes without
+/// leading zeros.
+fn decimal_bytes(text: &str) -> Option<Vec<u8>> {
+    if text.is_empty() || !text.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u128 = text.parse().ok()?;
+    let bytes = n.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0)?;
+    Some(bytes[first..].to_vec())
 }
 
 impl KnownSerials {
@@ -73,8 +146,17 @@ impl KnownSerials {
         }
     }
 
+    /// Remember every serial `other` knows.
+    pub fn extend(&mut self, other: &KnownSerials) {
+        for s in &other.serials {
+            self.add(s);
+        }
+    }
+
     /// Replace every case-insensitive occurrence of each known serial
-    /// (longest first) with its shortened form.
+    /// (longest first) with its shortened form. A serial shorter than eight
+    /// characters is replaced only where it stands alone, not inside a
+    /// longer group of letters and digits (the `0407` of `1050:0407`).
     pub fn redact(&self, text: &str) -> String {
         let mut order: Vec<&String> = self.serials.iter().collect();
         order.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -82,19 +164,61 @@ impl KnownSerials {
         for serial in order {
             let needle = serial.to_ascii_lowercase();
             let short = shorten_serial(serial);
+            let whole_only = serial.chars().count() < SHORT_SERIAL;
             let hay = out.to_ascii_lowercase(); // same byte offsets as `out`
             let mut result = String::with_capacity(out.len());
-            let mut last = 0;
-            while let Some(pos) = hay[last..].find(&needle) {
-                let start = last + pos;
-                result.push_str(&out[last..start]);
+            let (mut copied, mut from) = (0, 0);
+            while let Some(pos) = hay[from..].find(&needle) {
+                let start = from + pos;
+                let end = start + needle.len();
+                if whole_only && !stands_alone(&out, start, end) {
+                    // Look again one character on.
+                    from = start + hay[start..].chars().next().map_or(1, char::len_utf8);
+                    continue;
+                }
+                result.push_str(&out[copied..start]);
                 result.push_str(&short);
-                last = start + needle.len();
+                copied = end;
+                from = end;
             }
-            result.push_str(&out[last..]);
+            result.push_str(&out[copied..]);
             out = result;
         }
         out
+    }
+
+    /// The byte forms of the known serials: hex text as its bytes, decimal
+    /// text as its number's bytes, and the text's own characters. Forms
+    /// shorter than three bytes are left out.
+    fn byte_forms(&self) -> Vec<Vec<u8>> {
+        let mut forms: Vec<Vec<u8>> = Vec::new();
+        for s in &self.serials {
+            let candidates = [hex_bytes(s), decimal_bytes(s), Some(s.as_bytes().to_vec())];
+            for f in candidates.into_iter().flatten() {
+                if f.len() >= MIN_BYTE_FORM && !forms.contains(&f) {
+                    forms.push(f);
+                }
+            }
+        }
+        forms
+    }
+
+    /// `bytes` with every run that spells a known serial masked (`None`),
+    /// for binary data such as an ATR, whose bytes may carry a serial.
+    pub fn mask_bytes(&self, bytes: &[u8]) -> Vec<Option<u8>> {
+        let mut masked = vec![false; bytes.len()];
+        for form in self.byte_forms() {
+            for (i, window) in bytes.windows(form.len()).enumerate() {
+                if window == form.as_slice() {
+                    masked[i..i + form.len()].iter_mut().for_each(|m| *m = true);
+                }
+            }
+        }
+        bytes
+            .iter()
+            .zip(masked)
+            .map(|(&b, m)| (!m).then_some(b))
+            .collect()
     }
 }
 
@@ -147,29 +271,57 @@ fn strip_home<'p>(path: &'p Path, home: &Path, fold_case: bool) -> Option<&'p Pa
     Some(rest.as_path())
 }
 
+/// `path` relative to `home` (`~/…`), or `None` when it lies outside it.
+fn under_home(path: &Path, home: Option<&Path>, fold_case: bool) -> Option<String> {
+    let home = home.filter(|h| !h.as_os_str().is_empty())?;
+    let rest = strip_home(path, home, fold_case)?;
+    Some(if rest.as_os_str().is_empty() {
+        "~".to_string()
+    } else {
+        format!("~{MAIN_SEPARATOR}{}", rest.display())
+    })
+}
+
 fn home_relative_with(path: &Path, home: Option<&Path>, fold_case: bool) -> String {
-    if let Some(home) = home.filter(|h| !h.as_os_str().is_empty()) {
-        if let Some(rest) = strip_home(path, home, fold_case) {
-            return if rest.as_os_str().is_empty() {
-                "~".to_string()
-            } else {
-                format!("~{MAIN_SEPARATOR}{}", rest.display())
-            };
-        }
-    }
-    path.display().to_string()
+    under_home(path, home, fold_case).unwrap_or_else(|| path.display().to_string())
+}
+
+/// This computer's home folder, and whether its paths ignore letter case.
+fn home_dir() -> (Option<std::ffi::OsString>, bool) {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    (std::env::var_os(var), cfg!(windows))
 }
 
 /// Show a path relative to the home directory (`~/…`) so a username in it
 /// never reaches the report. On Windows the home matches in any letter case.
+/// A path outside the home folder is shown as it is.
 pub fn home_relative(path: &Path) -> String {
-    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home = std::env::var_os(var);
-    home_relative_with(path, home.as_deref().map(Path::new), cfg!(windows))
+    let (home, fold_case) = home_dir();
+    home_relative_with(path, home.as_deref().map(Path::new), fold_case)
+}
+
+fn config_file_text_with(path: &Path, home: Option<&Path>, fold_case: bool) -> String {
+    under_home(path, home, fold_case).unwrap_or_else(|| {
+        let name = path.file_name().map_or_else(
+            || "the file".to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        format!("{name} (in the config folder)")
+    })
+}
+
+/// A file in keyroost's config folder as the report shows it: relative to
+/// the home folder ([`home_relative`]); outside it (a config folder set
+/// elsewhere), the file's name alone, since that folder's path may carry a
+/// username too.
+pub fn config_file_text(path: &Path) -> String {
+    let (home, fold_case) = home_dir();
+    config_file_text_with(path, home.as_deref().map(Path::new), fold_case)
 }
 
 /// One serial read from one source (USB descriptor, PIV, OpenPGP, …). Holds a
 /// full serial, so it deliberately has no `Debug` or `Display`.
+#[non_exhaustive]
 pub struct SerialPart {
     pub label: &'static str,
     pub value: String,
@@ -204,7 +356,7 @@ fn normalize(s: &str) -> (String, bool) {
 /// leading zeros; or, when exactly one side is marked hex and the other is
 /// all digits, equal as hex versus decimal. Two all-digit strings compare as
 /// decimal only.
-pub fn serials_agree(a: &str, b: &str) -> bool {
+pub(crate) fn serials_agree(a: &str, b: &str) -> bool {
     let (na, ha) = normalize(a);
     let (nb, hb) = normalize(b);
     if na == nb {
@@ -402,6 +554,102 @@ mod tests {
         assert_eq!(
             home_relative_with(other, Some(home), cfg!(windows)),
             other.display().to_string()
+        );
+    }
+
+    #[test]
+    fn a_short_known_serial_inside_a_longer_group_stays() {
+        let mut k = KnownSerials::new();
+        k.add("0407");
+        k.add("5712");
+        // A USB ID, a version, a longer hex word: each is one group.
+        for text in ["USB ID: 1050:0407", "v0407.1", "A0407B", "0x0407", "5712:1"] {
+            assert_eq!(k.redact(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_known_serial_standing_alone_is_replaced() {
+        let mut k = KnownSerials::new();
+        k.add("SN1234");
+        for (text, want) in [
+            ("Key SN1234", "Key 6 chars"),
+            ("Key (SN1234) 00", "Key (6 chars) 00"),
+            ("serial sn1234.", "serial 6 chars."),
+            ("SN1234: no", "6 chars: no"),
+            ("SN1234", "6 chars"),
+        ] {
+            assert_eq!(k.redact(text), want, "{text}");
+        }
+        // Inside a group it stays; a later lone one is still found.
+        assert_eq!(k.redact("XSN1234 SN1234"), "XSN1234 6 chars");
+    }
+
+    #[test]
+    fn a_known_serial_of_eight_or_more_is_replaced_anywhere() {
+        let mut k = KnownSerials::new();
+        k.add("12345678");
+        let out = k.redact("AB12345678CD 1050:12345678");
+        assert!(!out.contains("12345678"), "{out}");
+    }
+
+    #[test]
+    fn bytes_spelling_a_known_serial_are_masked() {
+        let mut k = KnownSerials::new();
+        // A PIV serial as decimal, an OpenPGP AID's serial bytes as hex, a
+        // serial as text.
+        k.add("439041101"); // 0x1A2B3C4D
+        k.add("CAFE0123");
+        k.add("SN9876");
+        let atr = [
+            0x3B, 0x1A, 0x2B, 0x3C, 0x4D, 0x80, 0xCA, 0xFE, 0x01, 0x23, 0x00, b'S', b'N', b'9',
+            b'8', b'7', b'6', 0x90,
+        ];
+        let masked = k.mask_bytes(&atr);
+        let shown: Vec<Option<u8>> = [
+            vec![Some(0x3B)],
+            vec![None; 4],
+            vec![Some(0x80)],
+            vec![None; 4],
+            vec![Some(0x00)],
+            vec![None; 6],
+            vec![Some(0x90)],
+        ]
+        .concat();
+        assert_eq!(masked, shown);
+    }
+
+    #[test]
+    fn bytes_matching_no_serial_and_short_forms_are_kept() {
+        let mut k = KnownSerials::new();
+        k.add("1234"); // two bytes as hex or decimal: too short to look for
+        let atr = [0x3B, 0x12, 0x34, 0x04, 0xD2];
+        assert_eq!(k.mask_bytes(&atr), atr.map(Some).to_vec());
+        assert_eq!(KnownSerials::new().mask_bytes(&atr), atr.map(Some).to_vec());
+    }
+
+    #[test]
+    fn a_config_file_outside_home_shows_its_name_only() {
+        let home = Path::new(if cfg!(windows) {
+            "C:\\Users\\someone"
+        } else {
+            "/home/someone"
+        });
+        let inside = home.join(".config").join("keyroost").join("keys.json");
+        assert_eq!(
+            config_file_text_with(&inside, Some(home), cfg!(windows)),
+            format!("~{MAIN_SEPARATOR}.config{MAIN_SEPARATOR}keyroost{MAIN_SEPARATOR}keys.json")
+        );
+        let outside = Path::new(if cfg!(windows) {
+            "D:\\cfg-someone\\keyroost\\keys.json"
+        } else {
+            "/srv/cfg-someone/keyroost/keys.json"
+        });
+        let shown = config_file_text_with(outside, Some(home), cfg!(windows));
+        assert_eq!(shown, "keys.json (in the config folder)");
+        assert_eq!(
+            config_file_text_with(outside, None, cfg!(windows)),
+            "keys.json (in the config folder)"
         );
     }
 }

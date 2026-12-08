@@ -24,6 +24,8 @@ pub struct Budget {
     pub part: Duration,
     /// The operating-system lookup.
     pub os: Duration,
+    /// Listing the connected keys before any is read (`doctor --report`).
+    pub listing: Duration,
 }
 
 impl Default for Budget {
@@ -31,23 +33,37 @@ impl Default for Budget {
         Self {
             part: Duration::from_secs(8),
             os: Duration::from_secs(3),
+            listing: Duration::from_secs(30),
         }
     }
 }
 
-/// Reads shared by every key of one report, each made at most once. Clones
-/// share the same reads. When the first key's read is still running, a later
-/// key's waits for it, within that key's own budget.
+/// Reads shared by every key of one report, each made at most once, and the
+/// serials known across the report. Clones share the same reads. When the
+/// first key's read is still running, a later key's waits for it, within
+/// that key's own budget.
 #[derive(Clone, Default)]
 pub struct SharedReads {
     /// Every YubiKey reader's serial: reading it connects to each YubiKey
     /// reader, so one report reads it once, not once per key.
     yubikey_ccid: Arc<OnceLock<Result<Vec<keyroost_transport::YubiKeyCcid>, String>>>,
+    /// The serials of every connected key and reader name
+    /// ([`known_serials`]): each key's section shortens them too, so a text
+    /// that names another key (a shared read's error) is cleaned as well.
+    known: KnownSerials,
 }
 
 impl SharedReads {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reads for one report whose keys and readers know `known`.
+    pub fn with_known(known: KnownSerials) -> Self {
+        Self {
+            known,
+            ..Self::default()
+        }
     }
 
     /// The YubiKey readers and their serials, read on first use.
@@ -128,6 +144,11 @@ impl ReaderSequence {
         outcome
     }
 
+    /// Whether a read in this sequence timed out (later ones are skipped).
+    pub(crate) fn stuck(&self) -> bool {
+        self.stuck
+    }
+
     /// Run `parts` in order, labels kept.
     pub(crate) fn run_all<T: Send + 'static>(
         &mut self,
@@ -157,13 +178,21 @@ pub fn header_text(h: &ReportHeader, budget: &Budget) -> String {
     )
 }
 
-/// The report for one key, header first: what the app copies.
-pub fn key_report(dev: &Device, h: &ReportHeader) -> String {
+/// The report for one key, header first: what the app copies. `connected`
+/// is every key the app lists and `readers` the PC/SC reader names: their
+/// serials are shortened in this key's section too.
+pub fn key_report(
+    dev: &Device,
+    connected: &[Device],
+    readers: &[String],
+    h: &ReportHeader,
+) -> String {
     let budget = Budget::default();
+    let shared = SharedReads::with_known(known_serials(connected, readers));
     format!(
         "{}\n\n{}",
         header_text(h, &budget),
-        key_section(dev, None, &budget, &SharedReads::new())
+        key_section(dev, None, &budget, &shared)
     )
 }
 
@@ -180,7 +209,7 @@ pub fn key_section(
 
 /// The `OS:` line: `OS: {name} {version} ({arch})`, then ` · {packaging}`
 /// for a Flatpak or AppImage build. An empty name or version is left out.
-pub fn os_line(name: &str, version: &str, arch: &str, packaging: Option<&str>) -> String {
+pub(crate) fn os_line(name: &str, version: &str, arch: &str, packaging: Option<&str>) -> String {
     let arch = format!("({arch})");
     let words: Vec<&str> = [name.trim(), version.trim(), &arch]
         .into_iter()
@@ -194,7 +223,7 @@ pub fn os_line(name: &str, version: &str, arch: &str, packaging: Option<&str>) -
     sanitize_text(&line)
 }
 
-/// This computer's [`os_line`], the lookup bounded by `budget.os`. Falls
+/// This computer's `OS:` line, the lookup bounded by `budget.os`. Falls
 /// back to the platform's family name when the lookup gives nothing.
 pub fn os_description(budget: &Budget) -> String {
     let arch = std::env::consts::ARCH;
@@ -278,7 +307,8 @@ fn os_release_value(text: &str, key: &str) -> Option<String> {
 }
 
 /// os-release's `PRETTY_NAME`, quotes stripped.
-pub fn parse_os_release(text: &str) -> Option<String> {
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_os_release(text: &str) -> Option<String> {
     os_release_value(text, "PRETTY_NAME")
 }
 
@@ -298,7 +328,8 @@ fn os_release_name_version(text: &str) -> Option<(String, String)> {
 
 /// `Windows 10.0.22631.4602` from `cmd /C ver`'s
 /// `Microsoft Windows [Version 10.0.22631.4602]`.
-pub fn parse_windows_ver(text: &str) -> Option<String> {
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_ver(text: &str) -> Option<String> {
     let (_, rest) = text.split_once("[Version ")?;
     let (version, _) = rest.split_once(']')?;
     let version = version.trim();
@@ -639,6 +670,32 @@ fn openpgp(reader: &str) -> Result<(OpenPgpFacts, Vec<String>), String> {
     Ok((OpenPgpFacts::from_status(&st, present), serials))
 }
 
+/// What the report knows of `dev` before reading it: the row's own facts,
+/// and as known serials the report's (`shared`) and the row's.
+fn facts_before_reading(dev: &Device, number: Option<usize>, shared: &SharedReads) -> KeyFacts {
+    let mut kf = KeyFacts {
+        number,
+        vendor: dev.vendor.clone(),
+        model: dev.model.clone(),
+        kind: kind_word(dev.kind),
+        firmware: dev.firmware.clone(),
+        reader: dev.reader.clone(),
+        ..Default::default()
+    };
+    kf.known.extend(&shared.known);
+    for s in &device_serials(dev) {
+        kf.known.add(s);
+    }
+    let set = |s: &&str| !s.trim().is_empty();
+    if let (Some(old), Some(now)) = (
+        dev.former_serial.as_deref().filter(set),
+        Some(dev.serial.as_str()).filter(set),
+    ) {
+        kf.serial_alias = Some((old.to_string(), now.to_string()));
+    }
+    kf
+}
+
 /// Read every part of `dev` the report covers, each bounded by
 /// `budget.part`. The parts on its reader run one at a time, in a fixed
 /// order. Never reads or shows the key's name (`Device::name`). Reads in
@@ -649,28 +706,10 @@ pub fn collect_key(
     budget: &Budget,
     shared: &SharedReads,
 ) -> KeyFacts {
-    let mut kf = KeyFacts {
-        number,
-        vendor: dev.vendor.clone(),
-        model: dev.model.clone(),
-        kind: kind_word(dev.kind),
-        firmware: dev.firmware.clone(),
-        reader: dev.reader.clone(),
-        ..Default::default()
-    };
+    let mut kf = facts_before_reading(dev, number, shared);
     let reader = dev.reader.clone();
     let hid_path = dev.hid_path.clone();
     let row_serials = device_serials(dev);
-    for s in &row_serials {
-        kf.known.add(s);
-    }
-    let set = |s: &&str| !s.trim().is_empty();
-    if let (Some(old), Some(now)) = (
-        dev.former_serial.as_deref().filter(set),
-        Some(dev.serial.as_str()).filter(set),
-    ) {
-        kf.serial_alias = Some((old.to_string(), now.to_string()));
-    }
 
     // Everything that touches the reader runs in one sequence, so a read
     // that stops answering there skips the rest.
@@ -744,8 +783,17 @@ pub fn collect_key(
 
     let mut card_serials = Vec::new();
     if let Some(r) = reader.clone() {
-        let parts = reader_parts(dev, &r, yubico, shared);
-        for (label, outcome) in seq.run_all(parts) {
+        let parts = reader_parts(dev, &r);
+        let mut outcomes = seq.run_all(parts);
+        if yubico {
+            // Its serial comes from the read shared by every key of the
+            // report, which may be waiting on another key's reader: run
+            // outside this reader's sequence, so a wait that runs out shows
+            // on this line alone and skips nothing here.
+            let read = yubikey_otp_read(r, shared.clone());
+            outcomes.insert(0, (YUBIKEY_OTP, after_sequence(&seq, budget.part, read)));
+        }
+        for (label, outcome) in outcomes {
             match outcome {
                 PartOutcome::Done(read) => take_read(&mut kf, &mut card_serials, read),
                 other => take_unread(&mut kf, label, other),
@@ -857,13 +905,40 @@ const CANOKEY: &str = "CanoKey";
 const MOLTO: &str = "Molto2";
 const PROG: &str = "Programmable token";
 
-/// The parts read through `reader`, in the order they run.
-fn reader_parts(
-    dev: &Device,
-    reader: &str,
-    yubico: bool,
-    shared: &SharedReads,
-) -> Vec<ReaderPart<Read>> {
+/// A read run after `seq`, outside it: skipped when the sequence's reader
+/// stopped answering (the read may need that reader too), else bounded by
+/// `budget` on its own. Its timing out never skips a part of the sequence.
+fn after_sequence<T: Send + 'static>(
+    seq: &ReaderSequence,
+    budget: Duration,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> PartOutcome<T> {
+    if seq.stuck() {
+        PartOutcome::Skipped(EARLIER_UNFINISHED)
+    } else {
+        run_part(budget, f)
+    }
+}
+
+/// The YubiKey OTP part: this reader's serial, from the YubiKey readers'
+/// serials `shared` reads once for the whole report.
+fn yubikey_otp_read(
+    reader: String,
+    shared: SharedReads,
+) -> impl FnOnce() -> Result<Read, String> + Send + 'static {
+    move || {
+        let all = shared.yubikey_ccid()?;
+        let this = all
+            .into_iter()
+            .find(|y| y.reader_name == reader)
+            .ok_or_else(|| "not listed among the YubiKey readers".to_string())?;
+        Ok(Read::YubiKeyOtp(this.serial))
+    }
+}
+
+/// The parts read through `reader`, in the order they run. The YubiKey OTP
+/// part is not among them ([`yubikey_otp_read`]).
+fn reader_parts(dev: &Device, reader: &str) -> Vec<ReaderPart<Read>> {
     let mut parts: Vec<ReaderPart<Read>> = Vec::new();
     let r = reader.to_string();
     let molto = dev.kind == DeviceKind::Token;
@@ -893,20 +968,6 @@ fn reader_parts(
                 keyroost_transport::reader_atr(&r)
                     .map(Read::Atr)
                     .map_err(err)
-            }),
-        ));
-    }
-    if yubico {
-        let (r, shared) = (r.clone(), shared.clone());
-        parts.push((
-            YUBIKEY_OTP,
-            Box::new(move || {
-                let all = shared.yubikey_ccid()?;
-                let this = all
-                    .into_iter()
-                    .find(|y| y.reader_name == r)
-                    .ok_or_else(|| "not listed among the YubiKey readers".to_string())?;
-                Ok(Read::YubiKeyOtp(this.serial))
             }),
         ));
     }
@@ -1311,16 +1372,11 @@ mod tests {
 
     #[test]
     fn reader_parts_run_in_the_set_order_and_only_where_they_apply() {
-        let labels = |dev: &Device, yubico| -> Vec<&'static str> {
-            reader_parts(
-                dev,
-                dev.reader.as_deref().unwrap(),
-                yubico,
-                &SharedReads::new(),
-            )
-            .into_iter()
-            .map(|(l, _)| l)
-            .collect()
+        let labels = |dev: &Device| -> Vec<&'static str> {
+            reader_parts(dev, dev.reader.as_deref().unwrap())
+                .into_iter()
+                .map(|(l, _)| l)
+                .collect()
         };
         let all = [
             Caps::FIDO2,
@@ -1331,27 +1387,19 @@ mod tests {
         ];
         let mut key = device(DeviceKind::Key, Some("Reader 00 00"), &all);
         key.vendor = crate::canokey::VENDOR.into();
+        // The YubiKey OTP part runs after these, outside the sequence.
         assert_eq!(
-            labels(&key, true),
-            [
-                FIDO,
-                ATR,
-                YUBIKEY_OTP,
-                OATH,
-                OPENPGP,
-                PIV,
-                FEITIAN_OTP,
-                CANOKEY
-            ]
+            labels(&key),
+            [FIDO, ATR, OATH, OPENPGP, PIV, FEITIAN_OTP, CANOKEY]
         );
         // FIDO2 goes over HID when the key has a node there.
         key.hid_path = Some(PathBuf::from("/dev/hidraw1"));
-        assert!(!labels(&key, false).contains(&FIDO));
+        assert!(!labels(&key).contains(&FIDO));
 
         let molto = device(DeviceKind::Token, Some("Token2 Molto2 (TEST) 00 00"), &[]);
-        assert_eq!(labels(&molto, false), [MOLTO]);
+        assert_eq!(labels(&molto), [MOLTO]);
         let prog = device(DeviceKind::ProgToken, Some("Token2 Reader 00 00"), &[]);
-        assert_eq!(labels(&prog, false), [PROG]);
+        assert_eq!(labels(&prog), [PROG]);
     }
 
     #[test]
@@ -1559,5 +1607,82 @@ mod tests {
             true,
         );
         assert_eq!(u.facts.vid_pid, Some((0x1050, 0x0407)));
+    }
+
+    /// A shared YubiKey read that never finishes (stuck on another key's
+    /// reader) times out on its own line: this reader's parts still run.
+    #[test]
+    fn a_stuck_shared_yubikey_read_skips_no_part_of_another_reader() {
+        let shared = SharedReads::new();
+        // The first key's read holds the shared read and never answers.
+        let holder = shared.clone();
+        let (started_tx, started) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = holder.yubikey_ccid_with(|| {
+                started_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(30));
+                Ok(Vec::new())
+            });
+        });
+        started.recv().unwrap();
+
+        // The second key: its reader's parts answer, then its YubiKey OTP
+        // part waits on the shared read.
+        let budget = Duration::from_millis(200);
+        let mut seq = ReaderSequence::new(budget);
+        let parts: Vec<ReaderPart<Read>> = vec![
+            (ATR, Box::new(|| Ok(Read::Atr(vec![0x3B])))),
+            (
+                OATH,
+                Box::new(|| {
+                    Ok(Read::Oath(OathFacts {
+                        version: Some((5, 7, 1)),
+                        password_set: false,
+                    }))
+                }),
+            ),
+        ];
+        let out = seq.run_all(parts);
+        let otp = after_sequence(&seq, budget, yubikey_otp_read("Reader B".into(), shared));
+        assert!(matches!(otp, PartOutcome::TimedOut(_)));
+        assert!(out.iter().all(|(_, o)| matches!(o, PartOutcome::Done(_))));
+        // Nothing on this reader is marked as stuck by it.
+        assert!(!seq.stuck());
+        assert!(matches!(
+            seq.run(|| Ok::<_, String>(1)),
+            PartOutcome::Done(1)
+        ));
+    }
+
+    /// When this reader itself stopped answering, the YubiKey OTP part,
+    /// which may need it too, is skipped like the other parts.
+    #[test]
+    fn the_yubikey_otp_part_is_skipped_on_a_stuck_reader() {
+        let mut seq = ReaderSequence::new(Duration::from_millis(100));
+        let first = seq.run(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok::<_, String>(())
+        });
+        assert!(matches!(first, PartOutcome::TimedOut(_)));
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = ran.clone();
+        let otp = after_sequence(&seq, Duration::from_secs(1), move || {
+            r.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(matches!(otp, PartOutcome::Skipped(EARLIER_UNFINISHED)));
+        assert!(!ran.load(Ordering::SeqCst));
+    }
+
+    /// Each key's section knows the serials of every key of the report.
+    #[test]
+    fn each_key_knows_the_reports_serials() {
+        let mut other = device(DeviceKind::Key, Some("Other (OTHERKEY0042) 00 00"), &[]);
+        other.serial = "OTHERKEY0042".into();
+        let this = device(DeviceKind::Key, None, &[]);
+        let shared = SharedReads::with_known(known_serials(&[this.clone(), other], &[]));
+        let kf = facts_before_reading(&this, None, &shared);
+        let out = kf.known.redact("scan failed on Other (OTHERKEY0042) 00 00");
+        assert!(!out.contains("OTHERKEY0042"), "{out}");
     }
 }

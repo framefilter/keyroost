@@ -478,6 +478,85 @@ fn doctor_report_shows_paths_under_home_with_tilde() {
     assert!(!out.contains(&dir.display().to_string()), "{out}");
 }
 
+/// In a report, a config folder outside the home folder is never printed:
+/// its path may carry a username. The file is named alone.
+#[test]
+fn doctor_report_names_a_config_file_outside_home_alone() {
+    let config = common::TempDir::new("out-cfg");
+    let home = common::TempDir::new("out-home");
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&config)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("keys.json (in the config folder)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(&config.display().to_string()), "{stdout}");
+}
+
+/// The files under `dir` and their bytes, sorted.
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(snapshot(&p));
+        } else {
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `doctor --report` writes nothing to the config folder: no keys.json,
+/// no salt, no change to a keys.json that is there.
+#[test]
+fn doctor_report_writes_no_config() {
+    // No keys.json yet: none is made.
+    let dir = common::TempDir::new("out-nowrite");
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(snapshot(&dir), Vec::new());
+
+    // A keys.json with a name stored on a key: left as it is.
+    let dir = common::TempDir::new("out-keep");
+    let folder = dir.join("keyroost");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("keys.json"),
+        r#"{"version":2,"keys":[{"name":"Desk","fingerprint":null,"stored":"key"}]}"#,
+    )
+    .unwrap();
+    let before = snapshot(&dir);
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(snapshot(&dir), before);
+}
+
 #[test]
 fn plain_doctor_still_refuses_device() {
     let (code, _, err) = run(&["-d", "x", "doctor"]);

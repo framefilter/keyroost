@@ -24,8 +24,8 @@ use std::sync::OnceLock;
 
 use keyroost_keyring::Keyring;
 use keyroost_resolve::report::{
-    cose_algorithm_name, fido_info_rows, header_text, home_relative, key_section,
-    redact_device_text, Budget, KnownSerials, ReportHeader, SharedReads,
+    config_file_text, cose_algorithm_name, fido_info_rows, header_text, key_section,
+    redact_device_text, run_part, Budget, KnownSerials, PartOutcome, ReportHeader, SharedReads,
 };
 use keyroost_resolve::{ccid_readers_if_needed, ccid_serials_for, Need};
 
@@ -7256,9 +7256,37 @@ fn doctor_hid_device(product: &str, path: &Path, report: Option<&KnownSerials>) 
 
 /// A file path as `doctor` shows it: in a report relative to the home
 /// folder, so a username in it stays out.
+#[cfg(target_os = "linux")]
 fn doctor_path(path: &Path, report: Option<&KnownSerials>) -> String {
     match report {
-        Some(_) => home_relative(path),
+        Some(_) => keyroost_resolve::report::home_relative(path),
+        None => path.display().to_string(),
+    }
+}
+
+/// The keys `list` would show, listed by `list` within `budget`, or no keys
+/// and why: the listing failed, or gave no answer in time.
+fn list_keys_within(
+    budget: std::time::Duration,
+    list: impl FnOnce() -> Result<Vec<keyroost_resolve::Device>, String> + Send + 'static,
+) -> (Vec<keyroost_resolve::Device>, Option<String>) {
+    match run_part(budget, list) {
+        PartOutcome::Done(d) => (d, None),
+        PartOutcome::Failed(e) => (Vec::new(), Some(e)),
+        PartOutcome::TimedOut(d) => (
+            Vec::new(),
+            Some(format!("no answer within {} s", d.as_secs())),
+        ),
+        PartOutcome::Skipped(why) => (Vec::new(), Some(why.to_string())),
+    }
+}
+
+/// A file in the config folder as `doctor` shows it: in a report relative
+/// to the home folder, or by its name alone when the config folder lies
+/// outside it (its path may carry a username too).
+fn doctor_config_path(path: &Path, report: Option<&KnownSerials>) -> String {
+    match report {
+        Some(_) => config_file_text(path),
         None => path.display().to_string(),
     }
 }
@@ -7305,18 +7333,19 @@ fn run_doctor(report: bool, device: Option<&str>) -> Result<(), Box<dyn std::err
         return Ok(());
     }
     // Keys first: a -d that names no key fails before any of the report is
-    // printed. A listing that fails still gets the rest of the report.
-    let (devices, unlisted) = match target::enumerate() {
-        Ok(d) => (d, None),
-        Err(e) => (Vec::new(), Some(e.to_string())),
-    };
+    // printed. A listing that fails, or doesn't finish in time (a key that
+    // stopped answering), still gets the rest of the report. The listing
+    // records nothing in keys.json.
+    let budget = Budget::default();
+    let (devices, unlisted) = list_keys_within(budget.listing, || {
+        target::enumerate_for_report().map_err(|e| e.to_string())
+    });
     let rows = match unlisted {
         None => filter_rows(&devices, device)?,
         Some(_) => Vec::new(),
     };
     let readers = Session::list_readers().unwrap_or_default();
     let known = keyroost_resolve::report::known_serials(&devices, &readers);
-    let budget = Budget::default();
     let header = ReportHeader {
         program: "keyroostctl",
         version: env!("CARGO_PKG_VERSION"),
@@ -7333,8 +7362,9 @@ fn run_doctor(report: bool, device: Option<&str>) -> Result<(), Box<dyn std::err
         outln!("– no keys connected");
         return Ok(());
     }
-    // Reads every key needs alike are made once for the whole report.
-    let shared = SharedReads::new();
+    // Reads every key needs alike are made once for the whole report, and
+    // every key's section shortens the serials of all of them.
+    let shared = SharedReads::with_known(known);
     for (i, (n, dev)) in rows.iter().enumerate() {
         if i > 0 {
             outln!();
@@ -7457,7 +7487,7 @@ fn doctor_lines(report: Option<&KnownSerials>, out: &mut dyn FnMut(String)) {
     // Registry file permissions.
     match keyroost_keyring::config_path() {
         Some(path) if path.exists() => {
-            let shown = doctor_path(&path, report);
+            let shown = doctor_config_path(&path, report);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -7477,7 +7507,7 @@ fn doctor_lines(report: Option<&KnownSerials>, out: &mut dyn FnMut(String)) {
         }
         Some(path) => out(format!(
             "– no registry yet ({}) — created on first `name set`",
-            doctor_path(&path, report)
+            doctor_config_path(&path, report)
         )),
         None => out("– no config dir resolvable (HOME/XDG unset?)".to_string()),
     }
@@ -30802,6 +30832,32 @@ mod cli_tests {
         let e = format!("cannot open {}", path.display());
         assert!(!doctor_error(&e, Some(path), Some(&none)).contains("hidraw"));
         assert_eq!(doctor_error(&e, Some(path), None), e);
+    }
+
+    /// A listing that stops answering gives up after its budget, so the
+    /// report still prints everything else and says why there are no keys.
+    #[test]
+    fn doctor_report_gives_up_on_a_listing_that_does_not_finish() {
+        let t = std::time::Instant::now();
+        let (devices, why) = list_keys_within(std::time::Duration::from_secs(1), || {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            Ok(Vec::new())
+        });
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert!(devices.is_empty());
+        let why = why.expect("a reason");
+        assert_eq!(why, "no answer within 1 s");
+        let line = keys_unlisted_line(&why, &keyroost_resolve::report::KnownSerials::new());
+        assert_eq!(
+            line,
+            "\u{2717} could not list the keys: no answer within 1 s"
+        );
+        // A listing that answers in time gives its keys and no reason.
+        let (devices, why) = list_keys_within(std::time::Duration::from_secs(5), || {
+            Ok(vec![test_device("1234567890")])
+        });
+        assert_eq!(devices.len(), 1);
+        assert!(why.is_none());
     }
 
     #[test]

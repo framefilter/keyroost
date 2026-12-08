@@ -253,14 +253,23 @@ fn interfaces(usb: &UsbFacts) -> String {
     }
 }
 
-fn atr_text(atr: &[u8]) -> String {
+/// The ATR in hex. Its historical bytes may carry card data, so bytes that
+/// spell a serial in `known` are shown as `XX`.
+fn atr_text(atr: &[u8], known: &KnownSerials) -> String {
     if atr.is_empty() {
         return "(none)".to_string();
     }
-    atr.iter()
-        .map(|b| format!("{b:02X}"))
+    let masked = known.mask_bytes(atr);
+    let hex = masked
+        .iter()
+        .map(|b| b.map_or_else(|| "XX".to_string(), |b| format!("{b:02X}")))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    if masked.contains(&None) {
+        format!("{hex} (serial bytes hidden)")
+    } else {
+        hex
+    }
 }
 
 fn fido_rows(f: &FidoFacts) -> Rows {
@@ -436,7 +445,7 @@ fn key_rows(f: &KeyFacts) -> Rows {
     r.add("Interfaces", interfaces(&f.usb));
     if let Some(atr) = &f.atr {
         let v = match atr {
-            PartOutcome::Done(bytes) => atr_text(bytes),
+            PartOutcome::Done(bytes) => atr_text(bytes, &f.known),
             other => outcome_text(other).unwrap_or_default(),
         };
         r.add("ATR", v);
@@ -941,5 +950,22 @@ mod tests {
             row(&render_key(&f), "ATR"),
             Some("(unavailable: card removed)")
         );
+    }
+
+    #[test]
+    fn atr_bytes_that_spell_a_known_serial_are_hidden() {
+        let mut f = base();
+        // A PIV serial read as 439041101 (0x1A2B3C4D), here in the ATR's
+        // historical bytes.
+        f.known.add("439041101");
+        f.atr = Some(PartOutcome::Done(vec![
+            0x3B, 0x88, 0x80, 0x1A, 0x2B, 0x3C, 0x4D, 0x90,
+        ]));
+        assert_eq!(
+            row(&render_key(&f), "ATR"),
+            Some("3B 88 80 XX XX XX XX 90 (serial bytes hidden)")
+        );
+        f.atr = Some(PartOutcome::Done(vec![0x3B, 0x8F, 0x01]));
+        assert_eq!(row(&render_key(&f), "ATR"), Some("3B 8F 01"));
     }
 }

@@ -61,7 +61,7 @@ body:
       label: Compatibility report
       description: |
         Run `keyroostctl doctor --report` and paste what it prints. For one key only, add `-d` and the key's name or serial: `keyroostctl doctor --report -d KEY`. In the app, open the key and press "Copy compatibility report" on its page.
-        The report only reads from the key and changes nothing on it. It asks for no PIN and no touch. It leaves out names, accounts, passkeys and certificate details, and it shortens serial numbers, so it is safe to paste here.
+        The report only reads from the key and changes nothing on it. It asks for no PIN and no touch. keyroost leaves out names, accounts, passkeys and certificate details, and shortens serial numbers. Please read it over before posting.
         On Windows, please run it once more from a terminal opened with "Run as administrator".
         Please leave the AAGUID: it's the same for every key of that model. Never post a PIN.
       render: shell
