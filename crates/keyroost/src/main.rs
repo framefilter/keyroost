@@ -11711,13 +11711,13 @@ impl App {
         queued
     }
 
-    /// Reset confirmation: wiping a key is irreversible, so require the user to
-    /// type `reset` before the button activates, then a physical touch.
     /// The FIDO2 reset dialog's line, on a key with large-blob storage, saying
     /// what the reset takes with it besides the passkeys and the PIN.
     const FIDO_RESET_STORAGE_NOTE: &str = "The reset also erases the key's storage, including \
                                             a name stored on the key and any password vault.";
 
+    /// Reset confirmation: wiping a key is irreversible, so require the user to
+    /// type `reset` before the button activates, then a physical touch.
     fn render_reset_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
         if !self.security_keys.reset.open {
             return;
@@ -24419,8 +24419,8 @@ impl App {
     }
 
     /// Wipe the entire large-blob array: serialize an empty array with a fresh
-    /// checksum and write it back. This is what a FIDO reset does NOT do, so it
-    /// is the only way to erase plaintext notes that survive a reset. With
+    /// checksum and write it back. A FIDO reset erases the array too, along
+    /// with the passkeys and the PIN; this clears it and keeps the rest. With
     /// `keep_name` and a name on the key, the key's name entry is written back
     /// exactly as read (`fido blob clear --keep-name`). Refuses, before the PIN
     /// is used, when the array on the key is no longer the one shown. Needs the
@@ -24561,11 +24561,12 @@ impl App {
                 app.help_dot(ui, p, "large_blobs");
             },
             |app, ui| {
-                // "Clear all storage" wipes every entry — the only way to erase
-                // plaintext notes a FIDO reset leaves behind. Show it only when
-                // there is something to clear and the session is unlocked (the
-                // write needs a PIN-derived token, like Delete). The first click
-                // arms a confirm; the confirmed click fires below.
+                // "Clear all storage" wipes every entry and keeps the passkeys
+                // and the PIN (a FIDO reset erases the storage with them).
+                // Show it only when there is something to clear and the
+                // session is unlocked (the write needs a PIN-derived token,
+                // like Delete). The first click arms a confirm; the confirmed
+                // click fires below.
                 let entry_count = app
                     .security_keys
                     .large_blobs

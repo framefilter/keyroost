@@ -196,7 +196,7 @@ pub fn help(topic: &str) -> Option<&'static Help> {
         },
         "factory-reset" => &Help {
             title: "Factory reset",
-            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped, including a name stored on the key. It cannot be undone, and each applet reports its own outcome.",
+            body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped, along with the key's FIDO2 storage, with a name stored on the key and any password vault. It cannot be undone, and each applet reports its own outcome.",
             slug: "/reset#whole-key",
         },
         "policy" => &Help {
