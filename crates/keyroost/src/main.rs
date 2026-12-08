@@ -16996,6 +16996,9 @@ struct SubTabs<T> {
 
 /// Gap between two tabs of a [`sub_tab_strip`].
 const SUB_TAB_GAP: f32 = 4.0;
+/// Padding around a [`sub_tab_strip`] tab's label. The horizontal padding is
+/// what lets the five full PIV slot labels fit a 1100-point window.
+const SUB_TAB_PAD: egui::Vec2 = egui::vec2(9.5, 7.0);
 
 /// Whether a [`sub_tab_strip`] row of tabs `widths` wide (each tab's whole
 /// width, padding included) fits in `avail` points after `lead` points of
@@ -17034,7 +17037,7 @@ fn sub_tab_strip<T: Copy>(
     let (trailing_room, trailing) = trailing;
     let id = ui.scope_id().with(id_salt);
     let font = theme::f_sb(13.5);
-    let pad = egui::vec2(12.0, 7.0);
+    let pad = SUB_TAB_PAD;
     let line = egui::Stroke::new(1.0, p.line);
     let mut clicked = None;
     let mut active_rect: Option<egui::Rect> = None;
@@ -38110,7 +38113,9 @@ mod tests {
             ctx.test_frame(egui::RawInput::default(), |ui| {
                 let widths: Vec<f32> = piv_slot_tabs()
                     .iter()
-                    .map(|(_, full, _)| text_width(ui, full, theme::f_sb(13.5)) + 24.0)
+                    .map(|(_, full, _)| {
+                        text_width(ui, full, theme::f_sb(13.5)) + 2.0 * SUB_TAB_PAD.x
+                    })
                     .collect();
                 let gaps = SUB_TAB_GAP * (widths.len() - 1) as f32;
                 need = SUB_TAB_INSET - SUB_TAB_GAP + widths.iter().sum::<f32>() + gaps;
@@ -38121,17 +38126,19 @@ mod tests {
         (need, avail)
     }
 
-    /// At 100% text the PIV slot tabs keep their full labels in a 1400-point
-    /// window (no help dot showing). At 1100 the full labels are wider than
-    /// the column, so the strip shows the short ones there.
+    /// At 100% text the PIV slot tabs keep their full labels (no help dot
+    /// showing) in a 1100- and a 1400-point window; the short ones are for
+    /// narrower panes.
     #[test]
-    fn piv_full_slot_labels_fit_at_1400() {
+    fn piv_full_slot_labels_fit_at_1100_and_1400() {
         for w in [900.0, 1100.0, 1400.0] {
             let (need, avail) = piv_strip_full_vs_avail(w);
             println!("window {w}: full labels need {need:.1}, available {avail:.1}");
         }
-        let (need, avail) = piv_strip_full_vs_avail(1400.0);
-        assert!(need <= avail, "need {need}, avail {avail}");
+        for w in [1100.0, 1400.0] {
+            let (need, avail) = piv_strip_full_vs_avail(w);
+            assert!(need <= avail, "window {w}: need {need}, avail {avail}");
+        }
     }
 
     /// A sub-tab strip keeps its full labels only while every tab, the gaps
