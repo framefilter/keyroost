@@ -32,6 +32,7 @@ pub mod kdf_journal;
 pub mod mds;
 pub mod names;
 pub mod private_file;
+pub mod report;
 pub mod select;
 pub use blob_space::store_note;
 pub use device::{

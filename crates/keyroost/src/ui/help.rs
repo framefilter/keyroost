@@ -24,7 +24,7 @@ pub struct Help {
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
 ///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
-///   molto, custkey, reset, fido-reset, oath-reset, otp-erase, feitian-reset, factory-reset, policy, settings, piv-generate, piv-certificate,
+///   molto, custkey, reset, fido-reset, oath-reset, otp-erase, feitian-reset, factory-reset, compat-report, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
 ///   piv-retired, vault
 pub fn help(topic: &str) -> Option<&'static Help> {
@@ -208,6 +208,11 @@ pub fn help(topic: &str) -> Option<&'static Help> {
             title: "Factory reset",
             body: "Resets every applet keyroost can reset on this key, the ones the card lists, to factory state: their credentials, codes, keys and PINs are wiped and, when FIDO2 is among them, the key's FIDO2 storage, with a name stored on the key and any password vault. It cannot be undone, and each applet reports its own outcome.",
             slug: "/reset#whole-key",
+        },
+        "compat-report" => &Help {
+            title: "Compatibility report",
+            body: "Plain text to paste into a device-support issue: what the key is and whether keyroost can work with it. It shows the key's model, USB IDs and firmware, and the versions and features each of its parts (FIDO2, OATH, PIV and so on) reports, using only reads keyroost already makes. It does not show the key's state, such as PIN retries or the keys it holds. keyroost only reads from the key for this: it asks for no PIN or touch and writes nothing. keyroost leaves out names, accounts, passkeys, codes and certificates, and shortens serials. “Create compatibility report…” opens it in a window to read over before you copy it. keyroostctl doctor --report prints the same for each connected key, after an environment check.",
+            slug: "",
         },
         "policy" => &Help {
             title: "Security policy",

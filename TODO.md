@@ -29,19 +29,20 @@ Being worked on right now — check with whoever holds it before starting.
 
 **Later:**
 
-- **A compatibility report from `doctor`.** One paste-able block that runs
-  every read keyroost already knows is safe, across all of a key's
-  features: USB IDs and interfaces, readers and ATR, FIDO2 getInfo with its
-  metadata match, and the OATH, OpenPGP, PIV and vendor-applet versions and
-  status. Each part reports on its own with a short timeout, so one stuck
-  feature doesn't stall the rest. No PIN, no counters, no probing of unknown
-  commands. It never includes account names, passkey sites, certificate
-  subjects or names stored on the key; serials shown shortened. The app
-  gets a "Copy compatibility report" button, and the new-device issue
-  template asks for the report. Most new-device issues so far (#37, #194,
-  #195, #314) took two to four round trips just to collect this. Vendor
-  features behind undocumented commands still need a USB recording. Each
-  new feature adds its line to the report.
+- **Key health, shown only to the key's owner.** Separate from the
+  compatibility report, which says what a key is, not its state. Candidates,
+  each read without a PIN or touch: PIN tries left (FIDO2, PIV PIN/PUK,
+  OpenPGP); the key's firmware against the vendors' published advisories,
+  and whether it can be updated; a TOTP token's clock drift against the
+  computer's clock; storage left (passkey slots, largeBlob, vendor-reported
+  storage); vendor self-test status where documented (Nitrokey 3); an
+  OpenPGP applet left in the "terminated" state (SELECT answers 6285, e.g.
+  after an interrupted reset), which keyroost could reactivate; a "memory
+  failure" status word (6581) whenever a key sends one. A history of read
+  and connection errors would need records over time and must only point at
+  the key when errors follow it across ports and computers. Design
+  first: what each line means for a normal user, and where it shows (FIDO2
+  tab, `fido info`, Overview).
 
 - **Token2 serial on Windows for keys before R3.4 ([#51](https://github.com/framefilter/keyroost/issues/51)).**
   The duplicate rows are fixed (v0.15.0), and a PIN+ R3.4 shows its full

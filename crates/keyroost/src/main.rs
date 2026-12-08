@@ -6501,6 +6501,13 @@ struct App {
     /// after another key was selected ([`Self::apply_piv_job`]): log lines
     /// then name this key, not the selected one.
     outcome_for: Option<DeviceId>,
+    /// The key whose compatibility report is being read
+    /// ([`Self::spawn_compat_report`]); its button reads "Reading…" while
+    /// the job runs.
+    compat_report_on: Option<DeviceId>,
+    /// A finished compatibility report, open to read before it is copied
+    /// ([`Self::render_compat_report_dialog`]).
+    compat_report_dialog: Option<CompatReportDialog>,
     /// Which capability pane is showing for the selected key.
     cap_tab: CapTab,
     /// Each device's own last-shown `cap_tab`, so switching to another
@@ -7396,7 +7403,232 @@ enum PivCache {
     Bypass,
 }
 
+/// What the busy indicator says while a key's compatibility report is read.
+const COMPAT_REPORT_JOB: &str = "Reading compatibility report\u{2026}";
+
+/// The compatibility report's header as the app writes it: the program is
+/// `keyroost`, where the CLI's says `keyroostctl`.
+fn compat_report_header() -> keyroost_resolve::report::ReportHeader {
+    keyroost_resolve::report::ReportHeader {
+        program: "keyroost",
+        version: env!("CARGO_PKG_VERSION"),
+    }
+}
+
+/// The compatibility report for `dev`, built by the same code as the CLI's
+/// `doctor --report`; the serials of every key in `connected` and in the
+/// `readers`' names are shortened in it too. Reads the key, for up to
+/// several seconds: run it on the worker, never in a frame.
+fn compat_report_text(dev: &Device, connected: &[Device], readers: &[String]) -> String {
+    keyroost_resolve::report::key_report(dev, connected, readers, &compat_report_header())
+}
+
+/// The compatibility report dialog's line above the report: what to check
+/// before posting it, in the issue template's words.
+const COMPAT_REPORT_NOTE: &str = "Read it over before you post it. keyroost leaves out names, \
+     accounts, passkeys and certificate details, and shortens serial numbers.";
+
+/// A finished compatibility report, shown in a dialog for the user to read
+/// before copying it ([`App::render_compat_report_dialog`]).
+struct CompatReportDialog {
+    /// The report as the shared builder wrote it.
+    text: String,
+    /// The key it read, which may no longer be the selected one.
+    device: Option<DeviceId>,
+}
+
+/// The compatibility report card's text: a Molto2 or a programmable token
+/// is a token there, as on the rest of its page.
+fn compat_report_body(kind: DeviceKind) -> &'static str {
+    match kind {
+        DeviceKind::Token | DeviceKind::ProgToken => {
+            "For a device-support issue: what this token is and answers, \
+             without names, accounts or full serials."
+        }
+        DeviceKind::Key => {
+            "For a device-support issue: what this key is and answers, \
+             without names, accounts or full serials."
+        }
+    }
+}
+
 impl App {
+    /// Read `dev`'s compatibility report on the worker and show it when it
+    /// is done ([`Self::finish_compat_report`]). A click while another job
+    /// runs is refused and says so, as every key button's is.
+    fn spawn_compat_report(&mut self, dev: &Device) {
+        let target = dev.clone();
+        let connected = self.devices.clone();
+        // Set before queueing: with no worker (tests) the job, and its
+        // finish, run inside the call.
+        let before = self.compat_report_on.replace(dev.id.clone());
+        let queued = self.spawn_job_on(Some(&dev.id), COMPAT_REPORT_JOB, move || {
+            let readers = keyroost_transport::Session::list_readers().unwrap_or_default();
+            let text = compat_report_text(&target, &connected, &readers);
+            Box::new(move |app: &mut App| app.finish_compat_report(text))
+        });
+        if !queued {
+            self.compat_report_on = before;
+        }
+    }
+
+    /// Open a finished compatibility report's dialog, for the key it read.
+    /// Nothing is copied until the user reads it and presses Copy.
+    fn finish_compat_report(&mut self, text: String) {
+        let device = self.compat_report_on.take();
+        self.compat_report_dialog = Some(CompatReportDialog { text, device });
+    }
+
+    /// The report dialog's title: it names the key the report read when
+    /// that is no longer the selected one ("a key" once it was unplugged).
+    fn compat_report_title(&self, dialog: &CompatReportDialog) -> String {
+        let Some(id) = &dialog.device else {
+            return "Compatibility report".into();
+        };
+        if completion_still_valid(Some(id), self.selected_device.as_ref()) {
+            return "Compatibility report".into();
+        }
+        let key = self
+            .devices
+            .iter()
+            .find(|d| &d.id == id)
+            .map_or_else(|| "a key".to_string(), |d| d.title().into_owned());
+        format!("Compatibility report for {key}")
+    }
+
+    /// Copy the open report and say so in the activity log, under the key
+    /// it read.
+    fn copy_compat_report(&mut self) {
+        let Some(dialog) = &self.compat_report_dialog else {
+            return;
+        };
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.copy_text(dialog.text.clone());
+        }
+        let ran_on = dialog.device.clone();
+        // Not a secret: a code's pending auto-clear would wipe the report
+        // off the clipboard, as with the activity log's Copy.
+        self.clipboard_clear_at = None;
+        let moved_on = ran_on.is_some()
+            && !completion_still_valid(ran_on.as_ref(), self.selected_device.as_ref());
+        if moved_on {
+            self.outcome_for = ran_on;
+        }
+        self.log(Severity::Ok, "Compatibility report copied");
+        if moved_on {
+            self.outcome_for = None;
+        }
+    }
+
+    /// True while the compatibility report of the key `id` is being read.
+    fn compat_report_running_on(&self, id: &DeviceId) -> bool {
+        self.busy() && self.compat_report_on.as_ref() == Some(id)
+    }
+
+    /// The dialog showing a finished compatibility report: the report in a
+    /// read-only box to read over, then Copy or Close. X and Esc close it too.
+    fn render_compat_report_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(dialog) = &self.compat_report_dialog else {
+            return;
+        };
+        let title = self.compat_report_title(dialog);
+        let screen = ctx.content_rect();
+        // As wide as the report's lines want, inside a narrow window.
+        let width = (screen.width() - DIALOG_FRAME_W - 24.0).clamp(240.0, 600.0);
+        // Room for the title, note and buttons; the report scrolls.
+        let height = (screen.height() - 260.0).clamp(120.0, 440.0);
+        let (mut copy, mut close) = (false, false);
+        let dismissed = Self::modal_window(ctx, p, "compat_report", &title, width, |ui| {
+            ui.label(
+                egui::RichText::new(COMPAT_REPORT_NOTE)
+                    .font(theme::f_reg(13.0))
+                    .color(p.txt2),
+            );
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // A `&str` buffer: selectable and copyable, never edited.
+                    ui.add(
+                        egui::TextEdit::multiline(&mut dialog.text.as_str())
+                            .margin(theme::TEXT_EDIT_MARGIN)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, p, BtnKind::Primary, "Copy").clicked() {
+                    copy = true;
+                }
+                ui.add_space(8.0);
+                if theme::button(ui, p, BtnKind::Default, "Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if copy {
+            self.copy_compat_report();
+        }
+        if close || dismissed {
+            self.compat_report_dialog = None;
+        }
+    }
+
+    /// The card that opens `dev`'s compatibility report: the last one on a
+    /// key's Overview, the Molto2 page and the programmable token's page.
+    fn compat_report_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        dev: &Device,
+        waiting: Option<&str>,
+    ) {
+        let mut create = false;
+        let reading = self.compat_report_running_on(&dev.id);
+        theme::card_frame(p).show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            // As the Factory reset card: title and help dot, the button
+            // flush right (or under the title when the row runs short).
+            self.adaptive_row(
+                ui,
+                |app, ui| {
+                    ui.label(
+                        egui::RichText::new("Compatibility report")
+                            .font(theme::f_sb(14.5))
+                            .color(p.txt),
+                    );
+                    ui.add_space(6.0);
+                    app.help_dot(ui, p, "compat-report");
+                },
+                |_, ui| {
+                    if reading {
+                        theme::button_disabled(ui, p, "Reading\u{2026}");
+                    } else if theme::key_button(
+                        ui,
+                        p,
+                        BtnKind::Ghost,
+                        "Create compatibility report\u{2026}",
+                        waiting,
+                    )
+                    .clicked()
+                    {
+                        create = true;
+                    }
+                },
+            );
+            ui.label(
+                egui::RichText::new(compat_report_body(dev.kind))
+                    .font(theme::f_reg(13.0))
+                    .color(p.txt2),
+            );
+        });
+        if create {
+            self.spawn_compat_report(dev);
+        }
+    }
+
     /// Queue a blocking device job on the worker thread. `label` describes it for
     /// the busy indicator; `job` runs off-thread and returns a closure applied
     /// back to `self` on the UI thread. Falls back to running inline if there's
@@ -7527,6 +7759,8 @@ impl App {
             self.busy_jobs = 0;
             self.busy_label = None;
             self.busy_since = None;
+            // A report the dead worker was reading never finishes.
+            self.compat_report_on = None;
             let apdu_trace = self.apdu_trace.clone();
             self.worker = self
                 .egui_ctx
@@ -17007,6 +17241,45 @@ fn text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
         .x
 }
 
+/// A compact header's name: one line at most `max` points wide, ending in
+/// "…" when it does not fit, with `extra` (the details the full header
+/// shows under the name) on hover, after the full name when it was cut.
+fn hover_title(
+    ui: &mut egui::Ui,
+    name: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max: f32,
+    extra: &str,
+) -> egui::Response {
+    let cut = text_width(ui, name, font.clone()) > max;
+    let tip = if cut {
+        format!("{name}\n{extra}")
+    } else {
+        extra.to_owned()
+    };
+    let text = egui::RichText::new(name).font(font).color(color);
+    ui.allocate_ui(egui::vec2(max, ui.available_height()), |ui| {
+        ui.add(
+            egui::Label::new(text)
+                .truncate()
+                .show_tooltip_when_elided(false),
+        )
+    })
+    .inner
+    .on_hover_text(tip)
+}
+
+/// The divider under a token page's header, spaced as on the security-key
+/// pages: closer in the compact header. Drawn across `ui`'s width, so inside
+/// the header's side margins it ends where the cards below it do.
+fn header_divider(ui: &mut egui::Ui, p: &Palette, compact: bool) {
+    ui.add_space(if compact { 10.0 } else { 14.0 });
+    let y = ui.cursor().top();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+}
+
 /// Room a help "?" dot takes after a title: the 6pt gap, the 17pt dot, and
 /// the row's item spacing on both sides of the gap.
 fn help_dot_room(ui: &egui::Ui) -> f32 {
@@ -20034,6 +20307,7 @@ impl eframe::App for App {
         self.render_oath_delete_confirm(ctx);
         self.render_oath_reset_confirm(ctx);
         self.render_factory_reset_confirm(ctx, &p);
+        self.render_compat_report_dialog(ctx, &p);
         self.render_oath_add_modal(ctx, &p);
         self.render_openpgp_cred_modal(ctx, &p);
         self.render_piv_confirms(ctx);
@@ -22340,30 +22614,14 @@ impl App {
             let reserve = tail_w + ui.spacing().item_spacing.x;
             let floor = text_width(ui, &name_floor(name), title_font.clone());
             let reserve = reserve.min((ui.available_width() - floor).max(0.0));
-            let text = egui::RichText::new(name)
-                .font(title_font.clone())
-                .color(p.txt);
             match hover {
                 None => {
+                    let text = egui::RichText::new(name).font(title_font).color(p.txt);
                     shrink_label(ui, text, reserve);
                 }
                 Some(extra) => {
                     let max = (ui.available_width() - reserve).max(0.0);
-                    let cut = text_width(ui, name, title_font) > max;
-                    let tip = if cut {
-                        format!("{name}\n{extra}")
-                    } else {
-                        extra.to_owned()
-                    };
-                    ui.allocate_ui(egui::vec2(max, ui.available_height()), |ui| {
-                        ui.add(
-                            egui::Label::new(text)
-                                .truncate()
-                                .show_tooltip_when_elided(false),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(tip);
+                    hover_title(ui, name, title_font, p.txt, max, extra);
                 }
             }
             tail(self, ui)
@@ -23227,6 +23485,9 @@ impl App {
                     );
                 });
             }
+            // The compatibility report: the last card but the danger one.
+            card_gap(ui, &mut gapped);
+            self.compat_report_card(ui, p, dev, waiting.as_deref());
             // Whole-device factory reset — offered only for a Key (Molto2 keeps
             // its own reset in its pane; a bare ProgToken has no resettable
             // applet, so its plan is empty and no card renders).
@@ -31780,6 +32041,9 @@ impl App {
                     });
                 });
             });
+        ui.add_space(14.0);
+        self.compat_report_card(ui, p, dev, waiting.as_deref());
+        ui.add_space(18.0);
             });
             });
     }
@@ -31919,12 +32183,7 @@ impl App {
                         theme::status_dot(ui, p.ok, 8.0);
                     },
                 );
-                // The divider under the header, spaced as on the
-                // security-key pages.
-                ui.add_space(if compact { 10.0 } else { 14.0 });
-                let y = ui.cursor().top();
-                ui.painter()
-                    .hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.0, p.line));
+                header_divider(ui, p, compact);
             });
         self.apply_rename_actions(dev, open_rename, do_cancel, do_save);
     }
@@ -31939,10 +32198,73 @@ impl App {
             ..*p
         };
         let p = &mp;
+        self.prog_header(ui, p, dev);
 
-        // Hero: brand tile + model + serial + on-device clock.
+        // Everything below the header scrolls once it is taller than the
+        // window, as on the Molto2 page: the side margin sits outside the
+        // scroll area and the bar in it.
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 16))
+            .inner_margin(egui::Margin::symmetric(READABLE_SIDE_MARGIN as i8, 0))
+            .show(ui, |ui| {
+                page_scroll(ui, "prog-page", |ui| {
+                    self.prog_form(ui, p, waiting.as_deref());
+                    ui.add_space(6.0);
+                    self.compat_report_card(ui, p, dev, waiting.as_deref());
+                    ui.add_space(18.0);
+                })
+            });
+    }
+
+    /// The programmable token's header: brand tile, name, serial and (once
+    /// read) the device clock, then the divider. In a short window it is
+    /// one line, as on the Molto2 page: a smaller tile and the name, the
+    /// serial and clock moved into the name's hover text. `p` is the view's
+    /// brand-accented palette.
+    fn prog_header(&mut self, ui: &mut egui::Ui, p: &Palette, dev: &Device) {
+        let serial = self
+            .prog_info
+            .as_ref()
+            .map(|i| i.serial.clone())
+            .unwrap_or_else(|| dev.serial.clone());
+        let serial_line = format!("Token2 · serial {serial}");
+        let clock_line = self
+            .prog_info
+            .as_ref()
+            .map(|info| format!("device clock (UTC): {}", fmt_unix_utc(info.utc_time)));
+        let title_font = theme::f_bold(18.0);
+        if self.header_compact {
+            egui::Frame::NONE
+                .inner_margin(egui::Margin {
+                    left: READABLE_SIDE_MARGIN as i8,
+                    right: READABLE_SIDE_MARGIN as i8,
+                    top: 10,
+                    bottom: 0,
+                })
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        glyph_tile(ui, HEADER_TILE_COMPACT, p.brand, p.accent_ink, None);
+                        ui.add_space(12.0);
+                        let hover = match &clock_line {
+                            Some(clock) => format!("{serial_line}\n{clock}"),
+                            None => serial_line.clone(),
+                        };
+                        let max = ui.available_width();
+                        hover_title(ui, &dev.title(), title_font, p.txt, max, &hover);
+                    });
+                    header_divider(ui, p, true);
+                });
+            return;
+        }
+        // Hero: brand tile + model + serial + on-device clock. No bottom
+        // margin: the divider closes it, inset to the content as on the
+        // Molto2 page, so it keeps its width in a short window.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: READABLE_SIDE_MARGIN as i8,
+                right: READABLE_SIDE_MARGIN as i8,
+                top: 16,
+                bottom: 0,
+            })
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     glyph_tile(ui, 46.0, p.brand, p.accent_ink, None);
@@ -31950,38 +32272,32 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(dev.title())
-                                .font(theme::f_bold(18.0))
+                                .font(title_font)
                                 .color(p.txt),
                         );
-                        let serial = self
-                            .prog_info
-                            .as_ref()
-                            .map(|i| i.serial.clone())
-                            .unwrap_or_else(|| dev.serial.clone());
                         ui.label(
-                            egui::RichText::new(format!("Token2 · serial {serial}"))
+                            egui::RichText::new(serial_line)
                                 .font(theme::f_reg(12.5))
                                 .color(p.txt2),
                         );
-                        if let Some(info) = &self.prog_info {
+                        if let Some(clock) = clock_line {
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "device clock (UTC): {}",
-                                    fmt_unix_utc(info.utc_time)
-                                ))
-                                .font(theme::f_reg(12.0))
-                                .color(p.txt3),
+                                egui::RichText::new(clock)
+                                    .font(theme::f_reg(12.0))
+                                    .color(p.txt3),
                             );
                         }
                     });
                 });
+                header_divider(ui, p, false);
             });
+    }
 
-        ui.separator();
-
-        // Program form.
+    /// The programmable token's form: seed, configuration and the burn
+    /// button, with the last result. `waiting` is the job the app waits on.
+    fn prog_form(&mut self, ui: &mut egui::Ui, p: &Palette, waiting: Option<&str>) {
         egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(26, 12))
+            .inner_margin(egui::Margin::symmetric(0, 12))
             .show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Program seed & configuration")
@@ -32057,14 +32373,8 @@ impl App {
                 let can_burn = !busy && !self.prog_seed_input.trim().is_empty();
                 ui.horizontal(|ui| {
                     ui.add_enabled_ui(can_burn || waiting.is_some(), |ui| {
-                        if theme::key_button(
-                            ui,
-                            p,
-                            BtnKind::Primary,
-                            "Burn seed",
-                            waiting.as_deref(),
-                        )
-                        .clicked()
+                        if theme::key_button(ui, p, BtnKind::Primary, "Burn seed", waiting)
+                            .clicked()
                         {
                             self.prog_burn();
                         }
@@ -35945,6 +36255,303 @@ mod tests {
         );
     }
 
+    /// The report is plain text, not a secret: its Copy logs the copied
+    /// line and cancels the auto-clear a code copied earlier left pending,
+    /// which would otherwise clear the report off the clipboard.
+    #[test]
+    fn copying_the_compat_report_logs_and_cancels_a_pending_auto_clear() {
+        // No egui context: the copy is skipped, the rest runs.
+        let mut app = App {
+            clipboard_clear_at: Some(clipboard_clear_for("123456".into(), 0.0, false)),
+            ..Default::default()
+        };
+        app.finish_compat_report("keyroost compatibility report\n".into());
+        assert!(app.clipboard_clear_at.is_some(), "nothing copied yet");
+        app.copy_compat_report();
+        assert!(app.clipboard_clear_at.is_none());
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.text.contains("Compatibility report copied")));
+        assert!(app.compat_report_dialog.is_some(), "Copy leaves it open");
+    }
+
+    /// A report that finishes after another key was selected opens under
+    /// the key it read: its title names that key, and its Copy is logged
+    /// under it, not the selected one.
+    #[test]
+    fn a_late_compat_report_is_labeled_and_logged_under_the_key_it_read() {
+        let mut app = App {
+            devices: vec![
+                test_key("a", "1", Some("Alpha")),
+                test_key("b", "2", Some("Bravo")),
+            ],
+            selected_device: Some("b".into()),
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.finish_compat_report("report".into());
+        assert!(app.compat_report_on.is_none());
+        let dialog = app.compat_report_dialog.as_ref().expect("dialog open");
+        assert_eq!(dialog.text, "report");
+        assert_eq!(
+            app.compat_report_title(dialog),
+            "Compatibility report for Alpha"
+        );
+        app.copy_compat_report();
+        let last = app.log.last().expect("a log line");
+        assert_eq!(last.text, "Alpha: Compatibility report copied");
+        assert!(app.outcome_for.is_none());
+        // On the key it read, the title is the plain one.
+        app.selected_device = Some("a".into());
+        let dialog = app.compat_report_dialog.as_ref().expect("dialog open");
+        assert_eq!(app.compat_report_title(dialog), "Compatibility report");
+    }
+
+    /// A finished report opens its dialog with the report's text and the
+    /// note above it, and copies nothing until Copy is pressed; Copy puts
+    /// the report on the clipboard and Close closes the dialog.
+    #[test]
+    fn a_finished_compat_report_opens_its_dialog_and_copies_only_on_copy() {
+        use crate::tests::TestFrame as _;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let report = "keyroost compatibility report\nKey: Test Model\n";
+        let mut app = App {
+            egui_ctx: Some(ctx.clone()),
+            clipboard_clear_at: Some(clipboard_clear_for("123456".into(), 0.0, false)),
+            devices: vec![test_key("a", "1", Some("Alpha"))],
+            selected_device: Some("a".into()),
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.finish_compat_report(report.into());
+        assert_eq!(
+            app.compat_report_dialog.as_ref().map(|d| d.text.as_str()),
+            Some(report)
+        );
+        assert!(app.clipboard_clear_at.is_some());
+        assert!(!app.log.iter().any(|l| l.text.contains("copied")));
+
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), shape.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.test_frame(input, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_compat_report_dialog(&ctx, &p);
+            });
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            let copied: Vec<String> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            (texts, copied)
+        };
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            let (t, copied) = frame(&mut app, Vec::new());
+            assert!(copied.is_empty(), "copied before Copy: {copied:?}");
+            texts = t;
+        }
+        let at = |texts: &[(String, egui::Rect)], want: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == want)
+                .unwrap_or_else(|| panic!("no {want:?} in {texts:?}"))
+                .1
+        };
+        at(&texts, "Compatibility report");
+        at(&texts, COMPAT_REPORT_NOTE);
+        at(&texts, report);
+        assert!(app.clipboard_clear_at.is_some(), "nothing copied yet");
+
+        let mut copied = Vec::new();
+        for events in crate::key_usage_tests::click_events(at(&texts, "Copy").center()) {
+            copied.extend(frame(&mut app, events).1);
+        }
+        assert_eq!(copied, vec![report.to_string()]);
+        assert!(app.clipboard_clear_at.is_none());
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.text == "Alpha: Compatibility report copied"));
+        assert!(app.compat_report_dialog.is_some(), "Copy leaves it open");
+
+        let (texts, _) = frame(&mut app, Vec::new());
+        for events in crate::key_usage_tests::click_events(at(&texts, "Close").center()) {
+            frame(&mut app, events);
+        }
+        assert!(app.compat_report_dialog.is_none(), "Close closes it");
+    }
+
+    /// The app copies what the CLI's builder writes for the same key, the
+    /// program named `keyroost`, and the key's name never in it.
+    #[test]
+    fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
+        use keyroost_resolve::report::{
+            header_text, key_section, known_serials, Budget, SharedReads,
+        };
+        // No reader, no FIDO node, no capabilities: nothing is read from
+        // any key.
+        let dev = test_key("k", "1234567890", Some("Desk Key Alpha"));
+        let other = test_key("o", "OTHERKEY0042", Some("Desk Key Beta"));
+        let connected = [dev.clone(), other];
+        let text = compat_report_text(&dev, &connected, &[]);
+        let budget = Budget::default();
+        let shared = SharedReads::with_known(known_serials(&connected, &[]));
+        let cli = format!(
+            "{}\n\n{}",
+            header_text(&compat_report_header(), &budget),
+            key_section(&dev, None, &budget, &shared)
+        );
+        assert_eq!(text, cli);
+        assert!(
+            text.starts_with(&format!(
+                "keyroost compatibility report\nProgram: keyroost {}\n",
+                env!("CARGO_PKG_VERSION")
+            )),
+            "{text}"
+        );
+        assert!(text.contains("\n\nKey: Yubico YubiKey\n"), "{text}");
+        assert!(!text.contains("Desk Key Alpha"), "{text}");
+        assert!(!text.contains("1234567890"), "{text}");
+    }
+
+    /// On a key's Overview the compatibility report sits right above the
+    /// danger card (Factory reset), which stays last, and its button shares
+    /// the title's row when there is room.
+    #[test]
+    fn compat_report_card_sits_above_factory_reset() {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let mut dev = test_key("k", "1", None);
+        dev.caps.insert(Caps::OATH);
+        assert!(!keyroost_resolve::factory_reset_plan_for(&dev).is_empty());
+        let mut app = App::default();
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 2000.0),
+                )),
+                ..Default::default()
+            };
+            let out = ctx.test_frame(input, |ui| app.overview(ui, &palette, &dev));
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_string(), c.shape.visual_bounding_rect()))
+                    }
+                    _ => None,
+                })
+                .collect();
+        }
+        let at = |want: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == want)
+                .unwrap_or_else(|| panic!("no {want:?} in {texts:?}"))
+                .1
+        };
+        let title = at("Compatibility report");
+        let button = at("Create compatibility report\u{2026}");
+        let reset = at("Factory reset");
+        assert!(title.bottom() < reset.top(), "{title:?} {reset:?}");
+        assert!(
+            (title.center().y - button.center().y).abs() < 8.0 && button.left() > title.right(),
+            "button beside the title: {title:?} {button:?}"
+        );
+    }
+
+    /// The card says "token" on a Molto2's and a programmable token's page,
+    /// "key" on a key's Overview.
+    #[test]
+    fn compat_report_body_names_a_token_a_token() {
+        for kind in [DeviceKind::Token, DeviceKind::ProgToken] {
+            assert!(compat_report_body(kind).contains("what this token is"));
+        }
+        assert!(compat_report_body(DeviceKind::Key).contains("what this key is"));
+    }
+
+    /// A worker that dies mid-report never finishes it: the key's button
+    /// must not keep reading "Reading…" through a later, unrelated job.
+    #[test]
+    fn a_dead_worker_ends_the_running_compat_report() {
+        let (job_tx, _jobs) = std::sync::mpsc::channel();
+        let (results, result_rx) = std::sync::mpsc::channel::<ApplyFn>();
+        drop(results);
+        let mut app = App {
+            worker: Some(Worker { job_tx, result_rx }),
+            busy_jobs: 1,
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.drain_worker();
+        assert!(app.compat_report_on.is_none());
+        app.busy_jobs = 1;
+        assert!(!app.compat_report_running_on(&"a".to_string()));
+    }
+
+    /// The button reads "Reading…" only on the key whose report runs, and
+    /// only while it runs; a click while another job runs is refused and
+    /// keeps the running report's key.
+    #[test]
+    fn compat_report_button_reads_only_for_its_key_while_it_runs() {
+        let mut app = App {
+            worker: Some(Worker::spawn(egui::Context::default(), Default::default())),
+            ..Default::default()
+        };
+        let a = test_key("a", "1", None);
+        let b = test_key("b", "2", None);
+        // Occupy the worker with a job whose result we don't drain.
+        app.spawn_job("first", || Box::new(|_: &mut App| {}));
+        app.spawn_compat_report(&a);
+        assert!(app.compat_report_on.is_none(), "refused while busy");
+        assert!(!app.compat_report_running_on(&a.id));
+
+        let mut app = App {
+            worker: Some(Worker::spawn(egui::Context::default(), Default::default())),
+            ..Default::default()
+        };
+        app.compat_report_on = Some(a.id.clone());
+        app.busy_jobs = 1;
+        assert!(app.compat_report_running_on(&a.id));
+        assert!(!app.compat_report_running_on(&b.id));
+        app.spawn_compat_report(&b);
+        assert_eq!(app.compat_report_on.as_ref(), Some(&a.id), "refused click");
+        app.busy_jobs = 0;
+        assert!(!app.compat_report_running_on(&a.id), "nothing runs");
+    }
+
     /// With "APDU trace" on, a job whose result writes no log line still gets
     /// one, named after the job and carrying its trace; a job that logs claims
     /// its own trace; with nothing captured there's no extra line.
@@ -38586,11 +39193,12 @@ mod tests {
         assert!(link_right < right - 300.0);
     }
 
-    /// The key header (`device_hero`) and the Molto2 view's header, each
-    /// drawn alone `width` points wide, the central area `height` points
-    /// tall (`None`: the app never measures it): how tall each came out (to
-    /// the divider under it), and a fingerprint of everything each painted.
-    fn header_layouts(width: f32, height: Option<f32>) -> [(f32, u64); 2] {
+    /// The key header (`device_hero`), the Molto2 view's header and the
+    /// programmable token's, each drawn alone `width` points wide, the
+    /// central area `height` points tall (`None`: the app never measures
+    /// it): how tall each came out (to the divider under it), and a
+    /// fingerprint of everything each painted.
+    fn header_layouts(width: f32, height: Option<f32>) -> [(f32, u64); 3] {
         use std::hash::{Hash, Hasher};
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
@@ -38598,7 +39206,12 @@ mod tests {
         let mut app = App::default();
         let key = test_key("k", "12345678", Some("Desk key"));
         let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
-        let mut out = [(0.0, 0); 2];
+        let prog = test_prog_token("prog:A", "PSERIAL", Some("Desk prog"));
+        app.prog_info = Some(keyroost_token2prog::Info {
+            serial: "PSERIAL".into(),
+            utc_time: 1_700_000_000,
+        });
+        let mut out = [(0.0, 0); 3];
         for _ in 0..3 {
             for (i, slot) in out.iter_mut().enumerate() {
                 let input = egui::RawInput {
@@ -38617,10 +39230,10 @@ mod tests {
                                 app.note_central_height(ui.max_rect().height());
                             }
                             let top = ui.cursor().top();
-                            if i == 0 {
-                                app.device_hero(ui, &palette, &key);
-                            } else {
-                                app.molto_header(ui, &palette, &token);
+                            match i {
+                                0 => app.device_hero(ui, &palette, &key),
+                                1 => app.molto_header(ui, &palette, &token),
+                                _ => app.prog_header(ui, &palette, &prog),
                             }
                             h = ui.cursor().top() - top;
                         });
@@ -38633,9 +39246,9 @@ mod tests {
         out
     }
 
-    /// A central area 900 points tall keeps both headers exactly as an app that
-    /// never measured the window draws them; a short one draws each on one
-    /// line, with the details only on hover.
+    /// A central area 900 points tall keeps the headers exactly as an app
+    /// that never measured the window draws them; a short one draws each on
+    /// one line, with the details only on hover.
     #[test]
     fn short_windows_get_one_line_headers() {
         for width in [520.0, 700.0, 900.0] {
@@ -38643,7 +39256,10 @@ mod tests {
             let tall = header_layouts(width, Some(900.0));
             let short = header_layouts(width, Some(480.0));
             assert_eq!(tall, plain, "{width}: tall window changed the header");
-            for (i, which) in ["key", "Molto2"].into_iter().enumerate() {
+            for (i, which) in ["key", "Molto2", "programmable token"]
+                .into_iter()
+                .enumerate()
+            {
                 assert!(
                     short[i].0 + 20.0 <= tall[i].0,
                     "{which} at {width}: short {} vs tall {}",
@@ -38651,7 +39267,7 @@ mod tests {
                     tall[i].0
                 );
                 // The tile's line, then the gap to the divider (and the
-                // Molto2 frame's top margin).
+                // token frames' top margin).
                 assert!(
                     short[i].0 <= HEADER_TILE_COMPACT + 10.0 + 16.0,
                     "{which} at {width}: {} is more than one line",
@@ -38661,12 +39277,17 @@ mod tests {
         }
     }
 
-    /// The Molto2 page drawn in a `window`-sized app (docked device list, top
-    /// and status bars), with its two confirmations `open` or not: the right
-    /// edge of the divider under its header, of its cards and of its readable
-    /// column, and the rects painted between the divider and the column's
-    /// edge below the header (the scroll bar's room).
-    fn molto_page_edges(window: [f32; 2], open: bool) -> (f32, Vec<f32>, f32, Vec<egui::Rect>) {
+    /// A token's page (`token`: a Molto2 or a programmable token) drawn in a
+    /// `window`-sized app (docked device list, top and status bars), with
+    /// the Molto2's two confirmations `open` or not: the right edge of the
+    /// divider under its header, of its cards, of the text below the
+    /// divider and of its readable column, and the rects painted in the
+    /// column's right side margin below the header (the scroll bar's room).
+    fn token_page_edges(
+        token: Device,
+        window: [f32; 2],
+        open: bool,
+    ) -> (f32, Vec<f32>, f32, f32, Vec<egui::Rect>) {
         fn collect(
             shape: &egui::Shape,
             clip: egui::Rect,
@@ -38681,12 +39302,18 @@ mod tests {
         theme::install_fonts(&ctx);
         let palette = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
         palette.apply(&ctx, Mode::Dark);
-        let mut app = App::default();
-        let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
-        app.selected_device = Some(token.id.clone());
-        app.devices = vec![token];
-        app.molto_reset_confirm = open;
-        app.molto_delete_confirm = open;
+        let mut app = App {
+            selected_device: Some(token.id.clone()),
+            devices: vec![token],
+            // The programmable token's last result, so its form is full.
+            prog_status: Some((
+                true,
+                "Seed and configuration programmed successfully.".into(),
+            )),
+            molto_reset_confirm: open,
+            molto_delete_confirm: open,
+            ..Default::default()
+        };
         let mut shapes = Vec::new();
         let mut central = egui::Rect::NOTHING;
         for _ in 0..4 {
@@ -38747,18 +39374,29 @@ mod tests {
                 _ => None,
             })
             .collect();
+        let text_right = shapes
+            .iter()
+            .filter_map(|(s, clip)| match s {
+                egui::Shape::Text(_) => {
+                    let r = s.visual_bounding_rect().intersect(*clip);
+                    (r.is_positive() && r.top() > divider_y && in_central(r)).then_some(r.right())
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        let margin_left = col_right - READABLE_SIDE_MARGIN;
         let gutter = shapes
             .iter()
             .filter_map(|(s, clip)| {
                 let r = s.visual_bounding_rect().intersect(*clip);
                 (r.is_positive()
                     && r.top() > divider_y
-                    && r.left() >= divider_right - 0.5
+                    && r.left() >= margin_left - 0.5
                     && r.right() <= col_right + 0.5)
                     .then_some(r)
             })
             .collect();
-        (divider_right, cards, col_right, gutter)
+        (divider_right, cards, text_right, col_right, gutter)
     }
 
     /// The Molto2 page scrolls like a key's page: its bar shows in the side
@@ -38777,8 +39415,17 @@ mod tests {
             ([1400.0, 560.0], false, true),
             ([1400.0, 900.0], false, false),
         ] {
-            let (divider, cards, col_right, gutter) = molto_page_edges(window, open);
-            assert_eq!(cards.len(), 2, "{window:?}: {cards:?}");
+            let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
+            let (divider, cards, text_right, col_right, gutter) =
+                token_page_edges(token, window, open);
+            // Device and Program a slot; Compatibility report under them
+            // shows too where the page fits the window.
+            let want = if scrolls { 2 } else { 3 };
+            assert_eq!(cards.len(), want, "{window:?}: {cards:?}");
+            assert!(
+                text_right <= divider + 0.5,
+                "{window:?}: text ends at {text_right}, divider at {divider}"
+            );
             for right in cards {
                 assert!(
                     (right - divider).abs() < 0.5,
@@ -38793,6 +39440,56 @@ mod tests {
                 assert!(
                     gutter.iter().any(|r| r.height() > 40.0),
                     "{window:?}: no scroll bar in the side margin: {gutter:?}"
+                );
+            }
+        }
+    }
+
+    /// The programmable token's page scrolls like the Molto2 page: its bar
+    /// shows in the side margin, its form stays inside the column's content
+    /// width, and the divider under its header ends where the content does
+    /// at every height. Sizes are in points: a large text size makes a
+    /// usual window this short.
+    #[test]
+    fn prog_page_scroll_bar_sits_in_the_side_margin() {
+        for (window, scrolls) in [
+            ([900.0, 330.0], true),
+            ([1400.0, 330.0], true),
+            ([900.0, 560.0], false),
+            ([1100.0, 900.0], false),
+            ([1400.0, 900.0], false),
+        ] {
+            let token = test_prog_token("prog:A", "PSERIAL", Some("Desk prog"));
+            let (divider, cards, text_right, col_right, gutter) =
+                token_page_edges(token, window, false);
+            let content_right = col_right - READABLE_SIDE_MARGIN;
+            // The form has no card; Compatibility report's, under it, shows
+            // where the page fits the window.
+            let want = usize::from(!scrolls);
+            assert_eq!(cards.len(), want, "{window:?}: {cards:?}");
+            for right in cards {
+                assert!(
+                    (right - content_right).abs() < 0.5,
+                    "{window:?}: card ends at {right}, content at {content_right}"
+                );
+            }
+            assert!(
+                text_right <= content_right + 0.5,
+                "{window:?}: text ends at {text_right}, content at {content_right}"
+            );
+            assert!(
+                (divider - content_right).abs() < 0.5,
+                "{window:?}: divider ends at {divider}, content at {content_right}"
+            );
+            if scrolls {
+                assert!(
+                    gutter.iter().any(|r| r.height() > 40.0),
+                    "{window:?}: no scroll bar in the side margin: {gutter:?}"
+                );
+            } else {
+                assert!(
+                    gutter.is_empty(),
+                    "{window:?}: painted in the side margin: {gutter:?}"
                 );
             }
         }
@@ -40542,6 +41239,17 @@ mod tests {
             model: "Molto2".into(),
             kind: DeviceKind::Token,
             reader: Some("Token2 Molto2".into()),
+            ..test_key(id, serial, name)
+        }
+    }
+
+    /// A Token2 single-profile programmable token, as a scan lists it.
+    fn test_prog_token(id: &str, serial: &str, name: Option<&str>) -> Device {
+        Device {
+            vendor: "Token2".into(),
+            model: "Programmable token".into(),
+            kind: DeviceKind::ProgToken,
+            reader: Some("Token2 programmable token".into()),
             ..test_key(id, serial, name)
         }
     }

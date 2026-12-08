@@ -25,6 +25,8 @@ keyroost-transport = { path = "../keyroost-transport", version = "0.17.0" }
 keyroost-token2prog = { path = "../keyroost-token2prog", version = "0.17.0" }
 keyroost-proto = { path = "../keyroost-proto", version = "0.17.0" }
 keyroost-openpgp = { path = "../keyroost-openpgp", version = "0.17.0" }
+# PIV slot, algorithm and serial words for the compatibility report.
+keyroost-piv = { path = "../keyroost-piv", version = "0.17.0" }
 keyroost-token2otp = { path = "../keyroost-token2otp", version = "0.17.0" }
 # The bundled FIDO metadata (MDS) projection, a JSON list read at startup.
 serde = { version = "1", features = ["derive"] }

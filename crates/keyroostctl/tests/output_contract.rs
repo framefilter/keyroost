@@ -8,6 +8,13 @@ use std::process::Stdio;
 /// Run keyroostctl with no PC/SC service, an empty config dir and stdin
 /// not a terminal. Returns (exit code, stdout, stderr).
 pub fn run(args: &[&str]) -> (i32, String, String) {
+    let (code, out, err, _dir) = run_keeping_dir(args);
+    (code, out, err)
+}
+
+/// [`run`], also returning the folder it used as the home and config
+/// directory (removed when the returned value is dropped).
+pub fn run_keeping_dir(args: &[&str]) -> (i32, String, String, common::TempDir) {
     let dir = common::TempDir::new("out");
     let out = common::keyroostctl()
         .args(args)
@@ -21,6 +28,7 @@ pub fn run(args: &[&str]) -> (i32, String, String) {
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
+        dir,
     )
 }
 
@@ -404,4 +412,163 @@ fn device_test_none_hides_keys() {
     assert!(out.status.success(), "{:?}", out);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["keys"], serde_json::json!([]), "{v}");
+}
+
+/// Plain `doctor` prints exactly what it printed before `--report` existed,
+/// byte for byte, for a fixed environment: no PC/SC service, no keys, an
+/// empty config folder.
+#[cfg(target_os = "linux")]
+#[test]
+fn plain_doctor_output_is_unchanged() {
+    let (code, out, err, dir) = run_keeping_dir(&["doctor"]);
+    assert_eq!(code, 0, "{err}");
+    let rules = "/etc/udev/rules.d/70-keyroost-fido.rules";
+    let udev = if std::path::Path::new(rules).exists() {
+        format!("\u{2713} udev rules installed ({rules})")
+    } else {
+        format!(
+            "\u{2013} udev rules not found at {rules} \u{2014} FIDO commands will need them; \
+             PC/SC features work without (see README)"
+        )
+    };
+    let registry = dir.join("keyroost").join("keys.json");
+    let expected = format!(
+        "keyroost doctor \u{2014} environment check\n\
+         \n\
+         \u{2717} PC/SC unavailable: PC/SC service is unavailable (The Smart card resource \
+         manager is not running). Make sure the smart-card service is running (pcscd on \
+         Linux; built in on macOS; the Smart Card service on Windows).\n\
+         \n\
+         \u{2013} no FIDO HID devices present\n\
+         \n\
+         {udev}\n\
+         \n\
+         \u{2013} no registry yet ({}) \u{2014} created on first `name set`\n",
+        registry.display()
+    );
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn doctor_report_with_no_keys_is_text_on_stdout() {
+    let (code, out, err) = run(&["doctor", "--report"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("keyroost compatibility report\n"), "{out}");
+    assert!(out.contains("Program: keyroostctl "), "{out}");
+    // Windows pipes get ASCII punctuation, so the dash is left out here.
+    assert!(out.contains("keyroost doctor "), "{out}");
+    assert!(out.contains(" environment check"), "{out}");
+    assert!(out.contains("no keys connected"), "{out}");
+    assert!(!err.contains("Reading key"), "{err}");
+}
+
+#[test]
+fn doctor_report_ignores_json() {
+    let (code, out, err) = run(&["--json", "doctor", "--report"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("keyroost compatibility report"), "{out}");
+}
+
+#[test]
+fn doctor_report_shows_paths_under_home_with_tilde() {
+    let (code, out, err, dir) = run_keeping_dir(&["doctor", "--report"]);
+    assert_eq!(code, 0, "{err}");
+    let registry = std::path::Path::new("~").join("keyroost").join("keys.json");
+    assert!(out.contains(&registry.display().to_string()), "{out}");
+    assert!(!out.contains(&dir.display().to_string()), "{out}");
+}
+
+/// In a report, a config folder outside the home folder is never printed:
+/// its path may carry a username. The file is named alone.
+#[test]
+fn doctor_report_names_a_config_file_outside_home_alone() {
+    let config = common::TempDir::new("out-cfg");
+    let home = common::TempDir::new("out-home");
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&config)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let (stdout, stderr) = (
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stdout.contains("keys.json (in the config folder)"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(&config.display().to_string()), "{stdout}");
+}
+
+/// The files under `dir` and their bytes, sorted.
+fn snapshot(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(snapshot(&p));
+        } else {
+            out.push((p.clone(), std::fs::read(&p).unwrap()));
+        }
+    }
+    out.sort();
+    out
+}
+
+/// `doctor --report` writes nothing to the config folder: no keys.json,
+/// no salt, no change to a keys.json that is there.
+#[test]
+fn doctor_report_writes_no_config() {
+    // No keys.json yet: none is made.
+    let dir = common::TempDir::new("out-nowrite");
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(snapshot(&dir), Vec::new());
+
+    // A keys.json with a name stored on a key: left as it is.
+    let dir = common::TempDir::new("out-keep");
+    let folder = dir.join("keyroost");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        folder.join("keys.json"),
+        r#"{"version":2,"keys":[{"name":"Desk","fingerprint":null,"stored":"key"}]}"#,
+    )
+    .unwrap();
+    let before = snapshot(&dir);
+    let out = common::keyroostctl()
+        .args(["doctor", "--report"])
+        .config_in(&dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(snapshot(&dir), before);
+}
+
+#[test]
+fn plain_doctor_still_refuses_device() {
+    let (code, _, err) = run(&["-d", "x", "doctor"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("--device has no effect on `doctor`"), "{err}");
+}
+
+/// `-d` naming no key fails before any of the report is printed.
+#[test]
+fn doctor_report_for_an_unknown_key_prints_no_report() {
+    let (code, out, err) = run(&["-d", "nosuchkey", "doctor", "--report"]);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.is_empty(), "{out}");
+    assert!(!err.is_empty());
 }

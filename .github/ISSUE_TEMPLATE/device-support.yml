@@ -21,7 +21,7 @@ body:
     id: firmware
     attributes:
       label: Firmware version
-      description: If you know it. `keyroostctl fido info` shows it for many keys.
+      description: If you know it. The compatibility report below includes it for many keys.
       placeholder: "5.7.4"
 
   - type: checkboxes
@@ -58,14 +58,12 @@ body:
   - type: textarea
     id: output
     attributes:
-      label: Output of keyroostctl list and keyroostctl fido info
+      label: Compatibility report
       description: |
-        These only read from the key and change nothing on it. They show the key's USB ID and what it reports about itself, which is what we need to add it.
-        `keyroostctl list`
-        `keyroostctl fido info`
-        On Windows, please run them twice: once in a normal terminal and once in a terminal opened with "Run as administrator".
-        If your question is about PIV or OpenPGP, add `keyroostctl piv info` or `keyroostctl openpgp info`.
-        Feel free to replace serial numbers and names you gave your keys with `XXXX`. Please leave the AAGUID: it's the same for every key of that model. Never post a PIN.
+        Run `keyroostctl doctor --report` and paste what it prints. For one key only, add `-d` and the key's name or serial: `keyroostctl doctor --report -d KEY`. In the app, open the key, press "Create compatibility report…" on its page, and press Copy in the window that opens.
+        The report only reads from the key and changes nothing on it. It asks for no PIN and no touch. keyroost leaves out names, accounts, passkeys and certificate details, and shortens serial numbers. Please read it over before posting.
+        On Windows, please run it once more from a terminal opened with "Run as administrator".
+        Please leave the AAGUID: it's the same for every key of that model. Never post a PIN.
       render: shell
 
   - type: checkboxes

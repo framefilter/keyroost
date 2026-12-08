@@ -39,6 +39,29 @@ pub(crate) fn enumerate() -> Result<Vec<Device>, Box<dyn Error>> {
     })?)
 }
 
+/// The scan options for [`enumerate_for_report`]: those of [`enumerate`],
+/// but with the names on keys read separately, so nothing is recorded.
+fn report_scan_options() -> EnumerateOptions {
+    EnumerateOptions {
+        debug: debug_on(),
+        skip_identity_reads: false,
+        skip_key_names: true,
+        skip_protocol_asks: false,
+        skip_molto2_reads: false,
+    }
+}
+
+/// The key listing for `doctor --report`: the same rows, names and models
+/// as [`enumerate`] (`list`), but what the scan learns is never recorded:
+/// the report writes nothing to `keys.json`.
+pub(crate) fn enumerate_for_report() -> Result<Vec<Device>, Box<dyn Error>> {
+    let mut devices = keyroost_resolve::enumerate_with(&report_scan_options())?;
+    let (keyring, _may_save) = keyroost_resolve::load_keyring_for_scan(debug_on());
+    // `false`: read the names stored on keys, record none of them.
+    keyroost_resolve::name_from_keys(&mut devices, &keyring, false, debug_on());
+    Ok(devices)
+}
+
 /// The shared device model with identity reads but without reading the
 /// names stored on keys (local names only), and without asking a Molto2
 /// its serial (one read earlier in this run is used): for the re-check
@@ -785,6 +808,20 @@ mod tests {
     use super::*;
     use keyroost_resolve::NoPicker;
     use std::cell::Cell;
+
+    /// `doctor --report` lists keys as `list` does, except that the scan
+    /// itself never reads names stored on keys: that pass records
+    /// first-seen names in keys.json. The report reads them separately,
+    /// recording none.
+    #[test]
+    fn the_report_scan_records_no_names() {
+        let o = report_scan_options();
+        assert!(o.skip_key_names, "the scan's name pass writes keys.json");
+        // Otherwise the reads `list` makes.
+        assert!(!o.skip_identity_reads);
+        assert!(!o.skip_protocol_asks);
+        assert!(!o.skip_molto2_reads);
+    }
 
     /// The rescan that reads a Molto2 runs only when a --device value
     /// matched no row, never for other refusals.

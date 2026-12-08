@@ -703,6 +703,9 @@ libraries that `eframe`/`egui` link against.
 
 Once installed, `keyroostctl doctor` checks all of this for you — PC/SC service,
 readers, FIDO HID access, and udev rules — read-only, touching no key.
+`keyroostctl doctor --report` adds a read-only compatibility report on each
+connected key (what it is and what keyroost supports on it; no PIN or touch),
+to paste into a device-support issue.
 
 keyroost is otherwise distro-neutral — it talks to the kernel's `hidraw`/`sysfs`
 and to PC/SC, both of which every mainstream distribution provides; only the
@@ -841,6 +844,7 @@ keyroostctl list
 # diagnose the local environment (PC/SC service, readers, FIDO HID access,
 # udev rules, registry permissions) — read-only, touches no key
 keyroostctl doctor
+keyroostctl doctor --report   # add a read-only compatibility report on each key, for a device-support issue
 
 # --- FIDO2 (YubiKey / Solo 2 / Nitrokey 3), over USB-HID or an NFC reader ---
 keyroostctl fido info

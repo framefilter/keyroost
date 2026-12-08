@@ -172,6 +172,47 @@ impl MdsDb {
     }
 }
 
+/// What keyroost knows about one AAGUID: the facts `fido info`, the app's
+/// metadata card and the compatibility report show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FidoMetadata {
+    /// The model name: [`crate::aaguid`]'s, else the metadata's description.
+    pub model: Option<String>,
+    /// Certification label, e.g. "FIDO Certified L2".
+    pub certification: Option<String>,
+    /// The raw latest status, e.g. "FIDO_CERTIFIED_L2".
+    pub status: Option<String>,
+    /// The day that status took effect ("2024-12-27").
+    pub since: Option<String>,
+    /// `protocolFamily`: "fido2", "u2f" or "uaf".
+    pub protocol_family: Option<String>,
+}
+
+/// What keyroost knows about `aaguid`: the model name ([`crate::aaguid`],
+/// else the metadata's description) and the FIDO Alliance's metadata.
+/// `None` when neither knows the AAGUID.
+pub fn fido_metadata(aaguid: &[u8; 16]) -> Option<FidoMetadata> {
+    let db = MdsDb::load_bundled();
+    let entry = db.get(aaguid);
+    let model = crate::aaguid::model_for_aaguid(aaguid)
+        .map(str::to_owned)
+        .or_else(|| {
+            entry
+                .map(|e| e.description.clone())
+                .filter(|d| !d.is_empty())
+        });
+    if model.is_none() && entry.is_none() {
+        return None;
+    }
+    Some(FidoMetadata {
+        model,
+        certification: entry.and_then(|e| e.certification_label()),
+        status: entry.and_then(|e| e.status.clone()),
+        since: entry.and_then(|e| e.status_date()).map(str::to_owned),
+        protocol_family: entry.and_then(|e| e.protocol_family.clone()),
+    })
+}
+
 /// Raw shape of one entry in the slim JSON.
 #[derive(serde::Deserialize)]
 struct RawEntry {

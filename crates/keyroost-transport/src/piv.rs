@@ -403,6 +403,35 @@ impl std::fmt::Display for CertUnreadable {
     }
 }
 
+/// What a PIV applet says it is, as [`PivSession::applet_identity`] reads
+/// it: the fields of [`PivStatus`] that name the applet, without the reads
+/// of its state (PIN retries, CHUID, slots).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct PivAppletIdentity {
+    /// As [`PivStatus::applet_fingerprint`].
+    pub applet_fingerprint: keyroost_piv::fingerprint::AppletFingerprint,
+    /// As [`PivStatus::applet_name`].
+    pub applet_name: String,
+    /// As [`PivStatus::version`].
+    pub version: Option<Vec<u8>>,
+    /// As [`PivStatus::version_firmware`].
+    pub version_firmware: Option<Vec<u8>>,
+    /// As [`PivStatus::serial`].
+    pub serial: Option<u128>,
+}
+
+/// What [`PivSession::retired_slots`] read of the twenty retired slots
+/// (82–95).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default)]
+pub struct PivRetiredSlots {
+    /// The retired slots holding a key or a certificate, in slot order.
+    pub in_use: Vec<PivSlotStatus>,
+    /// Whether every retired slot answered.
+    pub all_read: bool,
+}
+
 /// [`PivStatus`] plus the per-slot key/certificate detail a status pane
 /// shows, gathered in the single pass [`PivSession::status_detailed`] makes.
 #[non_exhaustive]
@@ -2798,6 +2827,27 @@ impl<'tx> PivSession<'tx> {
         }
     }
 
+    /// What the applet says it is: the identity [`Self::status`] starts
+    /// with (fingerprint, name, versions, serial), read once per session and
+    /// cached, without the reads of the card's state that follow it there.
+    /// No PIN, no touch.
+    pub fn applet_identity(&mut self) -> PivAppletIdentity {
+        let AppletFingerprintResult {
+            fingerprint,
+            name,
+            version,
+            version_firmware,
+            serial,
+        } = self.applet_fingerprint();
+        PivAppletIdentity {
+            applet_fingerprint: fingerprint,
+            applet_name: name,
+            version,
+            version_firmware,
+            serial,
+        }
+    }
+
     /// Read a read-only status snapshot: version, serial, PIN retries, CHUID,
     /// and which slots hold a certificate and a key. No PIN, no touch.
     pub fn status(&mut self) -> Result<PivStatus, TransportError> {
@@ -3256,6 +3306,16 @@ impl<'tx> PivSession<'tx> {
     /// method's doc for why.
     pub fn metadata(&mut self, key_ref: u8) -> Option<Metadata> {
         self.metadata_reply(key_ref).1
+    }
+
+    /// Whether this session sends GET METADATA to this card at all: the
+    /// compatibility gate every GET METADATA here passes, the per-slot
+    /// reads [`Self::status_detailed`] makes included. `false` for a card
+    /// the table lists unsupported (unless [`Self::set_send_unsupported_reads`]
+    /// overrode it). Sends nothing once the card's identity is read.
+    pub fn sends_metadata(&mut self) -> bool {
+        let gate = self.extension_gate(keyroost_piv::compat::PivExtension::GetMetadata);
+        internal_read_decision(gate, self.state.send_unsupported_reads).0
     }
 
     /// [`Self::metadata`] plus the reply's status word (`None` when nothing
@@ -6401,6 +6461,24 @@ impl<'tx> PivSession<'tx> {
         Ok(slot_status_of(slot, &cert, key))
     }
 
+    /// Read the twenty retired slots (82–95) with [`Self::slot_status`] and
+    /// keep the ones in use: a certificate (readable or not) or a key the
+    /// card says is there. `piv info` lists only those, as `ykman piv info`
+    /// does: twenty empty rows would bury the four standard slots on a key
+    /// that, like most, has never used them.
+    pub fn retired_slots(&mut self) -> PivRetiredSlots {
+        let mut in_use = Vec::new();
+        let mut all_read = true;
+        for slot in piv::Slot::retired_all() {
+            match self.slot_status(slot) {
+                Ok(st) if slot_in_use(st.cert_present, st.key) => in_use.push(st),
+                Ok(_) => {}
+                Err(_) => all_read = false,
+            }
+        }
+        PivRetiredSlots { in_use, all_read }
+    }
+
     /// Transmit one APDU and reassemble a response the card splits across
     /// `61xx` continuations (GET RESPONSE), returning `(payload, sw)`.
     /// Lazily issues a real SELECT PIV first via `Self::ensure_selected` if
@@ -7359,6 +7437,12 @@ fn cert_object_decode(body: &[u8]) -> Result<Option<StoredCert>, CertUnreadable>
     }))
 }
 
+/// Whether a slot holds anything: a certificate (readable or not) or a key
+/// the card says is there.
+fn slot_in_use(cert_present: bool, key: SlotKeyPresence) -> bool {
+    cert_present || key == SlotKeyPresence::Present
+}
+
 /// A slot's [`PivSlotStatus`] from its decoded certificate object and the
 /// card's key answer: [`slot_occupancy`] plus the compressed flag of a
 /// readable certificate, and `key` whether a certificate is there or not.
@@ -7632,6 +7716,18 @@ pub fn self_test_wanted_pin(
 mod tests {
     use super::*;
     use crate::gzip::MAX_CERT_DECOMPRESSED;
+
+    #[test]
+    fn slot_in_use_needs_a_certificate_or_a_known_key() {
+        use SlotKeyPresence as K;
+        assert!(slot_in_use(false, K::Present));
+        assert!(slot_in_use(true, K::NoKey));
+        assert!(slot_in_use(true, K::Unknown));
+        assert!(!slot_in_use(false, K::NoKey));
+        // A card that can't say whether a key is there lists no row for an
+        // empty-looking retired slot, as `ykman piv info` doesn't either.
+        assert!(!slot_in_use(false, K::Unknown));
+    }
 
     #[test]
     fn pin_reading_tells_count_blocked_and_verified_apart() {
