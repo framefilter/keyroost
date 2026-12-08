@@ -1135,10 +1135,10 @@ mod tests {
 
     #[test]
     fn os_release_name_and_version() {
-        let debian =
+        let versioned =
             "PRETTY_NAME=\"Example Linux 13 (code)\"\nNAME=\"Example Linux\"\nVERSION_ID=\"13\"\n";
         assert_eq!(
-            os_release_name_version(debian),
+            os_release_name_version(versioned),
             Some(("Example Linux".into(), "13".into()))
         );
         // A rolling release has no VERSION_ID.
