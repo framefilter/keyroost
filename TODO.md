@@ -35,7 +35,12 @@ Being worked on right now — check with whoever holds it before starting.
   OpenPGP); the key's firmware against the vendors' published advisories,
   and whether it can be updated; a TOTP token's clock drift against the
   computer's clock; storage left (passkey slots, largeBlob, vendor-reported
-  storage); vendor self-test status where documented (Nitrokey 3). Design
+  storage); vendor self-test status where documented (Nitrokey 3); an
+  OpenPGP applet left in the "terminated" state (SELECT answers 6285, e.g.
+  after an interrupted reset), which keyroost could reactivate; a "memory
+  failure" status word (6581) whenever a key sends one. A history of read
+  and connection errors would need records over time and must only point at
+  the key when errors follow it across ports and computers. Design
   first: what each line means for a normal user, and where it shows (FIDO2
   tab, `fido info`, Overview).
 
