@@ -6505,6 +6505,9 @@ struct App {
     /// ([`Self::spawn_compat_report`]); its button reads "Reading…" while
     /// the job runs.
     compat_report_on: Option<DeviceId>,
+    /// A finished compatibility report, open to read before it is copied
+    /// ([`Self::render_compat_report_dialog`]).
+    compat_report_dialog: Option<CompatReportDialog>,
     /// Which capability pane is showing for the selected key.
     cap_tab: CapTab,
     /// Each device's own last-shown `cap_tab`, so switching to another
@@ -7420,6 +7423,20 @@ fn compat_report_text(dev: &Device, connected: &[Device], readers: &[String]) ->
     keyroost_resolve::report::key_report(dev, connected, readers, &compat_report_header())
 }
 
+/// The compatibility report dialog's line above the report: what to check
+/// before posting it, in the issue template's words.
+const COMPAT_REPORT_NOTE: &str = "Read it over before you post it. keyroost leaves out names, \
+     accounts, passkeys and certificate details, and shortens serial numbers.";
+
+/// A finished compatibility report, shown in a dialog for the user to read
+/// before copying it ([`App::render_compat_report_dialog`]).
+struct CompatReportDialog {
+    /// The report as the shared builder wrote it.
+    text: String,
+    /// The key it read, which may no longer be the selected one.
+    device: Option<DeviceId>,
+}
+
 /// The compatibility report card's text: a Molto2 or a programmable token
 /// is a token there, as on the rest of its page.
 fn compat_report_body(kind: DeviceKind) -> &'static str {
@@ -7436,7 +7453,7 @@ fn compat_report_body(kind: DeviceKind) -> &'static str {
 }
 
 impl App {
-    /// Read `dev`'s compatibility report on the worker and copy it when it
+    /// Read `dev`'s compatibility report on the worker and show it when it
     /// is done ([`Self::finish_compat_report`]). A click while another job
     /// runs is refused and says so, as every key button's is.
     fn spawn_compat_report(&mut self, dev: &Device) {
@@ -7455,16 +7472,43 @@ impl App {
         }
     }
 
-    /// Copy a finished compatibility report and say so in the activity log,
-    /// under the key it read.
+    /// Open a finished compatibility report's dialog, for the key it read.
+    /// Nothing is copied until the user reads it and presses Copy.
     fn finish_compat_report(&mut self, text: String) {
-        if let Some(ctx) = &self.egui_ctx {
-            ctx.copy_text(text);
+        let device = self.compat_report_on.take();
+        self.compat_report_dialog = Some(CompatReportDialog { text, device });
+    }
+
+    /// The report dialog's title: it names the key the report read when
+    /// that is no longer the selected one ("a key" once it was unplugged).
+    fn compat_report_title(&self, dialog: &CompatReportDialog) -> String {
+        let Some(id) = &dialog.device else {
+            return "Compatibility report".into();
+        };
+        if completion_still_valid(Some(id), self.selected_device.as_ref()) {
+            return "Compatibility report".into();
         }
+        let key = self
+            .devices
+            .iter()
+            .find(|d| &d.id == id)
+            .map_or_else(|| "a key".to_string(), |d| d.title().into_owned());
+        format!("Compatibility report for {key}")
+    }
+
+    /// Copy the open report and say so in the activity log, under the key
+    /// it read.
+    fn copy_compat_report(&mut self) {
+        let Some(dialog) = &self.compat_report_dialog else {
+            return;
+        };
+        if let Some(ctx) = &self.egui_ctx {
+            ctx.copy_text(dialog.text.clone());
+        }
+        let ran_on = dialog.device.clone();
         // Not a secret: a code's pending auto-clear would wipe the report
         // off the clipboard, as with the activity log's Copy.
         self.clipboard_clear_at = None;
-        let ran_on = self.compat_report_on.take();
         let moved_on = ran_on.is_some()
             && !completion_still_valid(ran_on.as_ref(), self.selected_device.as_ref());
         if moved_on {
@@ -7481,7 +7525,58 @@ impl App {
         self.busy() && self.compat_report_on.as_ref() == Some(id)
     }
 
-    /// The card that copies `dev`'s compatibility report: the last one on a
+    /// The dialog showing a finished compatibility report: the report in a
+    /// read-only box to read over, then Copy or Close. X and Esc close it too.
+    fn render_compat_report_dialog(&mut self, ctx: &egui::Context, p: &Palette) {
+        let Some(dialog) = &self.compat_report_dialog else {
+            return;
+        };
+        let title = self.compat_report_title(dialog);
+        let screen = ctx.content_rect();
+        // As wide as the report's lines want, inside a narrow window.
+        let width = (screen.width() - DIALOG_FRAME_W - 24.0).clamp(240.0, 600.0);
+        // Room for the title, note and buttons; the report scrolls.
+        let height = (screen.height() - 260.0).clamp(120.0, 440.0);
+        let (mut copy, mut close) = (false, false);
+        let dismissed = Self::modal_window(ctx, p, "compat_report", &title, width, |ui| {
+            ui.label(
+                egui::RichText::new(COMPAT_REPORT_NOTE)
+                    .font(theme::f_reg(13.0))
+                    .color(p.txt2),
+            );
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    // A `&str` buffer: selectable and copyable, never edited.
+                    ui.add(
+                        egui::TextEdit::multiline(&mut dialog.text.as_str())
+                            .margin(theme::TEXT_EDIT_MARGIN)
+                            .desired_width(f32::INFINITY)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if theme::button(ui, p, BtnKind::Primary, "Copy").clicked() {
+                    copy = true;
+                }
+                ui.add_space(8.0);
+                if theme::button(ui, p, BtnKind::Default, "Close").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if copy {
+            self.copy_compat_report();
+        }
+        if close || dismissed {
+            self.compat_report_dialog = None;
+        }
+    }
+
+    /// The card that opens `dev`'s compatibility report: the last one on a
     /// key's Overview, the Molto2 page and the programmable token's page.
     fn compat_report_card(
         &mut self,
@@ -7490,7 +7585,7 @@ impl App {
         dev: &Device,
         waiting: Option<&str>,
     ) {
-        let mut copy = false;
+        let mut create = false;
         let reading = self.compat_report_running_on(&dev.id);
         theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -7514,12 +7609,12 @@ impl App {
                         ui,
                         p,
                         BtnKind::Ghost,
-                        "Copy compatibility report",
+                        "Create compatibility report\u{2026}",
                         waiting,
                     )
                     .clicked()
                     {
-                        copy = true;
+                        create = true;
                     }
                 },
             );
@@ -7529,7 +7624,7 @@ impl App {
                     .color(p.txt2),
             );
         });
-        if copy {
+        if create {
             self.spawn_compat_report(dev);
         }
     }
@@ -20212,6 +20307,7 @@ impl eframe::App for App {
         self.render_oath_delete_confirm(ctx);
         self.render_oath_reset_confirm(ctx);
         self.render_factory_reset_confirm(ctx, &p);
+        self.render_compat_report_dialog(ctx, &p);
         self.render_oath_add_modal(ctx, &p);
         self.render_openpgp_cred_modal(ctx, &p);
         self.render_piv_confirms(ctx);
@@ -36159,28 +36255,32 @@ mod tests {
         );
     }
 
-    /// The report is plain text, not a secret: copying it cancels the
-    /// auto-clear a code copied earlier left pending, which would otherwise
-    /// clear the report off the clipboard.
+    /// The report is plain text, not a secret: its Copy logs the copied
+    /// line and cancels the auto-clear a code copied earlier left pending,
+    /// which would otherwise clear the report off the clipboard.
     #[test]
-    fn finish_compat_report_logs_and_cancels_a_pending_auto_clear() {
+    fn copying_the_compat_report_logs_and_cancels_a_pending_auto_clear() {
         // No egui context: the copy is skipped, the rest runs.
         let mut app = App {
             clipboard_clear_at: Some(clipboard_clear_for("123456".into(), 0.0, false)),
             ..Default::default()
         };
         app.finish_compat_report("keyroost compatibility report\n".into());
+        assert!(app.clipboard_clear_at.is_some(), "nothing copied yet");
+        app.copy_compat_report();
         assert!(app.clipboard_clear_at.is_none());
         assert!(app
             .log
             .iter()
             .any(|l| l.text.contains("Compatibility report copied")));
+        assert!(app.compat_report_dialog.is_some(), "Copy leaves it open");
     }
 
-    /// A report that finishes after another key was selected is logged
-    /// under the key it read, not the selected one.
+    /// A report that finishes after another key was selected opens under
+    /// the key it read: its title names that key, and its Copy is logged
+    /// under it, not the selected one.
     #[test]
-    fn a_late_compat_report_is_logged_under_the_key_it_read() {
+    fn a_late_compat_report_is_labeled_and_logged_under_the_key_it_read() {
         let mut app = App {
             devices: vec![
                 test_key("a", "1", Some("Alpha")),
@@ -36191,10 +36291,122 @@ mod tests {
             ..Default::default()
         };
         app.finish_compat_report("report".into());
+        assert!(app.compat_report_on.is_none());
+        let dialog = app.compat_report_dialog.as_ref().expect("dialog open");
+        assert_eq!(dialog.text, "report");
+        assert_eq!(
+            app.compat_report_title(dialog),
+            "Compatibility report for Alpha"
+        );
+        app.copy_compat_report();
         let last = app.log.last().expect("a log line");
         assert_eq!(last.text, "Alpha: Compatibility report copied");
-        assert!(app.compat_report_on.is_none());
         assert!(app.outcome_for.is_none());
+        // On the key it read, the title is the plain one.
+        app.selected_device = Some("a".into());
+        let dialog = app.compat_report_dialog.as_ref().expect("dialog open");
+        assert_eq!(app.compat_report_title(dialog), "Compatibility report");
+    }
+
+    /// A finished report opens its dialog with the report's text and the
+    /// note above it, and copies nothing until Copy is pressed; Copy puts
+    /// the report on the clipboard and Close closes the dialog.
+    #[test]
+    fn a_finished_compat_report_opens_its_dialog_and_copies_only_on_copy() {
+        use crate::tests::TestFrame as _;
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let report = "keyroost compatibility report\nKey: Test Model\n";
+        let mut app = App {
+            egui_ctx: Some(ctx.clone()),
+            clipboard_clear_at: Some(clipboard_clear_for("123456".into(), 0.0, false)),
+            devices: vec![test_key("a", "1", Some("Alpha"))],
+            selected_device: Some("a".into()),
+            compat_report_on: Some("a".into()),
+            ..Default::default()
+        };
+        app.finish_compat_report(report.into());
+        assert_eq!(
+            app.compat_report_dialog.as_ref().map(|d| d.text.as_str()),
+            Some(report)
+        );
+        assert!(app.clipboard_clear_at.is_some());
+        assert!(!app.log.iter().any(|l| l.text.contains("copied")));
+
+        fn walk(shape: &egui::Shape, texts: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    texts.push((t.galley.text().to_owned(), shape.visual_bounding_rect()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, texts)),
+                _ => {}
+            }
+        }
+        let frame = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                time: Some(ctx.cumulative_pass_nr() as f64 * 0.05),
+                events,
+                ..Default::default()
+            };
+            let out = ctx.test_frame(input, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_compat_report_dialog(&ctx, &p);
+            });
+            let mut texts = Vec::new();
+            for c in &out.shapes {
+                walk(&c.shape, &mut texts);
+            }
+            let copied: Vec<String> = out
+                .platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(t) => Some(t),
+                    _ => None,
+                })
+                .collect();
+            (texts, copied)
+        };
+        let mut texts = Vec::new();
+        for _ in 0..10 {
+            let (t, copied) = frame(&mut app, Vec::new());
+            assert!(copied.is_empty(), "copied before Copy: {copied:?}");
+            texts = t;
+        }
+        let at = |texts: &[(String, egui::Rect)], want: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == want)
+                .unwrap_or_else(|| panic!("no {want:?} in {texts:?}"))
+                .1
+        };
+        at(&texts, "Compatibility report");
+        at(&texts, COMPAT_REPORT_NOTE);
+        at(&texts, report);
+        assert!(app.clipboard_clear_at.is_some(), "nothing copied yet");
+
+        let mut copied = Vec::new();
+        for events in crate::key_usage_tests::click_events(at(&texts, "Copy").center()) {
+            copied.extend(frame(&mut app, events).1);
+        }
+        assert_eq!(copied, vec![report.to_string()]);
+        assert!(app.clipboard_clear_at.is_none());
+        assert!(app
+            .log
+            .iter()
+            .any(|l| l.text == "Alpha: Compatibility report copied"));
+        assert!(app.compat_report_dialog.is_some(), "Copy leaves it open");
+
+        let (texts, _) = frame(&mut app, Vec::new());
+        for events in crate::key_usage_tests::click_events(at(&texts, "Close").center()) {
+            frame(&mut app, events);
+        }
+        assert!(app.compat_report_dialog.is_none(), "Close closes it");
     }
 
     /// The app copies what the CLI's builder writes for the same key, the
@@ -36271,7 +36483,7 @@ mod tests {
                 .1
         };
         let title = at("Compatibility report");
-        let button = at("Copy compatibility report");
+        let button = at("Create compatibility report\u{2026}");
         let reset = at("Factory reset");
         assert!(title.bottom() < reset.top(), "{title:?} {reset:?}");
         assert!(
