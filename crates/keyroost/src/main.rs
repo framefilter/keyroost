@@ -38874,7 +38874,12 @@ mod tests {
         assert_eq!(tab(&app.devices[0]), "On-device OTP?");
         assert_eq!(otp_pill(&app.devices[0]), ("OTP?".to_string(), true));
 
-        app.note_otp_listed(Some(&key.id));
+        // A key that answers it has no on-device OTP keeps its "?".
+        app.note_otp_listed(Some(&key.id), Some(false));
+        assert_eq!(tab(&app.devices[0]), "On-device OTP?");
+        assert_eq!(otp_pill(&app.devices[0]), ("OTP?".to_string(), true));
+
+        app.note_otp_listed(Some(&key.id), Some(true));
         assert_eq!(tab(&app.devices[0]), "On-device OTP");
         assert_eq!(otp_pill(&app.devices[0]), ("OTP".to_string(), false));
         // Only the key that was listed.
