@@ -322,9 +322,11 @@ Beyond the maintainers, keyroost is grateful for community contributions:
   and the PIV serial of a YubiKey 4 or NEO, read from its OTP applet
   ([#306](https://github.com/framefilter/keyroost/pull/306)), plus ATR
   fingerprinting for YubiKey 4 and NEO
-  ([#309](https://github.com/framefilter/keyroost/pull/309)), and
+  ([#309](https://github.com/framefilter/keyroost/pull/309)),
   `PivSession::read_data_object` for reading PIV data objects by tag
-  ([#319](https://github.com/framefilter/keyroost/pull/319)).
+  ([#319](https://github.com/framefilter/keyroost/pull/319)), and
+  `OpenPgpStatus::pw1_valid_multiple` for reading the OpenPGP signing PIN
+  validity flag ([#324](https://github.com/framefilter/keyroost/pull/324)).
 - **[@episource](https://github.com/episource)** — the project's most prolific
   external contributor: Nitrokey 3 PIV support and `piv chuid generate`
   ([#102](https://github.com/framefilter/keyroost/pull/102)), short-APDU
