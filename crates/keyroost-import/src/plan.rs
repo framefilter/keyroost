@@ -22,6 +22,8 @@ pub enum Store {
     /// The default slot of the Feitian OTP applet
     /// (`docs/PROTOCOL-feitianotp.md`).
     FeitianOtp,
+    /// The on-key OTP accounts of a TrustKey B210H (issue #314).
+    TrustKeyOtp,
 }
 
 impl Store {
@@ -37,14 +39,16 @@ impl Store {
             Store::Oath(OathFamily::Other) => "this key",
             Store::Token2Otp => "this Token2 key",
             Store::FeitianOtp => "this Feitian key",
+            Store::TrustKeyOtp => "this TrustKey key",
         }
     }
     /// The store has a per-code touch setting: an OATH account's "require
     /// touch" property, a Token2 OTP entry's button flag. A Molto2 has none,
     /// and keyroost doesn't send the Feitian applet's (the measured keys ask
-    /// for a touch on every code as it is).
+    /// for a touch on every code as it is). A TrustKey account has none in
+    /// the captured add command.
     pub fn takes_touch(self) -> bool {
-        !matches!(self, Store::Molto2 | Store::FeitianOtp)
+        !matches!(self, Store::Molto2 | Store::FeitianOtp | Store::TrustKeyOtp)
     }
 }
 
@@ -186,12 +190,17 @@ pub enum StoredName {
     /// account when they hold the same app and account
     /// ([`feitian_account`]), whatever their type or period.
     Feitian { name: String, hotp: bool },
+    /// The account name on a TrustKey B210H: `app:account`, or the account
+    /// alone ([`trustkey_name`]).
+    TrustKey(String),
 }
 
 impl core::fmt::Display for StoredName {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            StoredName::Oath(n) | StoredName::Feitian { name: n, .. } => write!(f, "{}", n),
+            StoredName::Oath(n) | StoredName::Feitian { name: n, .. } | StoredName::TrustKey(n) => {
+                write!(f, "{}", n)
+            }
             StoredName::Token2 { app, account } if app.is_empty() => write!(f, "{}", account),
             StoredName::Token2 { app, account } => write!(f, "{}:{}", app, account),
             StoredName::Molto2 { slot, title } if title.is_empty() => write!(f, "#{}", slot),
@@ -290,9 +299,42 @@ impl Skip {
     /// The reason in plain words, naming the destination's device where it
     /// matters ("Solo 2 doesn't take SHA-512 codes").
     pub fn reason(&self, store: Store) -> String {
-        let counter_starts_at_zero = matches!(store, Store::Token2Otp | Store::FeitianOtp);
+        if store == Store::TrustKeyOtp {
+            if let Some(r) = trustkey_reason(self) {
+                return r;
+            }
+        }
+        let counter_starts_at_zero = matches!(
+            store,
+            Store::Token2Otp | Store::FeitianOtp | Store::TrustKeyOtp
+        );
         reason(self, store.device_name(), counter_starts_at_zero)
     }
+}
+
+/// [`Skip::reason`] for a TrustKey key, where its words differ: a choice
+/// outside the confirmed ones is said as [`trustkey_refusal`] says it, a
+/// name that would read back differently in TrustKey's terms, and the
+/// length limits as keyroost's own (the key's were not seen).
+fn trustkey_reason(skip: &Skip) -> Option<String> {
+    Some(match skip {
+        Skip::Hash(h) => trustkey_this_one(h.name()),
+        Skip::Digits(d) => trustkey_this_one(&format!("{} digits", d)),
+        Skip::Period(p) => trustkey_this_one(&format!("{} seconds", p)),
+        Skip::AmbiguousName => "the name would read back differently on the key (an app \
+             with ':' in it, or an account that reads as app:account)"
+            .to_owned(),
+        // keyroost's own limits for this key, not the key's (none was seen).
+        Skip::NameTooLong { len, max } => format!(
+            "the name is {} bytes; keyroost writes names of up to {} bytes to a TrustKey key",
+            len, max
+        ),
+        Skip::SecretLength { len, max } => format!(
+            "the secret is {} bytes; keyroost writes secrets of up to {} bytes to a TrustKey key",
+            len, max
+        ),
+        _ => return None,
+    })
 }
 
 /// [`Skip::reason`] without a known destination: the device is "this key".
@@ -735,6 +777,29 @@ pub fn limits(store: Store) -> Limits {
             // Not known.
             capacity: None,
         },
+        // Issue #314's captures of TrustKey Manager and a B210H.
+        Store::TrustKeyOtp => Limits {
+            // keyroost's choice: no limit was seen (the captured names are
+            // up to 13 characters).
+            name_max: Some(TRUSTKEY_NAME_MAX),
+            // keyroost's choice: names are CBOR text; only ASCII ones were
+            // seen in the #314 capture.
+            ascii_only: false,
+            // Seen in the #314 capture: algorithm 1, the only one TrustKey
+            // Manager offers.
+            hashes: &[HashAlg::Sha1],
+            // Seen in the #314 capture: 6, 7 and 8.
+            digits: 6..=8,
+            // Seen in the #314 capture: 30 s, the only period offered.
+            totp: PeriodRule::Range(TRUSTKEY_PERIOD, TRUSTKEY_PERIOD),
+            // Seen in the #314 capture: the add command has no counter field.
+            hotp: HotpRule::CounterZeroOnly,
+            // keyroost's choice: the HMAC block size of SHA-1, as for the
+            // other OTP stores; the capture's seed is 10 bytes.
+            secret_max: Some(64),
+            // Seen in the #314 capture: list-begin's key 3 stayed 50.
+            capacity: Some(50),
+        },
         Store::Molto2 => Limits {
             // Titles are shortened to 12 bytes, never skipped for length
             // (`BulkEntry::suggested_title`).
@@ -750,6 +815,83 @@ pub fn limits(store: Store) -> Limits {
             capacity: Some(100),
         },
     }
+}
+
+/// What keyroost offers a TrustKey key, said when a choice is outside it:
+/// the add parameters seen in the #314 captures and offered by TrustKey
+/// Manager. Others are refused rather than sent with a guessed encoding.
+pub const TRUSTKEY_UNCONFIRMED: &str =
+    "TrustKey keys: only SHA-1, 6 to 8 digits, 30-second TOTP confirmed so far";
+
+/// The one TOTP period seen on a TrustKey key.
+const TRUSTKEY_PERIOD: u32 = 30;
+
+/// The longest TrustKey account name keyroost writes, in bytes.
+const TRUSTKEY_NAME_MAX: usize = 64;
+
+/// [`TRUSTKEY_UNCONFIRMED`] and what this choice is.
+fn trustkey_this_one(what: &str) -> String {
+    format!("{} (this one: {})", TRUSTKEY_UNCONFIRMED, what)
+}
+
+/// Why keyroost won't add an account with these choices to a TrustKey key,
+/// or `None` when they are the confirmed ones (SHA-1, 6 to 8 digits, 30 s).
+/// `totp_period` is `None` for HOTP, which has no period to check. The hash
+/// is checked first, then the digits, then the period.
+pub fn trustkey_refusal(hash: HashAlg, digits: u8, totp_period: Option<u32>) -> Option<String> {
+    let lim = limits(Store::TrustKeyOtp);
+    if !lim.hashes.contains(&hash) {
+        return Some(trustkey_this_one(hash.name()));
+    }
+    if !lim.digits.contains(&digits) {
+        return Some(trustkey_this_one(&format!("{} digits", digits)));
+    }
+    match totp_period {
+        Some(p) if p != TRUSTKEY_PERIOD => Some(trustkey_this_one(&format!("{} seconds", p))),
+        _ => None,
+    }
+}
+
+/// The name keyroost gives an account on a TrustKey key: `app:account`, or
+/// the account alone when there is no app. The key keeps one name per
+/// account; the names TrustKey Manager wrote in the #314 captures have no
+/// app part (`TOTP Test`).
+pub fn trustkey_name(app: &str, account: &str) -> String {
+    if app.is_empty() {
+        account.to_owned()
+    } else {
+        format!("{}:{}", app, account)
+    }
+}
+
+/// The app (empty when none) and account a TrustKey account name holds:
+/// split at the first `:` with something on both sides, else the whole name
+/// is the account (`TOTP Test`, as TrustKey Manager writes names).
+pub fn trustkey_account(name: &str) -> (&str, &str) {
+    match name.split_once(':') {
+        Some((app, account)) if !app.is_empty() && !account.is_empty() => (app, account),
+        _ => ("", name),
+    }
+}
+
+/// [`trustkey_name`], refused when it would read back as another app and
+/// account ([`trustkey_account`]), is empty, or is longer than keyroost
+/// writes.
+pub fn trustkey_checked_name(app: &str, account: &str) -> Result<String, Skip> {
+    if app.is_empty() && account.is_empty() {
+        return Err(Skip::NoName);
+    }
+    let name = trustkey_name(app, account);
+    if trustkey_account(&name) != (app, account) {
+        return Err(Skip::AmbiguousName);
+    }
+    if name.len() > TRUSTKEY_NAME_MAX {
+        return Err(Skip::NameTooLong {
+            len: name.len(),
+            max: TRUSTKEY_NAME_MAX,
+        });
+    }
+    Ok(name)
 }
 
 /// Molto2 code lengths: 4, 6, 8 or 10.
@@ -985,6 +1127,14 @@ fn name_for(e: &ImportEntry, store: Store, lim: &Limits) -> Result<StoredName, S
                 hotp: matches!(e.kind, OtpKind::Hotp { .. }),
             })
         }
+        Store::TrustKeyOtp => {
+            let name = match (e.issuer.as_deref(), e.account.as_deref()) {
+                (Some(i), Some(a)) => trustkey_checked_name(i, a)?,
+                (Some(one), None) | (None, Some(one)) => trustkey_checked_name("", one)?,
+                (None, None) => return Err(Skip::NoName),
+            };
+            Ok(StoredName::TrustKey(name))
+        }
         Store::Molto2 => unreachable!("Molto2 names are assigned with their slot"),
     }
 }
@@ -1179,14 +1329,16 @@ fn notes_for(
 ) -> Vec<Note> {
     let any_replace = rows.iter().any(|r| r.verdict == Verdict::Replace);
     let mut notes = Vec::new();
-    // A Feitian OTP replace always removes the old code first: what the
-    // applet does with a PUT of a name it already holds isn't measured.
+    // A Feitian OTP or TrustKey replace always removes the old code first:
+    // what either key does with an add of a name it already holds isn't
+    // measured.
     if any_replace
         && matches!(
             store,
             Store::Oath(
                 OathFamily::Solo2 | OathFamily::Nitrokey3 | OathFamily::CanoKey | OathFamily::Other
             ) | Store::FeitianOtp
+                | Store::TrustKeyOtp
         )
     {
         notes.push(Note::ReplaceMayLoseOld);
@@ -2596,5 +2748,115 @@ mod tests {
             Note::CanoKeyHotpStartsAtOne.to_string(),
             CANOKEY_HOTP_STARTS_AT_ONE
         );
+    }
+
+    #[test]
+    fn trustkey_takes_only_the_confirmed_choices() {
+        assert_eq!(trustkey_refusal(HashAlg::Sha1, 6, Some(30)), None);
+        assert_eq!(trustkey_refusal(HashAlg::Sha1, 6, None), None);
+        assert_eq!(trustkey_refusal(HashAlg::Sha1, 7, Some(30)), None);
+        assert_eq!(trustkey_refusal(HashAlg::Sha1, 8, None), None);
+        assert_eq!(
+            trustkey_refusal(HashAlg::Sha256, 6, Some(30)).unwrap(),
+            "TrustKey keys: only SHA-1, 6 to 8 digits, 30-second TOTP confirmed so far \
+             (this one: SHA-256)"
+        );
+        assert!(trustkey_refusal(HashAlg::Sha1, 9, Some(30))
+            .unwrap()
+            .ends_with("(this one: 9 digits)"));
+        assert!(trustkey_refusal(HashAlg::Sha1, 6, Some(60))
+            .unwrap()
+            .ends_with("(this one: 60 seconds)"));
+        // An HOTP account has no period to refuse.
+        assert_eq!(trustkey_refusal(HashAlg::Sha1, 6, None), None);
+
+        let tk = Store::TrustKeyOtp;
+        let sha1 = HashAlg::Sha1;
+        let f = file(vec![
+            simple("GitHub", "alice"),
+            entry(Some("GitLab"), Some("bob"), 20, sha1, 8, TOTP30),
+            entry(Some("Bank"), Some("c"), 20, HashAlg::Sha256, 6, TOTP30),
+            entry(
+                Some("H"),
+                Some("five"),
+                20,
+                sha1,
+                6,
+                OtpKind::Hotp { counter: 5 },
+            ),
+            entry(
+                Some("H"),
+                Some("zero"),
+                20,
+                sha1,
+                6,
+                OtpKind::Hotp { counter: 0 },
+            ),
+        ]);
+        let p = plan(&f, &target(tk, vec![], false));
+        assert_eq!(
+            verdicts(&p),
+            vec![
+                Verdict::Add,
+                Verdict::Add,
+                Verdict::Skip(Skip::Hash(HashAlg::Sha256)),
+                Verdict::Skip(Skip::Counter(5)),
+                Verdict::Add,
+            ]
+        );
+        assert_eq!(
+            p.rows[2].verdict.reason(tk).as_deref(),
+            trustkey_refusal(HashAlg::Sha256, 6, Some(30)).as_deref()
+        );
+        assert_eq!(
+            Skip::Digits(9).reason(tk),
+            trustkey_refusal(sha1, 9, Some(30)).unwrap()
+        );
+        assert_eq!(
+            Skip::Period(60).reason(tk),
+            trustkey_refusal(sha1, 6, Some(60)).unwrap()
+        );
+        assert!(Skip::Counter(5)
+            .reason(tk)
+            .contains("starts the counter at 0"));
+        assert_eq!(
+            p.rows[0].name,
+            Some(StoredName::TrustKey("GitHub:alice".to_owned()))
+        );
+        assert_eq!(p.capacity, Some(50));
+        assert!(!tk.takes_touch());
+    }
+
+    #[test]
+    fn trustkey_names_join_app_and_account_with_a_colon() {
+        assert_eq!(trustkey_name("GitHub", "me"), "GitHub:me");
+        assert_eq!(trustkey_name("", "me"), "me");
+        assert_eq!(trustkey_account("GitHub:me"), ("GitHub", "me"));
+        assert_eq!(trustkey_account("TOTP Test"), ("", "TOTP Test"));
+        assert_eq!(trustkey_account(":x"), ("", ":x"));
+        assert_eq!(trustkey_checked_name("", "a:b"), Err(Skip::AmbiguousName));
+        assert_eq!(trustkey_checked_name("a:b", "c"), Err(Skip::AmbiguousName));
+        assert_eq!(trustkey_checked_name("", ""), Err(Skip::NoName));
+        assert_eq!(
+            trustkey_checked_name("GitHub", "me").as_deref(),
+            Ok("GitHub:me")
+        );
+        // The account part may hold a colon after an app: it reads back whole.
+        assert_eq!(trustkey_checked_name("A", "b:c").as_deref(), Ok("A:b:c"));
+        // The whole name counts toward 64 bytes.
+        assert!(trustkey_checked_name("", &"a".repeat(64)).is_ok());
+        assert_eq!(
+            trustkey_checked_name("A", &"a".repeat(63)),
+            Err(Skip::NameTooLong { len: 65, max: 64 })
+        );
+        // A name on the key is the same code only under the same name.
+        let tk = Store::TrustKeyOtp;
+        let on_key = vec![StoredName::TrustKey("GitHub:alice".to_owned())];
+        let f = file(vec![simple("GitHub", "alice"), simple("GitHub", "bob")]);
+        let p = plan(&f, &target(tk, on_key.clone(), false));
+        assert_eq!(verdicts(&p), vec![Verdict::Exists, Verdict::Add]);
+        let p = plan(&f, &target(tk, on_key, true));
+        assert_eq!(verdicts(&p), vec![Verdict::Replace, Verdict::Add]);
+        assert!(p.notes.contains(&Note::ReplaceMayLoseOld));
     }
 }

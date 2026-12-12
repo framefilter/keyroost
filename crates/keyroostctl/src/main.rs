@@ -65,6 +65,7 @@ mod overview;
 mod prompt;
 mod secrets;
 mod target;
+mod trustkey_cmd;
 mod vault_cmd;
 
 use crate::output::{emit_json, json_output};
@@ -84,7 +85,7 @@ const PATH_HELP: &str = "USB HID device path of the key, instead of --device";
 #[command(
     name = "keyroostctl",
     version,
-    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV, Token2 OTP and Feitian OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
+    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV, Token2 OTP, Feitian OTP and TrustKey OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
     after_help = "Guide with examples: https://framefilter.github.io/keyroost/cli.html"
 )]
 struct Cli {
@@ -196,6 +197,25 @@ enum Cmd {
     Feitian {
         #[command(subcommand)]
         cmd: FtotpCmd,
+    },
+    /// Show codes and manage the OTP accounts on a TrustKey B210H.
+    ///
+    /// Talks to the key over USB (HID), with its FIDO2 PIN. List accounts,
+    /// print a code, add, import or delete accounts, and set the HOTP
+    /// account the key types on a short touch. This is TrustKey's own OTP
+    /// storage, distinct from the Yubico/Trussed applet the `oath` group
+    /// manages.
+    Trustkey {
+        #[arg(
+            id = "trustkey_path",
+            long = "path",
+            value_name = "PATH",
+            global = true,
+            help = PATH_HELP
+        )]
+        path: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        cmd: trustkey_cmd::TrustKeyCmd,
     },
     /// Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, the
     /// KDF setting, cardholder details, and reset.
@@ -6525,6 +6545,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Cmd::Feitian { cmd } = cmd {
         run_ftotp(cmd, cli.debug)?;
         return Ok(());
+    }
+
+    // TrustKey OTP talks to the key's FIDO HID interface.
+    if let Cmd::Trustkey { path, cmd } = cmd {
+        return trustkey_cmd::run_trustkey(path.as_deref(), cmd);
     }
 
     // OpenPGP likewise talks to a security key's CCID applet over PC/SC.
@@ -19712,6 +19737,7 @@ mod cli_tests {
             ("otp delete", IRREVERSIBLE),
             ("feitian delete", IRREVERSIBLE),
             ("feitian reset", IRREVERSIBLE),
+            ("trustkey delete", IRREVERSIBLE),
             ("otp reset", IRREVERSIBLE),
             ("otp button clear", IRREVERSIBLE),
             ("openpgp reset", IRREVERSIBLE),
@@ -19742,7 +19768,8 @@ mod cli_tests {
         // Commands that ask before a change that destroys no key, seed or
         // certificate: a token setting, `piv cert request`, which replaces a
         // key only with the optional `--generate-key`, a key's name, and the
-        // code imports, which replace a code only with `--replace`, a vault
+        // code imports, which replace a code only with `--replace`, the
+        // TrustKey touch assignment, which can be set back, a vault
         // rotate, whose old vault goes only after its entries are checked
         // in the new one, a vault import, which replaces an entry only
         // with a newer copy unless asked, the OpenPGP KDF switch, which
@@ -19757,6 +19784,9 @@ mod cli_tests {
             "oath import",
             "otp import",
             "feitian import",
+            "trustkey import",
+            "trustkey button set",
+            "trustkey button clear",
             "fido vault rotate",
             "fido vault import",
             "openpgp kdf enable",
@@ -20024,6 +20054,7 @@ mod cli_tests {
                 "oath",
                 "otp",
                 "feitian",
+                "trustkey",
                 "openpgp",
                 "piv",
                 "molto",
@@ -29218,6 +29249,7 @@ mod cli_tests {
             Cmd::Openpgp { cmd } => pgp_secret_pair(cmd),
             Cmd::Otp { cmd, .. } => otp_secret_pair(cmd),
             Cmd::Oath { cmd } => oath_secret_pair(cmd),
+            Cmd::Trustkey { cmd, .. } => trustkey_cmd::trustkey_secret_pair(cmd),
             Cmd::Fido {
                 cmd: FidoCmd::Pin { cmd },
             } => fido_pin_secret_pair(cmd),
@@ -29352,6 +29384,8 @@ mod cli_tests {
                 "otp add",
                 "otp import",
                 "otp pin change",
+                "trustkey add",
+                "trustkey import",
             ]
         );
     }
@@ -30810,6 +30844,17 @@ mod cli_tests {
                     | FtotpCmd::Import { yes, .. }
                     | FtotpCmd::Reset { yes, .. },
             } => yes,
+            Cmd::Trustkey {
+                cmd:
+                    trustkey_cmd::TrustKeyCmd::Delete { yes, .. }
+                    | trustkey_cmd::TrustKeyCmd::Import { yes, .. }
+                    | trustkey_cmd::TrustKeyCmd::Button {
+                        cmd:
+                            trustkey_cmd::TrustKeyButtonCmd::Set { yes, .. }
+                            | trustkey_cmd::TrustKeyButtonCmd::Clear { yes, .. },
+                    },
+                ..
+            } => yes,
             Cmd::Fido {
                 cmd:
                     FidoCmd::Credential {
@@ -31050,6 +31095,10 @@ mod cli_tests {
             &["keyroostctl", "feitian", "delete", "--account", "a"],
             &["keyroostctl", "feitian", "import", "--in", "f.json"],
             &["keyroostctl", "feitian", "reset"],
+            &["keyroostctl", "trustkey", "delete", "--account", "a"],
+            &["keyroostctl", "trustkey", "import", "--in", "f.json"],
+            &["keyroostctl", "trustkey", "button", "set", "--account", "a"],
+            &["keyroostctl", "trustkey", "button", "clear"],
             &["keyroostctl", "fido", "credential", "delete", "00"],
             &["keyroostctl", "fido", "fingerprint", "delete", "00"],
             &[

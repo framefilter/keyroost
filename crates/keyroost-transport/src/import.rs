@@ -9,7 +9,10 @@
 
 use crate::{
     FeitianOtpSession, OathSession, OtpTransportError, Session, Token2OtpSession, TransportError,
+    TrustKeyError, TrustKeyListing, TrustKeySession,
 };
+use keyroost_ctap::transport::CtapTransport;
+use keyroost_ctap::trustkey as tk;
 use keyroost_feitianotp as fotp;
 use keyroost_import::entry::{HashAlg, ImportEntry, OtpKind};
 use keyroost_import::plan::{Existing, OathFamily, StoredName};
@@ -532,6 +535,129 @@ fn feitian_delete<I: FeitianIo + ?Sized>(
         removed.push(stored);
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// TrustKey OTP
+// ---------------------------------------------------------------------------
+
+/// The accounts on a TrustKey key as the plan needs them (every name; the
+/// key lists them all), and the listing itself for
+/// [`TrustKeyImportStore::new`].
+pub fn read_trustkey_existing<T: CtapTransport>(
+    s: &mut TrustKeySession<T>,
+) -> Result<(Existing, TrustKeyListing), TrustKeyError> {
+    let listing = s.list()?;
+    let existing = Existing {
+        names: listing
+            .accounts
+            .iter()
+            .map(|a| StoredName::TrustKey(a.name.clone()))
+            .collect(),
+        hidden: 0,
+    };
+    Ok((existing, listing))
+}
+
+/// A TrustKey key's OTP accounts as a [`CodeStore`].
+///
+/// The key stores each account in a slot the add command names. The store
+/// keeps the listing read just before and adds into the lowest free slot.
+/// What the key does with an add of a name it already holds has not been
+/// seen, so one is never sent: such a name is [`StoreError::Exists`], and a
+/// replace removes every slot holding that name first, so the key never
+/// ends up with two codes for one name.
+pub struct TrustKeyImportStore<'a, T: CtapTransport> {
+    session: &'a mut TrustKeySession<T>,
+    accounts: Vec<tk::Account>,
+    capacity: u64,
+}
+
+impl<'a, T: CtapTransport> TrustKeyImportStore<'a, T> {
+    /// `listing` is what [`read_trustkey_existing`] read from this session's
+    /// key just before.
+    pub fn new(session: &'a mut TrustKeySession<T>, listing: &TrustKeyListing) -> Self {
+        TrustKeyImportStore {
+            session,
+            accounts: listing.accounts.clone(),
+            capacity: listing.capacity.unwrap_or(tk::SLOTS_SEEN),
+        }
+    }
+}
+
+fn trustkey_stored_name(name: &StoredName) -> Result<&str, StoreError> {
+    match name {
+        StoredName::TrustKey(n) => Ok(n),
+        _ => Err(StoreError::Failed(
+            "this entry has no TrustKey account name to store it under".to_owned(),
+        )),
+    }
+}
+
+impl<T: CtapTransport> CodeStore for TrustKeyImportStore<'_, T> {
+    fn add(
+        &mut self,
+        name: &StoredName,
+        entry: &ImportEntry,
+        _touch: bool,
+    ) -> Result<(), StoreError> {
+        let n = trustkey_stored_name(name)?;
+        if self.accounts.iter().any(|a| a.name == n) {
+            return Err(StoreError::Exists);
+        }
+        // The plan only lets through what the key is known to take; anything
+        // else fails here instead of being sent.
+        let (kind, period) = match entry.kind {
+            OtpKind::Totp { period } => (tk::OtpKind::Totp, Some(period)),
+            OtpKind::Hotp { counter: 0 } => (tk::OtpKind::Hotp, None),
+            OtpKind::Hotp { .. } => {
+                return Err(StoreError::Failed(
+                    "this key always starts the counter at 0".to_owned(),
+                ))
+            }
+        };
+        if let Some(refusal) =
+            keyroost_import::plan::trustkey_refusal(entry.hash, entry.digits, period)
+        {
+            return Err(StoreError::Failed(refusal));
+        }
+        let slot = tk::first_free_slot(&self.accounts, self.capacity).ok_or(StoreError::Full)?;
+        self.session
+            .add(&tk::NewAccount {
+                slot,
+                name: n,
+                kind,
+                digits: entry.digits,
+                secret: &entry.secret,
+            })
+            .map_err(|e| StoreError::Failed(e.to_string()))?;
+        self.accounts.push(tk::Account {
+            slot,
+            name: n.to_owned(),
+            kind,
+            algorithm: tk::ALG_SHA1,
+            period: period.map(|_| tk::CONFIRMED_PERIOD),
+            digits: entry.digits,
+        });
+        Ok(())
+    }
+
+    fn delete(&mut self, name: &StoredName) -> Result<(), StoreError> {
+        let n = trustkey_stored_name(name)?;
+        let slots: Vec<u8> = self
+            .accounts
+            .iter()
+            .filter(|a| a.name == n)
+            .map(|a| a.slot)
+            .collect();
+        for slot in slots {
+            self.session
+                .delete(slot)
+                .map_err(|e| StoreError::Failed(e.to_string()))?;
+            self.accounts.retain(|a| a.slot != slot);
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2282,6 +2408,124 @@ mod tests {
                     title: "Bank".into()
                 },
             ]
+        );
+    }
+
+    /// Answers each request with the next scripted response and records it.
+    struct TkScript {
+        answers: VecDeque<Vec<u8>>,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>,
+    }
+
+    impl keyroost_ctap::transport::CtapTransport for TkScript {
+        fn transact(
+            &mut self,
+            _cmd: u8,
+            payload: &[u8],
+        ) -> Result<Vec<u8>, keyroost_ctap::CtapError> {
+            self.sent.borrow_mut().push(payload.to_vec());
+            self.answers
+                .pop_front()
+                .ok_or(keyroost_ctap::CtapError::Transport("script ran out".into()))
+        }
+    }
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The params (key 2) of a `0xBF` request.
+    fn tk_params(request: &[u8]) -> keyroost_ctap::cbor::Value {
+        assert_eq!(request[0], keyroost_ctap::trustkey::CMD_OTP);
+        let (map, _) = keyroost_ctap::cbor::decode(&request[1..]).unwrap();
+        map.get_uint_key(2).expect("params").clone()
+    }
+
+    fn tk_account(slot: u8, name: &str) -> keyroost_ctap::trustkey::Account {
+        keyroost_ctap::trustkey::Account {
+            slot,
+            name: name.to_owned(),
+            kind: keyroost_ctap::trustkey::OtpKind::Totp,
+            algorithm: keyroost_ctap::trustkey::ALG_SHA1,
+            period: Some(30),
+            digits: 6,
+        }
+    }
+
+    #[test]
+    fn trustkey_import_store_adds_in_the_lowest_free_slot_and_deletes_by_name() {
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script = TkScript {
+            answers: [crate::trustkey::B210H_GET_INFO_HEX, "00", "00"]
+                .iter()
+                .map(|a| unhex(a))
+                .collect(),
+            sent: sent.clone(),
+        };
+        let mut session = TrustKeySession::with_transport(script).expect("a B210H");
+        session.unlock_with_token(keyroost_ctap::client_pin::PinUvAuthToken {
+            protocol: 1,
+            token: vec![7; 32],
+        });
+        let listing = TrustKeyListing {
+            accounts: vec![tk_account(0, "A"), tk_account(2, "B")],
+            capacity: Some(50),
+        };
+        let mut store = TrustKeyImportStore::new(&mut session, &listing);
+        let mut e = entry(OtpKind::Totp { period: 30 });
+        e.hash = HashAlg::Sha1;
+        e.digits = 6;
+        // A name the key holds is the plan's to replace, never a second add.
+        assert_eq!(
+            store.add(&StoredName::TrustKey("A".to_owned()), &e, false),
+            Err(StoreError::Exists)
+        );
+        store
+            .add(&StoredName::TrustKey("C".to_owned()), &e, false)
+            .expect("added");
+        store
+            .delete(&StoredName::TrustKey("B".to_owned()))
+            .expect("deleted");
+        let sent = sent.borrow();
+        assert_eq!(sent.len(), 3, "getInfo, add, delete");
+        let add = tk_params(&sent[1]);
+        assert_eq!(
+            add.get_uint_key(1),
+            Some(&keyroost_ctap::cbor::Value::UInt(1))
+        );
+        assert_eq!(
+            add.get_uint_key(2),
+            Some(&keyroost_ctap::cbor::Value::Text("C".to_owned()))
+        );
+        assert_eq!(
+            tk_params(&sent[2]),
+            keyroost_ctap::trustkey::delete_params(2)
+        );
+    }
+
+    #[test]
+    fn trustkey_import_store_says_full_and_refuses_what_was_not_confirmed() {
+        let script = TkScript {
+            answers: [unhex(crate::trustkey::B210H_GET_INFO_HEX)].into(),
+            sent: Default::default(),
+        };
+        let mut session = TrustKeySession::with_transport(script).expect("a B210H");
+        let listing = TrustKeyListing {
+            accounts: vec![tk_account(0, "A")],
+            capacity: Some(1),
+        };
+        let mut store = TrustKeyImportStore::new(&mut session, &listing);
+        let mut e = entry(OtpKind::Totp { period: 30 });
+        e.hash = HashAlg::Sha1;
+        e.digits = 6;
+        let name = StoredName::TrustKey("C".to_owned());
+        assert_eq!(store.add(&name, &e, false), Err(StoreError::Full));
+        e.hash = HashAlg::Sha256;
+        assert!(
+            matches!(store.add(&name, &e, false), Err(StoreError::Failed(m)) if m.contains("SHA-256"))
         );
     }
 }

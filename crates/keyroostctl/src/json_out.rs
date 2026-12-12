@@ -491,6 +491,48 @@ pub(crate) struct FtotpSlotJson {
     pub access_code_set: Option<bool>,
 }
 
+/// `keyroostctl trustkey --json list` — one account on a TrustKey key.
+/// Mirrors the human line `<name>  [<type>/<algorithm>]  <period>s  (slot N)`,
+/// with `  (HOTP-on-touch)` after the account the key types on a short touch.
+#[derive(Serialize)]
+pub(crate) struct TrustKeyAccountJson {
+    /// The name as stored on the key.
+    pub name: String,
+    /// The slot the key keeps the account in: what `--slot` takes.
+    pub slot: u8,
+    /// The app part of the name (empty when it has none): what
+    /// `trustkey code --app` and `trustkey delete --app` take, as `feitian
+    /// list`'s `app` is.
+    pub app: String,
+    /// The account part of the name: what `--account` takes.
+    pub account: String,
+    /// "TOTP" or "HOTP" ("type N" for another type the key reports).
+    #[serde(rename = "type")]
+    pub oath_type: String,
+    /// "sha1" (lowercase, like `oath list`); `null` for an algorithm
+    /// keyroost doesn't know.
+    pub algorithm: Option<&'static str>,
+    /// The TOTP period in seconds; `null` for HOTP, or when the key leaves
+    /// it out.
+    pub period: Option<u32>,
+    pub digits: u8,
+    /// "short-touch" when the key types this account's code on a short
+    /// touch, "unknown-setting" when Configure Touch's other assignment
+    /// (not known to keyroost) names it, else "none".
+    pub hotp_on_touch: &'static str,
+}
+
+/// `keyroostctl trustkey --json info` — the key's firmware and own serial.
+#[derive(Serialize)]
+pub(crate) struct TrustKeyInfoJson {
+    /// The firmware version, e.g. "202.21.137"; `null` when the key didn't
+    /// say.
+    pub firmware: Option<String>,
+    /// The serial the key reports (not the USB serial keyroost knows it
+    /// by); `null` when the key didn't say.
+    pub serial: Option<String>,
+}
+
 /// `keyroostctl otp --json list` — one Token2 OTP entry. Mirrors the human
 /// line `<app:account>  [<type>/<algo>]  <code|—>  (touch)?`.
 #[derive(Serialize)]
