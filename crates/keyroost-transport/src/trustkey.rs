@@ -261,12 +261,29 @@ impl<T: CtapTransport> TrustKeySession<T> {
         if let Some(p) = &mut params {
             wipe(p);
         }
-        let resp = sent?;
-        if let Some(&status) = resp.first() {
-            keyroost_ctap::hid::trace_line(|| otp_trace_note(sub, status));
-            if status == PIN_AUTH_INVALID {
-                return Err(TrustKeyError::AuthRejected);
+        // One note per exchange, whatever came back: a reporter's `--debug`
+        // run is how the MAC-input form gets settled.
+        let resp = match sent {
+            Ok(resp) => resp,
+            // Refused before anything was sent: no exchange to note.
+            Err(TrustKeyError::Locked) => return Err(TrustKeyError::Locked),
+            Err(e) => {
+                keyroost_ctap::hid::trace_line(|| {
+                    otp_trace_note_without_status(sub, &e.to_string())
+                });
+                return Err(e);
             }
+        };
+        match resp.first() {
+            Some(&status) => {
+                keyroost_ctap::hid::trace_line(|| otp_trace_note(sub, status));
+                if status == PIN_AUTH_INVALID {
+                    return Err(TrustKeyError::AuthRejected);
+                }
+            }
+            None => keyroost_ctap::hid::trace_line(|| {
+                otp_trace_note_without_status(sub, "empty answer")
+            }),
         }
         Ok(resp)
     }
@@ -292,6 +309,20 @@ pub(crate) fn otp_trace_note(sub: SubCommand, status: u8) -> String {
         "trustkey",
         &format!(
             "otp {} auth {} -> status 0x{status:02x}",
+            sub.label(),
+            AUTH_MESSAGE_FORM
+        ),
+    )
+}
+
+/// [`otp_trace_note`] for an exchange that returned no status byte: an
+/// empty answer, or a transport error (`why`).
+pub(crate) fn otp_trace_note_without_status(sub: SubCommand, why: &str) -> String {
+    format_line(
+        Dir::Note,
+        "trustkey",
+        &format!(
+            "otp {} auth {} -> no status ({why})",
             sub.label(),
             AUTH_MESSAGE_FORM
         ),
@@ -576,6 +607,76 @@ mod tests {
             line.contains("otp add") && line.contains("sub||cbor(params)") && line.contains("0x33"),
             "{line}"
         );
+    }
+
+    /// Run `f` on an unlocked session and return the trace lines it left.
+    fn traced<R>(
+        answers: &[&str],
+        f: impl FnOnce(&mut TrustKeySession<Script>) -> R,
+    ) -> (R, Vec<String>) {
+        keyroost_proto::trace::begin();
+        let (r, _) = unlocked(answers, f);
+        let lines = keyroost_proto::trace::take().unwrap_or_default();
+        let notes = lines
+            .into_iter()
+            .filter(|l| l.contains("trustkey") && l.contains(" otp "))
+            .collect();
+        (r, notes)
+    }
+
+    #[test]
+    fn every_otp_exchange_leaves_one_note_with_its_status() {
+        let (r, notes) = traced(&[BEGIN_TWO, NEXT_HOTP], |s| s.list());
+        r.expect("listed");
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(notes[0].contains("otp list-begin") && notes[0].contains("status 0x00"));
+        assert!(notes[1].contains("otp list-next") && notes[1].contains("status 0x00"));
+    }
+
+    #[test]
+    fn an_empty_answer_still_leaves_a_note() {
+        let (r, notes) = traced(&[""], |s| s.list());
+        assert!(
+            matches!(r, Err(TrustKeyError::Ctap(CtapError::EmptyResponse))),
+            "{r:?}"
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("otp list-begin")
+                && notes[0].contains("sub||cbor(params)")
+                && notes[0].contains("no status (empty answer)"),
+            "{}",
+            notes[0]
+        );
+    }
+
+    #[test]
+    fn a_failed_exchange_still_leaves_a_note_naming_the_error() {
+        // The script has no answer left: the transport fails.
+        let (r, notes) = traced(&[], |s| s.delete(0));
+        assert!(
+            matches!(r, Err(TrustKeyError::Ctap(CtapError::Transport(_)))),
+            "{r:?}"
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0].contains("otp delete")
+                && notes[0].contains("no status (")
+                && notes[0].contains("script ran out"),
+            "{}",
+            notes[0]
+        );
+    }
+
+    #[test]
+    fn a_command_refused_before_any_exchange_leaves_no_note() {
+        keyroost_proto::trace::begin();
+        let (r, _) = run(vec![h(GET_INFO)], |d| {
+            TrustKeySession::with_transport(d).and_then(|mut s| s.list())
+        });
+        let lines = keyroost_proto::trace::take().unwrap_or_default();
+        assert!(matches!(r, Err(TrustKeyError::Locked)), "{r:?}");
+        assert!(!lines.iter().any(|l| l.contains(" otp ")), "{lines:?}");
     }
 
     #[test]
