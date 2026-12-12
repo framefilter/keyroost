@@ -20,6 +20,7 @@ pub enum Need {
     OtpHid,
     OtpCcid,
     FeitianOtp,
+    TrustKeyOtp,
     Molto2,
     Prog,
     FactoryReset,
@@ -40,6 +41,7 @@ impl Need {
             Need::OtpHid => "key with Token2 OTP over USB-HID",
             Need::OtpCcid => "key with Token2 OTP over a smart-card reader",
             Need::FeitianOtp => "key with Feitian OTP",
+            Need::TrustKeyOtp => "key with TrustKey OTP",
             Need::Molto2 => "Molto2 token",
             Need::Prog => "programmable token",
             Need::FactoryReset => "key with something to factory-reset",
@@ -63,6 +65,9 @@ impl Need {
             // Through a reader, or through the FIDO HID interface where the
             // key has no reader here.
             Need::FeitianOtp => d.caps.has(Caps::FEITIAN_OTP) && (card || hid),
+            // Only over the FIDO HID interface: the commands are CTAP2 vendor
+            // commands, sent nowhere else.
+            Need::TrustKeyOtp => d.caps.has(Caps::TRUSTKEY_OTP) && hid,
             Need::Molto2 => d.kind == DeviceKind::Token && card,
             Need::Prog => d.kind == DeviceKind::ProgToken && card,
             Need::FactoryReset => {
@@ -1789,5 +1794,25 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(!msg.contains('\u{1b}') && !msg.contains('\n'), "{msg:?}");
+    }
+
+    #[test]
+    fn need_trustkey_otp_admits_only_rows_with_the_cap_and_a_hid_path() {
+        let tk = |hid: Option<&str>, reader: Option<&str>| {
+            row(
+                None,
+                "TKTEST000000000042",
+                &[Caps::FIDO2, Caps::TRUSTKEY_OTP],
+                hid,
+                reader,
+                DeviceKind::Key,
+            )
+        };
+        assert!(Need::TrustKeyOtp.admits(&tk(Some("/dev/hidraw6"), None)));
+        assert!(!Need::TrustKeyOtp.admits(&tk(None, Some("TrustKey 00 00"))));
+        assert!(!Need::TrustKeyOtp.admits(&yubi()));
+        assert!(!Need::TrustKeyOtp.admits(&solo()));
+        assert!(!Need::TrustKeyOtp.prefers_reader());
+        assert_eq!(Need::TrustKeyOtp.noun(), "key with TrustKey OTP");
     }
 }

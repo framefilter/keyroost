@@ -42,6 +42,11 @@ impl Caps {
     /// The OTP applet on Feitian FIDO keys (the `feitian` group): its own
     /// protocol, neither the OATH applet nor Token2's.
     pub const FEITIAN_OTP: Caps = Caps(1 << 9);
+    /// The on-key OTP accounts of a TrustKey B210H (the `trustkey` group),
+    /// reached through CTAP2 vendor commands on its FIDO HID interface.
+    /// Offered on the USB IDs alone; verified once the key reported the
+    /// B210H's AAGUID and its serial (`Identities::trustkey`).
+    pub const TRUSTKEY_OTP: Caps = Caps(1 << 10);
 
     pub fn has(self, c: Caps) -> bool {
         self.0 & c.0 != 0
@@ -197,6 +202,7 @@ impl Device {
             (Caps::PIV, "PIV"),
             (Caps::OTP, "OTP"),
             (Caps::FEITIAN_OTP, "FEITIAN-OTP"),
+            (Caps::TRUSTKEY_OTP, "TRUSTKEY-OTP"),
         ] {
             if self.caps.has(c) {
                 v.push((label, self.cap_state(c)));
@@ -257,19 +263,31 @@ pub fn vendor_name_for(vid: u16, pid: u16) -> &'static str {
 
 /// A HID node's row serial and former serial: a CanoKey's USB serial is
 /// shown in decimal, its hex form kept as the former serial (see
-/// [`crate::canokey`]); any other node's serial as it is.
-fn canokey_hid_serial(hid: &HidDevice, serial: String) -> (String, Option<String>) {
+/// [`crate::canokey`]); a TrustKey B210H whose own serial was read
+/// (`ids.trustkey`) shows that one, its USB serial kept as the former
+/// serial so a name saved under it still applies; any other node's serial
+/// as it is.
+fn hid_row_serial(
+    hid: &HidDevice,
+    serial: String,
+    ids: &crate::identity::Identities,
+) -> (String, Option<String>) {
     if crate::canokey::is_usb(hid.vendor_id, hid.product_id) {
-        crate::canokey::row_serial(&serial)
-    } else {
-        (serial, None)
+        return crate::canokey::row_serial(&serial);
     }
+    if keyroost_ctap::trustkey::is_b210h_usb(hid.vendor_id, hid.product_id) {
+        if let Some(own) = ids.trustkey.get(&hid.path) {
+            let former = (!serial.is_empty() && serial != *own).then_some(serial);
+            return (own.clone(), former);
+        }
+    }
+    (serial, None)
 }
 
-/// The former serial of a HID node's row: a CanoKey's USB serial in hex.
-fn former_hid_serial(hid: &HidDevice) -> Option<String> {
+/// The former serial of a HID node's row (see [`hid_row_serial`]).
+fn former_hid_serial(hid: &HidDevice, ids: &crate::identity::Identities) -> Option<String> {
     let serial = hid.serial_number.clone()?;
-    canokey_hid_serial(hid, serial).1
+    hid_row_serial(hid, serial, ids).1
 }
 
 /// Turn a raw PC/SC reader name or USB product name into a clean model label,
@@ -692,7 +710,7 @@ pub fn correlate_with(
                         .and_then(crate::identity::CanonicalId::row_serial)
                 })
                 .or(s)
-                .map(|serial| canokey_hid_serial(h, serial).0)
+                .map(|serial| hid_row_serial(h, serial, ids).0)
                 .filter(|serial| !serial.is_empty())
         })
         .collect();
@@ -983,7 +1001,7 @@ pub fn correlate_with(
             if dev.serial.is_empty() {
                 dev.serial = serial.clone();
                 if dev.former_serial.is_none() {
-                    dev.former_serial = former_hid_serial(hid);
+                    dev.former_serial = former_hid_serial(hid, ids);
                 }
             } else if keyroost_keyring::canonical_serial(&serial)
                 != keyroost_keyring::canonical_serial(&dev.serial)
@@ -1016,6 +1034,14 @@ pub fn correlate_with(
                 caps.insert(Caps::FEITIAN_OTP);
                 unverified.insert(Caps::FEITIAN_OTP);
             }
+            if keyroost_ctap::trustkey::is_b210h_usb(hid.vendor_id, hid.product_id) {
+                // The USB IDs offer TrustKey OTP; the key's serial read, which
+                // goes only to a key reporting the B210H's AAGUID, verifies it.
+                caps.insert(Caps::TRUSTKEY_OTP);
+                if !ids.trustkey.contains_key(&hid.path) {
+                    unverified.insert(Caps::TRUSTKEY_OTP);
+                }
+            }
             let vendor = vendor_name_for(hid.vendor_id, hid.product_id).to_string();
             let model = if is_token2 {
                 keyroost_proto::token2_pid_label(hid.product_id)
@@ -1041,7 +1067,7 @@ pub fn correlate_with(
                 hid_path: Some(hid.path.clone()),
                 reader: reader_name,
                 hid_serial: None,
-                former_serial: former_hid_serial(hid),
+                former_serial: former_hid_serial(hid, ids),
                 naming: Naming::default(),
                 smart_card_unlisted: false,
             });
@@ -1148,7 +1174,8 @@ fn correlate_live_asking(
     };
     let registry = crate::identity::IDENTITY_READERS;
     let plan = crate::identity::plan_identity_reads(h, p, registry);
-    let ids = crate::identity::read_identities_once(&plan, h, p, registry, debug);
+    let mut ids = crate::identity::read_identities_once(&plan, h, p, registry, debug);
+    ids.trustkey = crate::identity::trustkey_serials(h, may_ask, debug);
     let mut devices = correlate_with(h, p, keyring, &ids, &opts);
     let (u2f_only, unknown) = fido_protocol_paths(hids, may_ask, debug);
     mark_fido_protocol(&mut devices, &u2f_only, &unknown);
@@ -1711,9 +1738,13 @@ pub fn enumerate_with(opts: &EnumerateOptions) -> Result<Vec<Device>, String> {
     let probes = probed.unwrap_or_default();
     let (keyring, may_save) = load_keyring_for_scan(opts.debug);
     if opts.skip_identity_reads {
-        // A quick re-check scan uses INIT answers already known; it asks no
-        // key.
-        let mut devices = correlate(&hids, &probes, &keyring);
+        // A quick re-check scan uses INIT answers and TrustKey serials
+        // already known; it asks no key.
+        let ids = crate::identity::Identities {
+            trustkey: crate::identity::trustkey_serials(&hids, false, opts.debug),
+            ..Default::default()
+        };
+        let mut devices = correlate_with(&hids, &probes, &keyring, &ids, &MatchOptions::default());
         let (u2f_only, unknown) = fido_protocol_paths(&hids, opts.may_ask_protocol(), opts.debug);
         mark_fido_protocol(&mut devices, &u2f_only, &unknown);
         mark_live_smart_cards(&mut devices, &hids, &probes, pcsc_up);
@@ -3147,6 +3178,84 @@ mod tests {
         )];
         let d = &correlate(&hids, &[], &Keyring::default())[0];
         assert!(!d.caps.has(Caps::FEITIAN_OTP));
+    }
+
+    /// A B210H's FIDO node with the key's own serial (`ids.trustkey`).
+    fn b210h_with(serial: Option<&str>, ring: &Keyring) -> Device {
+        let hids = [hid(
+            0x311f,
+            0x4a2a,
+            "/dev/hidraw6",
+            Some("U00000000001"),
+            Some(1),
+            Some(6),
+        )];
+        let mut ids = Identities::default();
+        if let Some(s) = serial {
+            ids.trustkey
+                .insert(PathBuf::from("/dev/hidraw6"), s.to_string());
+        }
+        correlate_with(&hids, &[], ring, &ids, &MatchOptions::default()).remove(0)
+    }
+
+    #[test]
+    fn a_b210h_row_offers_trustkey_otp_and_shows_its_own_serial() {
+        let d = b210h_with(Some("TKTEST000000000042"), &Keyring::default());
+        assert_eq!(d.serial, "TKTEST000000000042");
+        assert_eq!(d.id, "serial:TKTEST000000000042");
+        assert_eq!(d.former_serial.as_deref(), Some("U00000000001"));
+        assert_eq!(d.cap_state(Caps::TRUSTKEY_OTP), CapState::Present);
+        assert!(d.cap_badges().contains(&"TRUSTKEY-OTP"));
+        assert!(crate::select::Need::TrustKeyOtp.admits(&d));
+    }
+
+    #[test]
+    fn a_b210h_whose_serial_was_not_read_keeps_its_usb_serial_and_otp_unverified() {
+        let d = b210h_with(None, &Keyring::default());
+        assert_eq!(d.serial, "U00000000001");
+        assert_eq!(d.former_serial, None);
+        assert_eq!(d.cap_state(Caps::TRUSTKEY_OTP), CapState::Unverified);
+    }
+
+    #[test]
+    fn another_trustkey_product_gets_no_trustkey_otp() {
+        let hids = [hid(
+            0x311f,
+            0x4a2b,
+            "/dev/hidraw6",
+            Some("U00000000001"),
+            Some(1),
+            Some(6),
+        )];
+        let mut ids = Identities::default();
+        // Even a serial read for its path (it never is) changes nothing.
+        ids.trustkey
+            .insert(PathBuf::from("/dev/hidraw6"), "TKTEST000000000042".into());
+        let d = &correlate_with(
+            &hids,
+            &[],
+            &Keyring::default(),
+            &ids,
+            &MatchOptions::default(),
+        )[0];
+        assert!(!d.caps.has(Caps::TRUSTKEY_OTP));
+        assert_eq!(d.serial, "U00000000001");
+        assert!(!d.cap_badges().contains(&"TRUSTKEY-OTP"));
+    }
+
+    #[test]
+    fn a_name_saved_under_the_usb_serial_still_applies() {
+        let mut ring = Keyring::default();
+        ring.set_name(
+            "U00000000001",
+            "Travel",
+            keyroost_keyring::NameStore::Computer,
+            keyroost_keyring::RecordMeta::default(),
+        )
+        .unwrap();
+        let d = b210h_with(Some("TKTEST000000000042"), &ring);
+        assert_eq!(d.serial, "TKTEST000000000042");
+        assert_eq!(d.name.as_deref(), Some("Travel"));
     }
 
     /// A Feitian key's OTP applet has a reset step of its own, with the

@@ -127,6 +127,7 @@ fn may_pick_a_molto2(need: Need) -> bool {
         | Need::OtpHid
         | Need::OtpCcid
         | Need::FeitianOtp
+        | Need::TrustKeyOtp
         | Need::Prog
         | Need::FactoryReset => false,
     }
@@ -400,15 +401,18 @@ pub(crate) fn reader_of(dev: &Device) -> Result<String, Box<dyn Error>> {
 
 /// Windows lets only an administrator open a key's FIDO USB interface, so a
 /// program that isn't running as one finds no key for a need that opens it
-/// (FIDO2 over USB, Token2 OTP over USB-HID). When a FIDO key is plugged in
-/// all the same, say why. `admin_only_fido` is asked only for such an error;
-/// it is always false off Windows.
+/// (FIDO2 over USB, Token2 OTP over USB-HID, TrustKey OTP). When a FIDO key
+/// is plugged in all the same, say why. `admin_only_fido` is asked only for
+/// such an error; it is always false off Windows.
 pub(crate) fn add_admin_hint(
     e: Box<dyn Error>,
     need: Need,
     admin_only_fido: impl FnOnce() -> bool,
 ) -> Box<dyn Error> {
-    let opens_hid = matches!(need, Need::FidoHid | Need::FidoAny | Need::OtpHid);
+    let opens_hid = matches!(
+        need,
+        Need::FidoHid | Need::FidoAny | Need::OtpHid | Need::TrustKeyOtp
+    );
     let no_key = matches!(
         e.downcast_ref::<SelectError>(),
         Some(SelectError::NoCandidates { .. } | SelectError::LacksCapability { .. })
@@ -858,6 +862,7 @@ mod tests {
             Need::Otp,
             Need::OtpHid,
             Need::OtpCcid,
+            Need::TrustKeyOtp,
             Need::Molto2,
             Need::Prog,
             Need::FactoryReset,
@@ -1311,7 +1316,12 @@ mod tests {
             })
         };
         let hinted = |e, need, hidden| add_admin_hint(e, need, || hidden).to_string();
-        for need in [Need::FidoHid, Need::FidoAny, Need::OtpHid] {
+        for need in [
+            Need::FidoHid,
+            Need::FidoAny,
+            Need::OtpHid,
+            Need::TrustKeyOtp,
+        ] {
             assert!(hinted(none(need), need, true).contains("administrator"));
             assert!(!hinted(none(need), need, false).contains("administrator"));
         }
