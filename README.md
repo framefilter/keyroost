@@ -1158,7 +1158,7 @@ What each key can store:
 | CanoKey | not reported (writing stops when it fills up) | names up to 64 bytes; SHA-1, SHA-256 or SHA-512; 6 to 8 digits; secrets up to 64 bytes; HOTP counters start one higher (an account from counter 0 starts at 1) |
 | Token2 OTP storage | 50 codes | app and account up to 64 bytes each, plain ASCII only; no SHA-512; HOTP only with a counter of 0 (the key always starts at 0) |
 | Feitian OTP | not known | names up to 64 bytes, counting the `30:` or `60:` period in front and the `_#_` between app and account; SHA-1 or SHA-256; 6 or 8 digits; TOTP 30 or 60 seconds; HOTP only with a counter of 0; secrets up to 64 bytes |
-| TrustKey OTP | 50 codes | names up to 64 bytes, `app:account` or the account alone; SHA-1 only; 6 to 8 digits; TOTP 30 seconds only; HOTP only with a counter of 0; secrets up to 64 bytes |
+| TrustKey OTP | 50 (what the key reports) | names up to 64 bytes, `app:account` or the account alone; SHA-1 only; 6 to 8 digits; TOTP 30 seconds only; HOTP only with a counter of 0; secrets up to 64 bytes |
 | Molto2 | 100 slots (#00 to #99) | TOTP only, 30 or 60 seconds; SHA-1 or SHA-256; 4, 6, 8 or 10 digits; titles shortened to 12 bytes |
 
 On a YubiKey, Solo 2 or CanoKey, a TOTP code with a period other than 30 seconds is

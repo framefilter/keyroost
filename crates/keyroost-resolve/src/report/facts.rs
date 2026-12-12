@@ -185,14 +185,15 @@ pub struct FeitianOtpFacts {
 }
 
 /// The TrustKey B210H's OTP part: what its `0xBE` info command answers,
-/// read without a PIN. No `Debug`: it holds the key's full serial.
-#[derive(Clone, Default)]
+/// read without a PIN. Each read keeps its error's text when it fails, for
+/// the report to show. No `Debug`: it holds the key's full serial.
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct TrustKeyOtpFacts {
-    pub firmware: Option<String>,
+    pub firmware: Result<String, String>,
     /// The key's own serial, in full; shortened when rendered. Not compared
     /// with the USB serial, whose format differs.
-    pub serial: Option<String>,
+    pub serial: Result<String, String>,
 }
 
 /// The CanoKey admin applet.

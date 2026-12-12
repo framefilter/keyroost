@@ -593,8 +593,10 @@ fn trustkey(path: PathBuf) -> Result<TrustKeyOtpFacts, String> {
     let mut session =
         keyroost_transport::TrustKeySession::open(&path).map_err(|e| without_path(e, &path))?;
     Ok(TrustKeyOtpFacts {
-        firmware: session.firmware_version().ok(),
-        serial: session.serial().ok(),
+        firmware: session
+            .firmware_version()
+            .map_err(|e| without_path(e, &path)),
+        serial: session.serial().map_err(|e| without_path(e, &path)),
     })
 }
 
@@ -801,10 +803,7 @@ pub fn collect_key(
     {
         // The B210H has no reader: its OTP part is FIDO HID only.
         let read = run_part(budget.part, move || trustkey(path));
-        if let PartOutcome::Done(TrustKeyOtpFacts {
-            serial: Some(s), ..
-        }) = &read
-        {
+        if let PartOutcome::Done(TrustKeyOtpFacts { serial: Ok(s), .. }) = &read {
             // Known, so free text never shows it, but not compared: its
             // format differs from the USB serial's, so they'd read "differ".
             kf.known.add(s);

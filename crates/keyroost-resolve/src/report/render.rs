@@ -334,12 +334,18 @@ fn feitian_rows(f: &FeitianOtpFacts) -> Rows {
 
 fn trustkey_rows(f: &TrustKeyOtpFacts) -> Rows {
     let mut r = Rows::default();
-    r.add("Firmware", or_unavailable(f.firmware.clone()));
-    r.add(
-        "Serial",
-        or_unavailable(f.serial.as_deref().map(shorten_serial)),
-    );
+    r.add("Firmware", read_or_reason(&f.firmware, str::to_owned));
+    r.add("Serial", read_or_reason(&f.serial, shorten_serial));
     r
+}
+
+/// A read's value through `show`, or `(unavailable: <why>)` as a failed
+/// part says it.
+fn read_or_reason(read: &Result<String, String>, show: impl Fn(&str) -> String) -> String {
+    match read {
+        Ok(v) => show(v),
+        Err(why) => format!("(unavailable: {why})"),
+    }
 }
 
 fn canokey_rows(f: &CanoKeyFacts) -> Rows {
@@ -934,8 +940,8 @@ mod tests {
     fn trustkey_block_shows_firmware_and_a_shortened_serial() {
         let mut f = base();
         f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts {
-            firmware: Some("202.21.137".into()),
-            serial: Some("TKTEST000000000042".into()),
+            firmware: Ok("202.21.137".into()),
+            serial: Ok("TKTEST000000000042".into()),
         }));
         let text = render_key(&f);
         assert_eq!(
@@ -944,12 +950,24 @@ mod tests {
         );
         assert!(!text.contains("TKTEST000000000042"), "{text}");
 
-        // A read that gave nothing says so on its row.
-        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts::default()));
+        // A read that failed says why on its row, with a serial in the
+        // reason hidden as everywhere else.
+        f.known.add("TKTEST000000000042");
+        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts {
+            firmware: Err("CTAP status 0x01 (invalid command)".into()),
+            serial: Err("no answer from TKTEST000000000042".into()),
+        }));
+        let text = render_key(&f);
         assert_eq!(
-            block(&render_key(&f), "TrustKey OTP"),
-            ["Firmware: (unavailable)", "Serial:   (unavailable)"]
+            block(&text, "TrustKey OTP")[0],
+            "Firmware: (unavailable: CTAP status 0x01 (invalid command))"
         );
+        let serial = block(&text, "TrustKey OTP")[1];
+        assert!(
+            serial.starts_with("Serial:   (unavailable: no answer from "),
+            "{serial}"
+        );
+        assert!(!text.contains("TKTEST000000000042"), "{text}");
     }
 
     #[test]

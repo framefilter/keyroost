@@ -42,8 +42,7 @@ is unconfirmed.
 ## Transport
 
 - **USB:** VID:PID `311F:4A2A`, manufacturer "TrustKey", product "TrustKey
-  B210H". *(Seen.)* `311F` is listed under eWBM in the USB-IF list; the
-  products now sell under the TrustKey name.
+  B210H". *(Seen.)*
 - **Interfaces:** three. *(Seen.)*
   - Interface 0: FIDO HID (usage page `F1D0`), 64-byte reports. All the
     commands in this document go through it.
