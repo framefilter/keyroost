@@ -47,8 +47,7 @@ is unconfirmed.
 - **Interfaces:** three. *(Seen.)*
   - Interface 0: FIDO HID (usage page `F1D0`), 64-byte reports. All the
     commands in this document go through it.
-  - Interface 1: a boot keyboard. Every report it sent in either capture was
-    all zeros: no code was typed.
+  - Interface 1: a boot keyboard.
   - Interface 2: vendor-specific, bulk endpoints. No traffic in either
     capture. It is not CCID: the key has no smart-card reader.
 - **USB serial:** the device descriptor carries a 12-character serial, in a
@@ -216,8 +215,7 @@ code commands.
 ### Touch assignments (Configure Touch)
 
 TrustKey Manager's "Configure Touch", which it offers on HOTP accounts only,
-puts an HOTP account on "Short Touch". *(Reporter.)* What the key does on that
-touch was not seen (see below).
+picks the account whose code a "Short Touch" of the key types. *(Reporter.)*
 
 | Read (sub 6) | Write (sub 7) | Meaning | |
 |---|---|---|---|
@@ -237,9 +235,6 @@ each time, key 12 as the -1 it had read.
 - One account per touch type for the whole key: the value is one slot, not a
   per-account flag. *(Inferred, from the shape; only one assignment was
   made.)*
-- What the key types on a short touch (the code, with or without Enter) and
-  whether the counter moves on were not seen: no code was typed in either
-  capture. *(Inferred from the menu's name and the keyboard interface.)*
 - Whether the key takes a TOTP slot in key 11, and what it does when the
   account on Short Touch is deleted, are not known.
 

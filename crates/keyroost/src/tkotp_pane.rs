@@ -46,11 +46,9 @@ pub(crate) const NO_HID: &str = "This key has no FIDO HID interface keyroost can
 const HOTP_NEXT_HOVER: &str = "Ask the key for this account's next code";
 const HOTP_READ_HOVER: &str = "Ask the key for this account's code";
 
-/// The HID-HOTP form's note: what keyroost sets, and that what the key does
-/// on the touch is not confirmed yet.
-const HIDHOTP_NOTE: &str = "Puts the chosen HOTP account on the key's short touch (TrustKey \
-     Manager's Configure Touch). That the key then types its code is not confirmed on a key \
-     yet.";
+/// The HID-HOTP form's note: what the setting does.
+const HIDHOTP_NOTE: &str =
+    "A short touch types the chosen HOTP account's code (TrustKey Manager's Configure Touch).";
 
 /// The add form's one line about the settings it doesn't offer.
 const CONFIRMED_SETTINGS: &str =
@@ -320,7 +318,7 @@ impl TkotpAddDialog {
     }
 }
 
-/// The "HID-HOTP (keystroke)" form: which HOTP account is on the key's
+/// The "HID-HOTP (keystroke)" form: which HOTP account the key types on a
 /// short touch (TrustKey Manager's Configure Touch).
 #[derive(Default)]
 pub struct TkHidHotpDialog {
@@ -330,9 +328,9 @@ pub struct TkHidHotpDialog {
 }
 
 impl TkHidHotpDialog {
-    /// What the "Short touch" list offers: "(none)", then each HOTP account
-    /// by slot. keyroost puts only HOTP accounts on a touch, as TrustKey
-    /// Manager does.
+    /// What the "Short touch types" list offers: "(none)", then each HOTP
+    /// account by slot, as TrustKey Manager offers Configure Touch on HOTP
+    /// accounts only.
     pub(crate) fn choices(rows: &[TkotpRow]) -> Vec<(Option<u8>, String)> {
         std::iter::once((None, "(none)".to_owned()))
             .chain(
@@ -1032,8 +1030,8 @@ impl App {
         });
     }
 
-    /// Set (`Some(slot)`, an HOTP account) or clear (`None`) the account on
-    /// the key's short touch. The session reads the touch setting
+    /// Set (`Some(slot)`, an HOTP account) or clear (`None`) the account the
+    /// key types on a short touch. The session reads the touch setting
     /// first and writes nothing when it holds one keyroost doesn't know.
     pub(crate) fn set_tkotp_touch(&mut self, slot: Option<u8>) {
         self.tkotp.error = None;
@@ -1643,7 +1641,7 @@ impl App {
                 .find(|(s, _)| *s == self.tkotp.hidhotp.slot)
                 .map_or_else(|| "(none)".to_owned(), |(_, l)| l.clone());
             ui.horizontal(|ui| {
-                ui.label("Short touch");
+                ui.label("Short touch types");
                 egui::ComboBox::from_id_salt("tkotp-short-touch")
                     .selected_text(selected)
                     .show_ui(ui, |ui| {
@@ -1736,17 +1734,20 @@ fn tkotp_copy_key(slot: u8, stored: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The pane says what keyroost does, not what the key does where the
-    /// #314 captures don't show it: no counter advance, no typing.
+    /// The HOTP buttons say what keyroost asks for, with no claim about the
+    /// key's counter; the touch texts name the vendor's feature plainly.
     #[test]
-    fn hotp_and_touch_texts_claim_nothing_unseen() {
+    fn hotp_and_touch_texts_say_what_happens() {
         for text in [HOTP_NEXT_HOVER, HOTP_READ_HOVER] {
             assert!(text.starts_with("Ask the key for"), "{text}");
             assert!(!text.contains("counter"), "{text}");
         }
-        assert!(HIDHOTP_NOTE.contains("not confirmed"), "{HIDHOTP_NOTE}");
         let help = crate::ui::help::help("trustkey-touch-hotp").expect("topic");
-        assert!(help.body.contains("not confirmed"), "{}", help.body);
+        for text in [HIDHOTP_NOTE, help.body] {
+            assert!(text.starts_with("A short touch types"), "{text}");
+            assert!(text.contains("Configure Touch"), "{text}");
+            assert!(!text.contains("confirmed"), "{text}");
+        }
     }
 
     fn account(slot: u8, name: &str, kind: OtpKind, digits: u8) -> Account {

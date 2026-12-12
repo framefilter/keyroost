@@ -234,8 +234,8 @@ keyroostctl feitian reset                                 # every account; asks 
     <h2>TrustKey keys</h2>
     <p>The TrustKey B210H stores TOTP and HOTP accounts of its own, managed through its
       FIDO interface (USB HID) with the key's FIDO2 PIN. keyroost lists the accounts, reads
-      a code, adds, imports and deletes accounts, and puts an HOTP account on the key's
-      short touch (TrustKey Manager's Configure Touch), with <code>keyroostctl trustkey</code> or the app's
+      a code, adds, imports and deletes accounts, and sets the HOTP account the key types
+      on a short touch (TrustKey Manager's Configure Touch), with <code>keyroostctl trustkey</code> or the app's
       <strong>TrustKey OTP</strong> tab. Accounts are SHA-1, 6 to 8 digits and 30 seconds,
       the settings TrustKey Manager offers. The key computes a code for the time keyroost
       sends, with no touch: the app shows a TOTP code until its time window ends, and
@@ -246,7 +246,7 @@ keyroostctl trustkey code --app GitHub --account alice
 keyroostctl trustkey add --app GitHub --account alice      # asks for the setup key (hidden)
 keyroostctl trustkey import -i export.json
 keyroostctl trustkey delete --app GitHub --account alice   # asks first
-keyroostctl trustkey button set --account "HOTP Test"      # on the key's short touch; asks first
+keyroostctl trustkey button set --account "HOTP Test"      # a short touch types its code; asks first
 keyroostctl trustkey button clear                          # asks first</code></pre>
     <p class="kr-muted">On Windows, opening a key's FIDO interface needs an administrator,
       as it does for FIDO2, so run <code>trustkey</code> from an administrator terminal and

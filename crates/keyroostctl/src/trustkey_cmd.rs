@@ -159,7 +159,7 @@ pub(crate) enum TrustKeyCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Set or clear the HOTP account on the key's short touch.
+    /// Set or clear the HOTP account the key types on a short touch.
     Button {
         #[command(subcommand)]
         cmd: TrustKeyButtonCmd,
@@ -169,8 +169,8 @@ pub(crate) enum TrustKeyCmd {
 /// `trustkey button`: TrustKey Manager's Configure Touch, short touch only.
 #[derive(Subcommand)]
 pub(crate) enum TrustKeyButtonCmd {
-    /// Put an HOTP account on the key's short touch (TrustKey Manager's
-    /// Configure Touch). Asks first (`--yes` to skip).
+    /// Put an HOTP account on HOTP-on-touch: a short touch types its code
+    /// (TrustKey Manager's Configure Touch). Asks first (`--yes` to skip).
     Set {
         /// Application/issuer name as stored (may be empty).
         #[arg(long, default_value = "")]
@@ -189,7 +189,7 @@ pub(crate) enum TrustKeyButtonCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
-    /// Take the HOTP account off the key's short touch. Asks first
+    /// Clear HOTP-on-touch, so a short touch types no code. Asks first
     /// (`--yes` to skip).
     Clear {
         #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true, help = PIN_HELP)]
@@ -427,7 +427,7 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             let label = shown_name(target);
             let touch = session.touch()?;
             if touch.short_touch == Some(target.slot) {
-                outln!("Touch HOTP configured: {label:?} is on the key's short touch.");
+                outln!("Touch HOTP configured: {label:?} is typed on a short touch.");
                 return Ok(());
             }
             if let Some(other) = touch.key6_unknown {
@@ -442,7 +442,7 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             };
             crate::prompt::confirm_on_held(&dev, *yes, &question)?;
             session.set_short_touch(Some(target.slot))?;
-            outln!("Touch HOTP configured: {label:?} is on the key's short touch.");
+            outln!("Touch HOTP configured: {label:?} is typed on a short touch.");
         }
         TrustKeyCmd::Button {
             cmd: TrustKeyButtonCmd::Clear { pin, yes },
@@ -569,7 +569,7 @@ fn slot_name(l: &TrustKeyListing, slot: u8) -> String {
 
 /// One `trustkey list` line, in the `feitian list` shape:
 /// `GitHub:me  [TOTP/SHA1]  30s  (slot 0)`, with `  (HOTP-on-touch)` after
-/// the account on the key's short touch.
+/// the account the key types on a short touch.
 fn list_line(a: &Account, touch: &TouchAssignments) -> String {
     let mut line = format!(
         "{}  [{}/{}]",
@@ -590,7 +590,7 @@ fn list_line(a: &Account, touch: &TouchAssignments) -> String {
 }
 
 /// The JSON `hotp_on_touch` word for `a`: "short-touch" (the account the key
-/// has on its short touch), "unknown-setting" (Configure Touch's other
+/// types on a short touch), "unknown-setting" (Configure Touch's other
 /// assignment, which keyroost doesn't know), or "none".
 fn touch_word(a: &Account, touch: &TouchAssignments) -> &'static str {
     if touch.short_touch == Some(a.slot) {

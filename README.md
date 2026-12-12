@@ -944,7 +944,7 @@ keyroostctl trustkey list
 keyroostctl trustkey add --app GitHub --account me@x.com   # asks for the seed (hidden)
 keyroostctl trustkey code --app GitHub --account me@x.com
 keyroostctl trustkey import -i export.json                 # add every code in an export (asks first)
-keyroostctl trustkey button set --account "HOTP Test"      # the HOTP account on the key's short touch
+keyroostctl trustkey button set --account "HOTP Test"      # the HOTP account a short touch types
 
 # --- Destructive operations (ask y/N, or type "reset", in a terminal) ---
 keyroostctl factory-reset --device my-yubikey          # asks you to type "reset"

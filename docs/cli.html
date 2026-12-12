@@ -591,9 +591,9 @@ keyroostctl fido pin status --json</code></pre>
       <tr><td><code>keyroostctl trustkey add</code></td><td>Add a TOTP or HOTP account to the key</td></tr>
       <tr><td><code>keyroostctl trustkey import</code></td><td>Add every code in an authenticator export to the key</td></tr>
       <tr><td><code>keyroostctl trustkey delete</code></td><td>Delete one account by app and account. Irreversible: asks first (<code>--yes</code> to skip)</td></tr>
-      <tr><td><code>keyroostctl trustkey button</code></td><td>Set or clear the HOTP account on the key&#x27;s short touch</td></tr>
-      <tr><td><code>keyroostctl trustkey button set</code></td><td>Put an HOTP account on the key&#x27;s short touch (TrustKey Manager&#x27;s Configure Touch). Asks first (<code>--yes</code> to skip)</td></tr>
-      <tr><td><code>keyroostctl trustkey button clear</code></td><td>Take the HOTP account off the key&#x27;s short touch. Asks first (<code>--yes</code> to skip)</td></tr>
+      <tr><td><code>keyroostctl trustkey button</code></td><td>Set or clear the HOTP account the key types on a short touch</td></tr>
+      <tr><td><code>keyroostctl trustkey button set</code></td><td>Put an HOTP account on HOTP-on-touch: a short touch types its code (TrustKey Manager&#x27;s Configure Touch). Asks first (<code>--yes</code> to skip)</td></tr>
+      <tr><td><code>keyroostctl trustkey button clear</code></td><td>Clear HOTP-on-touch, so a short touch types no code. Asks first (<code>--yes</code> to skip)</td></tr>
     </table></div>
     <h3 id="ref-openpgp">openpgp</h3>
     <p class="kr-muted">Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, the KDF setting, cardholder details, and reset</p>

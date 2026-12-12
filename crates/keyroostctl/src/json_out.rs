@@ -493,7 +493,7 @@ pub(crate) struct FtotpSlotJson {
 
 /// `keyroostctl trustkey --json list` — one account on a TrustKey key.
 /// Mirrors the human line `<name>  [<type>/<algorithm>]  <period>s  (slot N)`,
-/// with `  (HOTP-on-touch)` after the account on the key's short touch.
+/// with `  (HOTP-on-touch)` after the account the key types on a short touch.
 #[derive(Serialize)]
 pub(crate) struct TrustKeyAccountJson {
     /// The name as stored on the key.
@@ -516,8 +516,8 @@ pub(crate) struct TrustKeyAccountJson {
     /// it out.
     pub period: Option<u32>,
     pub digits: u8,
-    /// "short-touch" when this account is on the key's short touch,
-    /// "unknown-setting" when Configure Touch's other assignment
+    /// "short-touch" when the key types this account's code on a short
+    /// touch, "unknown-setting" when Configure Touch's other assignment
     /// (not known to keyroost) names it, else "none"; `null` when the touch
     /// setting couldn't be read.
     pub hotp_on_touch: Option<&'static str>,

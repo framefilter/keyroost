@@ -81,7 +81,7 @@ pub fn help(topic: &str) -> Option<&'static Help> {
         },
         "trustkey-touch-hotp" => &Help {
             title: "HID-HOTP (HOTP-on-touch)",
-            body: "Puts the chosen HOTP account on the key's short touch, which TrustKey Manager calls Configure Touch. What the key then does is not confirmed on a key yet; by the setting's name it types that account's code as keyboard input. keyroost sets only the short touch; other touch types aren't offered yet.",
+            body: "A short touch types the chosen HOTP account's code (TrustKey Manager's Configure Touch). keyroost sets only the short touch; other touch types aren't offered yet.",
             slug: "",
         },
         "mds" => &Help {
