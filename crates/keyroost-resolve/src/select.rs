@@ -176,6 +176,9 @@ pub fn molto_reader_serial(reader: &str) -> Option<&str> {
 /// or for a Molto2 the serial in its reader name.
 fn has_serial(d: &Device, s: &str) -> bool {
     d.serial.eq_ignore_ascii_case(s)
+        || d.key_serial
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(s))
         || (d.kind == DeviceKind::Token
             && d.reader
                 .as_deref()
@@ -845,6 +848,7 @@ mod tests {
             former_serial: None,
             naming: Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
     fn yubi() -> Device {
@@ -1814,5 +1818,28 @@ mod tests {
         assert!(!Need::TrustKeyOtp.admits(&solo()));
         assert!(!Need::TrustKeyOtp.prefers_reader());
         assert_eq!(Need::TrustKeyOtp.noun(), "key with TrustKey OTP");
+    }
+
+    /// `-d` also finds a key by the serial the key itself reports, when it
+    /// was read; the row's serial (its identity) is still found.
+    #[test]
+    fn a_key_is_found_by_its_own_key_serial_too() {
+        let mut tk = row(
+            None,
+            "U00000000001",
+            &[Caps::FIDO2, Caps::TRUSTKEY_OTP],
+            Some("/dev/hidraw6"),
+            None,
+            DeviceKind::Key,
+        );
+        tk.key_serial = Some("TKTEST000000000042".into());
+        let devs = [yubi(), tk];
+        for s in ["U00000000001", "TKTEST000000000042", "tktest000000000042"] {
+            assert_eq!(rows_matching(&devs, DeviceSpec::Serial(s)), [1], "{s}");
+            assert_eq!(rows_matching(&devs, DeviceSpec::Any(s)), [1], "{s}");
+        }
+        let mut unread = devs[1].clone();
+        unread.key_serial = None;
+        assert!(rows_matching(&[unread], DeviceSpec::Serial("TKTEST000000000042")).is_empty());
     }
 }

@@ -138,6 +138,12 @@ pub struct Device {
     /// now reads differently (see `ReaderProbe::former_serial`): a name saved
     /// under it still applies.
     pub former_serial: Option<String>,
+    /// The serial the key itself reports where that is another string than
+    /// the row's `serial`: a TrustKey B210H's own serial (`0xBE {1: 2}`),
+    /// when it was read. Display only, and found by `-d` as well; never the
+    /// row's identity (`id`, `serial`, saved names), which stays the USB
+    /// serial whether or not the key answered on this scan.
+    pub key_serial: Option<String>,
     /// How the row is named (see [`crate::names::apply_names`]); `name` is
     /// the text to show.
     pub naming: Naming,
@@ -263,31 +269,28 @@ pub fn vendor_name_for(vid: u16, pid: u16) -> &'static str {
 
 /// A HID node's row serial and former serial: a CanoKey's USB serial is
 /// shown in decimal, its hex form kept as the former serial (see
-/// [`crate::canokey`]); a TrustKey B210H whose own serial was read
-/// (`ids.trustkey`) shows that one, its USB serial kept as the former
-/// serial so a name saved under it still applies; any other node's serial
-/// as it is.
-fn hid_row_serial(
-    hid: &HidDevice,
-    serial: String,
-    ids: &crate::identity::Identities,
-) -> (String, Option<String>) {
+/// [`crate::canokey`]); any other node's serial as it is.
+fn canokey_hid_serial(hid: &HidDevice, serial: String) -> (String, Option<String>) {
     if crate::canokey::is_usb(hid.vendor_id, hid.product_id) {
-        return crate::canokey::row_serial(&serial);
+        crate::canokey::row_serial(&serial)
+    } else {
+        (serial, None)
     }
-    if keyroost_ctap::trustkey::is_b210h_usb(hid.vendor_id, hid.product_id) {
-        if let Some(own) = ids.trustkey.get(&hid.path) {
-            let former = (!serial.is_empty() && serial != *own).then_some(serial);
-            return (own.clone(), former);
-        }
-    }
-    (serial, None)
 }
 
-/// The former serial of a HID node's row (see [`hid_row_serial`]).
-fn former_hid_serial(hid: &HidDevice, ids: &crate::identity::Identities) -> Option<String> {
+/// The former serial of a HID node's row: a CanoKey's USB serial in hex.
+fn former_hid_serial(hid: &HidDevice) -> Option<String> {
     let serial = hid.serial_number.clone()?;
-    hid_row_serial(hid, serial, ids).1
+    canokey_hid_serial(hid, serial).1
+}
+
+/// The serial a TrustKey B210H reported itself (`ids.trustkey`), for
+/// [`Device::key_serial`]. Never the row's identity: that stays the USB
+/// serial whether or not the key answered on this scan.
+fn trustkey_key_serial(hid: &HidDevice, ids: &crate::identity::Identities) -> Option<String> {
+    keyroost_ctap::trustkey::is_b210h_usb(hid.vendor_id, hid.product_id)
+        .then(|| ids.trustkey.get(&hid.path).cloned())
+        .flatten()
 }
 
 /// Turn a raw PC/SC reader name or USB product name into a clean model label,
@@ -710,7 +713,7 @@ pub fn correlate_with(
                         .and_then(crate::identity::CanonicalId::row_serial)
                 })
                 .or(s)
-                .map(|serial| hid_row_serial(h, serial, ids).0)
+                .map(|serial| canokey_hid_serial(h, serial).0)
                 .filter(|serial| !serial.is_empty())
         })
         .collect();
@@ -772,6 +775,7 @@ pub fn correlate_with(
             former_serial: None,
             naming: Naming::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         });
     }
 
@@ -801,6 +805,7 @@ pub fn correlate_with(
             former_serial: None,
             naming: Naming::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         });
     }
 
@@ -900,6 +905,7 @@ pub fn correlate_with(
             former_serial,
             naming: Naming::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         });
     }
 
@@ -990,6 +996,9 @@ pub fn correlate_with(
                 dev.unverified.insert(Caps::OTP);
             }
             dev.hid_path = Some(hid.path.clone());
+            if dev.key_serial.is_none() {
+                dev.key_serial = trustkey_key_serial(hid, ids);
+            }
             dev.transport = "USB · PC/SC + FIDO HID".into();
             // A reader row still named only by its vendor (no USB product
             // string from the device tree either) takes the HID product name.
@@ -1001,7 +1010,7 @@ pub fn correlate_with(
             if dev.serial.is_empty() {
                 dev.serial = serial.clone();
                 if dev.former_serial.is_none() {
-                    dev.former_serial = former_hid_serial(hid, ids);
+                    dev.former_serial = former_hid_serial(hid);
                 }
             } else if keyroost_keyring::canonical_serial(&serial)
                 != keyroost_keyring::canonical_serial(&dev.serial)
@@ -1067,7 +1076,8 @@ pub fn correlate_with(
                 hid_path: Some(hid.path.clone()),
                 reader: reader_name,
                 hid_serial: None,
-                former_serial: former_hid_serial(hid, ids),
+                former_serial: former_hid_serial(hid),
+                key_serial: trustkey_key_serial(hid, ids),
                 naming: Naming::default(),
                 smart_card_unlisted: false,
             });
@@ -2150,6 +2160,7 @@ mod tests {
             former_serial: None,
             naming: Naming::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -3198,22 +3209,28 @@ mod tests {
         correlate_with(&hids, &[], ring, &ids, &MatchOptions::default()).remove(0)
     }
 
+    /// The row's identity (serial, id, saved-name matching) is the USB
+    /// serial on every scan; the key's own serial is a display detail.
     #[test]
-    fn a_b210h_row_offers_trustkey_otp_and_shows_its_own_serial() {
+    fn a_b210h_row_offers_trustkey_otp_and_keeps_its_usb_serial_as_identity() {
         let d = b210h_with(Some("TKTEST000000000042"), &Keyring::default());
-        assert_eq!(d.serial, "TKTEST000000000042");
-        assert_eq!(d.id, "serial:TKTEST000000000042");
-        assert_eq!(d.former_serial.as_deref(), Some("U00000000001"));
+        assert_eq!(d.serial, "U00000000001");
+        assert_eq!(d.id, "serial:U00000000001");
+        assert_eq!(d.former_serial, None);
+        assert_eq!(d.key_serial.as_deref(), Some("TKTEST000000000042"));
+        assert_eq!(crate::names::row_serials(&d), ["U00000000001"]);
         assert_eq!(d.cap_state(Caps::TRUSTKEY_OTP), CapState::Present);
         assert!(d.cap_badges().contains(&"TRUSTKEY-OTP"));
         assert!(crate::select::Need::TrustKeyOtp.admits(&d));
     }
 
     #[test]
-    fn a_b210h_whose_serial_was_not_read_keeps_its_usb_serial_and_otp_unverified() {
+    fn a_b210h_whose_serial_was_not_read_has_the_same_identity_and_otp_unverified() {
+        let read = b210h_with(Some("TKTEST000000000042"), &Keyring::default());
         let d = b210h_with(None, &Keyring::default());
         assert_eq!(d.serial, "U00000000001");
-        assert_eq!(d.former_serial, None);
+        assert_eq!(d.id, read.id);
+        assert_eq!(d.key_serial, None);
         assert_eq!(d.cap_state(Caps::TRUSTKEY_OTP), CapState::Unverified);
     }
 
@@ -3240,6 +3257,7 @@ mod tests {
         )[0];
         assert!(!d.caps.has(Caps::TRUSTKEY_OTP));
         assert_eq!(d.serial, "U00000000001");
+        assert_eq!(d.key_serial, None);
         assert!(!d.cap_badges().contains(&"TRUSTKEY-OTP"));
     }
 
@@ -3253,9 +3271,36 @@ mod tests {
             keyroost_keyring::RecordMeta::default(),
         )
         .unwrap();
-        let d = b210h_with(Some("TKTEST000000000042"), &ring);
-        assert_eq!(d.serial, "TKTEST000000000042");
-        assert_eq!(d.name.as_deref(), Some("Travel"));
+        for read in [Some("TKTEST000000000042"), None] {
+            let d = b210h_with(read, &ring);
+            assert_eq!(d.name.as_deref(), Some("Travel"), "{read:?}");
+        }
+    }
+
+    /// A name given while the key's serial was read is still the key's on a
+    /// scan where that read failed (no access, busy, declined): it is kept
+    /// under the USB serial, never moved to the key's own serial.
+    #[test]
+    fn a_b210h_name_applies_on_a_scan_whose_serial_read_failed() {
+        let mut ring = Keyring::default();
+        let read = b210h_with(Some("TKTEST000000000042"), &ring);
+        crate::names::set_key_name(
+            &mut ring,
+            &crate::names::row_serials(&read),
+            "Travel",
+            keyroost_keyring::NameStore::Computer,
+            keyroost_keyring::RecordMeta::default(),
+        )
+        .unwrap();
+        let own = ring.fingerprint_of("TKTEST000000000042");
+        assert!(own.is_some());
+        assert!(
+            !ring.keys.iter().any(|r| r.fingerprint == own),
+            "no record under the key's own serial"
+        );
+        let failed = b210h_with(None, &ring);
+        assert_eq!(failed.name.as_deref(), Some("Travel"));
+        assert_eq!(failed.id, read.id);
     }
 
     /// A Feitian key's OTP applet has a reset step of its own, with the

@@ -135,8 +135,9 @@ pub struct Identities {
     pub hid: HashMap<PathBuf, CanonicalId>,
     pub reader: HashMap<String, CanonicalId>,
     /// A TrustKey B210H's own serial, by HID path
-    /// ([`keyroost_transport::identity::trustkey_serial`]): shown on its row
-    /// in place of the USB serial. Not used for matching.
+    /// ([`keyroost_transport::identity::trustkey_serial`]): its row's
+    /// `key_serial`, for display. Not the row's identity, and not used for
+    /// matching.
     pub trustkey: HashMap<PathBuf, String>,
 }
 

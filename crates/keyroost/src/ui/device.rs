@@ -269,6 +269,7 @@ mod tests {
                 ..Naming::default()
             },
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 

@@ -7344,6 +7344,7 @@ fn test_device(serial: &str) -> keyroost_resolve::Device {
         former_serial: None,
         naming: Default::default(),
         smart_card_unlisted: false,
+        key_serial: None,
     }
 }
 
@@ -22562,6 +22563,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -23038,6 +23040,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         assert_eq!(
             fido_route(&both, false),
@@ -23427,6 +23430,44 @@ mod cli_tests {
         assert_eq!(
             reinserted_target("12345678", &["12345678", "12345678"]),
             ReinsertMatch::Ambiguous
+        );
+    }
+
+    /// A TrustKey B210H whose own serial was read before the reset is found
+    /// after the replug, where the quick scan asks no key and the new
+    /// plug-in has no serial cached: its row serial is the USB serial on both
+    /// sides.
+    #[test]
+    fn a_b210h_is_found_after_the_replug_by_its_usb_serial() {
+        let tk = |addr| keyroost_hid::HidDevice {
+            path: "/dev/hidraw6".into(),
+            vendor_id: 0x311f,
+            product_id: 0x4a2a,
+            product_name: "TrustKey".into(),
+            usage_page: keyroost_hid::HID_USAGE_PAGE_FIDO,
+            usage: keyroost_hid::HID_USAGE_FIDO_AUTHENTICATOR,
+            serial_number: Some("U00000000001".into()),
+            usb_device: keyroost_hid::UsbDeviceKey::from_bus_addr(Some(1), Some(addr)),
+        };
+        let ring = keyroost_keyring::Keyring::default();
+        let opts = keyroost_resolve::MatchOptions::default();
+        let before_hids = [tk(6)];
+        let mut read = keyroost_resolve::Identities::default();
+        read.trustkey
+            .insert("/dev/hidraw6".into(), "TKTEST000000000042".into());
+        let before = keyroost_resolve::correlate_with(&before_hids, &[], &ring, &read, &opts);
+        let after_hids = [tk(9)];
+        let none = keyroost_resolve::Identities::default();
+        let after = keyroost_resolve::correlate_with(&after_hids, &[], &ring, &none, &opts);
+        let expected = &before[0];
+        assert_eq!(
+            reinserted_match(
+                &expected.serial,
+                &expected.model,
+                hid_ids_at(expected.hid_path.as_deref(), &before_hids),
+                &candidates_of(&after, &after_hids),
+            ),
+            ReinsertMatch::Found(0)
         );
     }
 
@@ -24650,6 +24691,7 @@ mod cli_tests {
                 former_serial: None,
                 naming: keyroost_resolve::Naming::local(Some(name)),
                 smart_card_unlisted: false,
+                key_serial: None,
             }
         }
 
@@ -24711,6 +24753,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         match otp_target_for(&row, OtpTransportArg::Auto) {
             Ok(OtpTarget::Reader(r)) => assert_eq!(r, "Some Reader"),
@@ -30598,6 +30641,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         let hid = keyroost_hid::HidDevice {
             path: "/dev/hidraw16".into(),
@@ -30660,6 +30704,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         // A normal detected row with a serial is nameable.
         assert!(nameable(&base).is_ok());
@@ -30701,6 +30746,7 @@ mod cli_tests {
                 former_serial: None,
                 naming: keyroost_resolve::Naming::local(Some(name)),
                 smart_card_unlisted: false,
+                key_serial: None,
             }
         }
         let devs = [
@@ -31149,6 +31195,7 @@ mod cli_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         let devs = [
             mk(Some("yubi-test"), "2", Some("Y 00")),
@@ -31231,6 +31278,7 @@ mod cli_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         let devs = [
             mk(Some("yubi-test"), "2", Some("Y 00")),
@@ -31375,6 +31423,7 @@ mod prop_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 

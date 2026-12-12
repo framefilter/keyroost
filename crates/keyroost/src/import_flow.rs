@@ -2147,6 +2147,7 @@ mod tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 

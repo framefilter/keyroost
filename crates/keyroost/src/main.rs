@@ -14398,6 +14398,7 @@ impl App {
                                         former_serial: None,
                                         naming: Default::default(),
                                         smart_card_unlisted: false,
+                                        key_serial: None,
                                     });
                                 }
                             }
@@ -39737,6 +39738,7 @@ mod tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -43594,6 +43596,7 @@ mod tests {
                 ..Default::default()
             },
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
