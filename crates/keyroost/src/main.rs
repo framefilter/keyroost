@@ -18,12 +18,14 @@ mod qrscan;
 #[cfg(feature = "qr")]
 mod screengrab;
 mod settings;
+mod tkotp_pane;
 mod ui;
 mod vault_pane;
 use ftotp_pane::FtotpState;
 use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use otp_pane::OtpState;
 use settings::{Settings, SidebarSetting};
+use tkotp_pane::TkotpState;
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use ui::theme::{self, BtnKind, Mode, Palette};
 use vault_pane::{VaultOffer, VaultState};
@@ -1047,6 +1049,8 @@ enum Reread {
     Otp,
     /// The Feitian OTP account list.
     Ftotp,
+    /// The TrustKey OTP account list (and the firmware, locked).
+    Tkotp,
     /// The FIDO2 passkey list (unlocked key).
     Passkeys,
     /// The FIDO2 fingerprint list (unlocked key).
@@ -6606,6 +6610,8 @@ struct App {
     otp: OtpState,
     /// Feitian OTP (TOTP/HOTP) view state.
     ftotp: FtotpState,
+    /// TrustKey OTP (TOTP/HOTP) view state.
+    tkotp: TkotpState,
     /// The Vault tab's state for the selected key.
     vault: VaultState,
     /// Dark / light theme (persisted via eframe storage).
@@ -6649,6 +6655,8 @@ struct App {
     otp_tried: bool,
     /// Same guard for the Feitian OTP pane's auto-read.
     ftotp_tried: bool,
+    /// Same guard for the TrustKey OTP pane's auto-read.
+    tkotp_tried: bool,
     /// Same guard for the OpenPGP pane's auto-read.
     pgp_tried: bool,
     /// A Refresh click is waiting for its rescan: when the scan lands with the
@@ -8938,6 +8946,8 @@ impl App {
             || self.otp.rows.iter().any(|r| r.code.is_some())
             || !self.otp.touch_codes.is_empty()
             || self.ftotp.has_codes()
+            || self.tkotp.pin.is_some()
+            || self.tkotp.has_codes()
     }
 
     /// Whether a dialog holds what a typed password opened: the entries of a
@@ -8999,6 +9009,7 @@ impl App {
         out.extend(self.oath.secrets_mut());
         out.extend(self.otp.secrets_mut());
         out.extend(self.ftotp.secrets_mut());
+        out.extend(self.tkotp.secrets_mut());
         out.extend(self.openpgp.secrets_mut());
         out.extend(self.piv.secrets_mut());
         out.push(&mut *self.prog_seed_input);
@@ -9200,6 +9211,16 @@ impl App {
         if self.ftotp.has_codes() {
             self.ftotp.forget_codes();
             self.ftotp.info = Some(idle_hidden_msg());
+        }
+        // TrustKey OTP: the PIN goes with the codes, and with it the list
+        // (reading it again takes the PIN).
+        if self.tkotp.pin.is_some() {
+            self.tkotp.lock();
+            self.tkotp.error = None;
+            self.tkotp.info = Some(idle_locked_msg());
+        } else if self.tkotp.has_codes() {
+            self.tkotp.forget_codes();
+            self.tkotp.info = Some(idle_hidden_msg());
         }
         self.log(Severity::Info, idle_locked_plain_msg());
     }
@@ -10119,6 +10140,11 @@ impl App {
                 // The vault was opened with the old PIN: it locks too.
                 self.lock_session();
                 self.vault_lock(Some(vault_pane::pin_changed_text()));
+                // So does the TrustKey OTP tab: its held PIN is the old one,
+                // and its automatic code reads would send it.
+                if self.tkotp.pin.is_some() {
+                    self.tkotp.lock();
+                }
                 self.fetch_selected_info();
             }
             Err(e) => {
@@ -10267,6 +10293,9 @@ impl App {
                 app.security_keys.error = None;
                 // The reset wiped every vault with the passkeys.
                 app.vault_lock(Some(vault_pane::FIDO_RESET_LOCKED.to_owned()));
+                // And the PIN the TrustKey OTP tab holds.
+                app.tkotp = TkotpState::default();
+                app.tkotp_tried = false;
                 // When this reset was a factory reset's finale, record it —
                 // the Overview report is where the user is looking, and the
                 // activity log, where the permanent record lives.
@@ -11840,7 +11869,12 @@ impl App {
                         app.ftotp = FtotpState::default();
                         app.ftotp_tried = false;
                     }
-                    ResetStep::Fido => {}
+                    // A FIDO2 reset wipes the PIN the TrustKey OTP tab
+                    // holds; its accounts are read again.
+                    ResetStep::Fido => {
+                        app.tkotp = TkotpState::default();
+                        app.tkotp_tried = false;
+                    }
                     // Everything on the key went: each card pane re-reads.
                     ResetStep::CanoKey => {
                         app.oath = OathState::default();
@@ -14292,6 +14326,7 @@ impl App {
             CapTab::Pgp => Reread::Pgp,
             CapTab::Otp => Reread::Otp,
             CapTab::Ftotp => Reread::Ftotp,
+            CapTab::Tkotp => Reread::Tkotp,
             CapTab::Fido2 => match self.security_keys.subview {
                 FidoSubview::LargeBlobs => Reread::LargeBlobs,
                 // Both lists need an unlocked key; locked, the key's info
@@ -14317,6 +14352,7 @@ impl App {
             Reread::Pgp => self.load_openpgp_status(),
             Reread::Otp => self.refresh_otp(),
             Reread::Ftotp => self.refresh_ftotp(),
+            Reread::Tkotp => self.refresh_tkotp(),
             Reread::Passkeys => self.refresh_credentials(),
             Reread::Fingerprints => self.refresh_fingerprints(),
             Reread::LargeBlobs => {
@@ -14655,11 +14691,14 @@ impl App {
         self.piv_tried = false;
         self.otp_tried = false;
         self.ftotp_tried = false;
+        self.tkotp_tried = false;
         self.pgp_tried = false;
         self.otp = OtpState::default();
         // Replaced whole: its typed seed, shown codes and pending delete
         // confirmation all belong to the key that was selected.
         self.ftotp = FtotpState::default();
+        // So is the TrustKey OTP tab's, its PIN included.
+        self.tkotp = TkotpState::default();
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
         // prompt of a vault job still running on the key left.
         self.vault_lock(None);
@@ -17996,6 +18035,7 @@ fn cap_tab_label(t: CapTab) -> &'static str {
         CapTab::Piv => "PIV",
         CapTab::Otp => "On-device OTP",
         CapTab::Ftotp => "Feitian OTP",
+        CapTab::Tkotp => "TrustKey OTP",
         CapTab::Vault => "Vault",
     }
 }
@@ -20428,6 +20468,11 @@ impl eframe::App for App {
             // A Feitian OTP code's countdown, and its removal when the
             // window ends.
             || (matches!(self.cap_tab, CapTab::Ftotp) && self.ftotp.shows_totp_code())
+            // A TrustKey OTP code's countdown, and the read of the next one
+            // when the window ends (also once another job lets it start).
+            || (matches!(self.cap_tab, CapTab::Tkotp)
+                && (self.tkotp.shows_totp_code()
+                    || !self.tkotp_codes_due(now_secs_f64() as u64).is_empty()))
             || self
                 .selected_device()
                 .is_some_and(|d| d.kind == DeviceKind::Token);
@@ -22233,6 +22278,7 @@ impl App {
                                             CapTab::Piv => self.cap_piv(ui, p),
                                             CapTab::Otp => self.cap_otp(ui, p),
                                             CapTab::Ftotp => self.cap_ftotp(ui, p),
+                                            CapTab::Tkotp => self.cap_tkotp(ui, p),
                                             CapTab::Vault => self.cap_vault(ui, p),
                                         }
                                         // Breathing room below the last card.
@@ -23487,6 +23533,42 @@ impl App {
                     } else {
                         ui.label(
                             egui::RichText::new("Open Feitian OTP to view stored accounts.")
+                                .font(theme::f_reg(13.0))
+                                .color(p.txt3),
+                        );
+                    }
+                });
+            }
+            if dev.caps.has(Caps::TRUSTKEY_OTP) {
+                card_gap(ui, &mut gapped);
+                theme::card_frame(p).show(ui, |ui| {
+                    if self.card_head(ui, p, "TrustKey OTP", "trustkey") {
+                        self.cap_tab = CapTab::Tkotp;
+                    }
+                    ui.add_space(8.0);
+                    if self.tkotp.loaded && !self.tkotp.rows.is_empty() {
+                        let total = self.tkotp.rows.len();
+                        for row in self.tkotp.rows.iter().take(2) {
+                            ui.horizontal(|ui| {
+                                theme::pill(ui, row.type_str(), p.txt2, p.raised2);
+                                ui.label(
+                                    egui::RichText::new(row.label())
+                                        .font(theme::f_reg(13.0))
+                                        .color(p.txt2),
+                                );
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if total > 2 {
+                            ui.label(
+                                egui::RichText::new(format!("+{} more accounts", total - 2))
+                                    .font(theme::f_reg(12.5))
+                                    .color(p.txt3),
+                            );
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new("Open TrustKey OTP to view stored accounts.")
                                 .font(theme::f_reg(13.0))
                                 .color(p.txt3),
                         );
@@ -35919,6 +36001,18 @@ mod tests {
         assert!(app.vault.info.is_none());
     }
 
+    /// The TrustKey tab is named as its card and report block are, and
+    /// Refresh on it reads that tab again.
+    #[test]
+    fn the_trustkey_tab_is_labeled_and_refreshes_itself() {
+        assert_eq!(cap_tab_label(CapTab::Tkotp), "TrustKey OTP");
+        let app = App {
+            cap_tab: CapTab::Tkotp,
+            ..App::default()
+        };
+        assert_eq!(app.reread_choice(), Reread::Tkotp);
+    }
+
     /// Vault is labeled as in the mockup, and Refresh on it reads the key's
     /// info (what decides whether a vault is offered).
     #[test]
@@ -42883,6 +42977,7 @@ mod tests {
             include_str!("main.rs"),
             include_str!("otp_pane.rs"),
             include_str!("ftotp_pane.rs"),
+            include_str!("tkotp_pane.rs"),
             include_str!("vault_pane.rs"),
         ];
         let mut seen = 0;
@@ -43165,6 +43260,45 @@ mod tests {
         assert!(app.ftotp.add.secret.is_empty());
         assert_eq!(app.ftotp.info, Some(idle_hidden_msg()));
         assert!(!app.holds_unlocked_secrets());
+    }
+
+    /// A TrustKey OTP code and the PIN that tab holds are held like the
+    /// others: the idle lock wipes both, and the list with them (reading it
+    /// again takes the PIN), and a typed PIN or seed goes too.
+    #[test]
+    fn idle_lock_wipes_trustkey_otp_codes_and_its_pin() {
+        let mut app = App::default();
+        let mut row = tkotp_pane::TkotpRow::from_account(&keyroost_ctap::trustkey::Account {
+            slot: 0,
+            name: "Example:alice".into(),
+            kind: keyroost_ctap::trustkey::OtpKind::Totp,
+            algorithm: 1,
+            period: Some(30),
+            digits: 6,
+        });
+        row.code = Some("112233".into());
+        row.window = Some(CodeWindow::for_time(1_000, 30));
+        app.tkotp.rows = vec![row];
+        app.tkotp.loaded = true;
+        app.tkotp.pin = Some(zeroize::Zeroizing::new("1234".into()));
+        app.tkotp.add.secret = "JBSWY3DP".into();
+        assert!(app.holds_unlocked_secrets());
+        let t0 = std::time::Instant::now();
+        app.idle_lock_tick(t0, false);
+        app.idle_lock_tick(t0 + IDLE_LOCK_AFTER, false);
+        assert!(!app.tkotp.has_codes());
+        assert!(app.tkotp.pin.is_none());
+        assert!(app.tkotp.add.secret.is_empty());
+        assert_eq!(app.tkotp.info, Some(idle_locked_msg()));
+        assert!(
+            app.tkotp_codes_due(1_000).is_empty(),
+            "nothing read unasked"
+        );
+        assert!(!app.holds_unlocked_secrets());
+
+        // A PIN alone keeps the idle clock running too.
+        app.tkotp.pin = Some(zeroize::Zeroizing::new("1234".into()));
+        assert!(app.holds_unlocked_secrets());
     }
 
     /// A forced PIN change carries the typed PIN into the change-PIN form;
