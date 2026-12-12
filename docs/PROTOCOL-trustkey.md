@@ -216,7 +216,8 @@ code commands.
 ### Touch assignments (Configure Touch)
 
 TrustKey Manager's "Configure Touch", which it offers on HOTP accounts only,
-picks the account whose code the key types on a "Short Touch". *(Reporter.)*
+puts an HOTP account on "Short Touch". *(Reporter.)* What the key does on that
+touch was not seen (see below).
 
 | Read (sub 6) | Write (sub 7) | Meaning | |
 |---|---|---|---|

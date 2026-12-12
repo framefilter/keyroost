@@ -234,7 +234,7 @@ impl<T: CtapTransport> TrustKeySession<T> {
         Ok(tk::parse_touch(&resp)?)
     }
 
-    /// Set (`Some(slot)`) or clear (`None`) the account the key types on a
+    /// Set (`Some(slot)`) or clear (`None`) the account on the key's
     /// short touch. Reads the assignments first: when the second one is set
     /// ([`TrustKeyError::UnknownTouchSetting`]), nothing is written, since
     /// the write would clear it. Whether `slot` holds an HOTP account is the

@@ -306,7 +306,8 @@ pub fn add_params(a: &NewAccount<'_>) -> Result<Value, CtapError> {
 /// `None` (-1 on the wire).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct TouchAssignments {
-    /// Key 5: the HOTP account the key types on a short touch.
+    /// Key 5: the account on "Short Touch" (TrustKey Manager's Configure
+    /// Touch). What the key does on that touch was not seen.
     pub short_touch: Option<u8>,
     /// Key 6: a second assignment of the same shape whose meaning is not
     /// known (-1 throughout both captures). keyroost never writes it.
