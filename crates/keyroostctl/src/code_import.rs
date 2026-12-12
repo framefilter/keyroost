@@ -16,7 +16,8 @@ use keyroost_qr::file::{OpenError, Opened, MAX_FILE_BYTES};
 use keyroost_resolve::{Device, Need, SelectError};
 use keyroost_transport::import::{
     read_feitian_existing, read_molto_existing, read_oath_existing, read_token2_existing,
-    FeitianImportStore, MoltoImportStore, OathImportStore, Token2ImportStore,
+    read_trustkey_existing, FeitianImportStore, MoltoImportStore, OathImportStore,
+    Token2ImportStore, TrustKeyImportStore,
 };
 use keyroost_transport::Session;
 
@@ -625,6 +626,64 @@ pub(crate) fn run_feitian_import(
     write_and_report(&import, &again, &mut writer)
 }
 
+/// `trustkey import`: into a TrustKey key's OTP accounts, on the same plan,
+/// preview, question, write and report as the other imports. `pair` is
+/// `trustkey_secret_pair`'s: the file password (optional, stdin line 1),
+/// then the key's FIDO2 PIN (every run needs it). Order: check the sources,
+/// read the file, select and announce the key, read the PIN, read the key,
+/// plan and preview, ask once, re-check the key, write, report.
+pub(crate) fn run_trustkey_import(
+    path: Option<&Path>,
+    file: &Path,
+    pair: SecretPair<'_>,
+    replace: bool,
+    dry_run: bool,
+    yes: bool,
+) -> Result<(), Box<dyn Error>> {
+    let mut sec = Secrets::real();
+    if pair.first.1.is_some() {
+        pair.check_first(&sec)?;
+    }
+    pair.second.check(&sec)?;
+    let import = read_import_file(&mut sec, file, pair.first.1)?;
+    let shown = Shown::new(file, &import, dry_run, yes);
+    // This store has no per-code touch setting to pick.
+    let how = How {
+        replace,
+        touch: TouchPick::new(false, &[]),
+    };
+    let dev = crate::trustkey_cmd::select(path)?;
+    let pin = pair.second.read(&mut sec)?.text()?;
+    crate::prompt::reverify_if_asked(&dev, sec.prompted())?;
+    let open = || crate::trustkey_cmd::open_unlocked(&dev, &pin);
+    let (existing, _) = read_trustkey_existing(&mut open()?)?; // closed before the question
+    let first = how.plan(&import, Store::TrustKeyOtp, existing);
+    let Some(asked) = preview_and_ask(&dev, &shown, &first, KeyView::READ)? else {
+        return Ok(());
+    };
+    crate::prompt::reverify_if_asked(&dev, asked)?;
+    let mut session = open()?;
+    let (existing, listing) = read_trustkey_existing(&mut session)?;
+    let again = how.plan(&import, Store::TrustKeyOtp, existing);
+    recheck(&first, &again)?;
+    let mut writer = TrustKeyImportStore::new(&mut session, &listing);
+    let written = write_and_report(&import, &again, &mut writer);
+    trustkey_written(written, writer.auth_rejected())
+}
+
+/// A TrustKey import's result: when the key refused keyroost's signature on
+/// a write, the stop line is followed by the line asking for `--debug`
+/// output, as every other `trustkey` command's error is.
+fn trustkey_written(
+    written: Result<(), Box<dyn Error>>,
+    auth_rejected: bool,
+) -> Result<(), Box<dyn Error>> {
+    match written {
+        Err(e) if auth_rejected => Err(crate::trustkey_cmd::followed_by_auth_hint(e)),
+        other => other,
+    }
+}
+
 /// The name column never grows past this many characters, so a long name
 /// can't push its reason off the screen; a longer name gets its reason on
 /// the next line.
@@ -660,6 +719,7 @@ fn store_words(store: Store, first_slot: u8) -> String {
     match store {
         Store::Token2Otp => " OTP".to_owned(),
         Store::FeitianOtp => " Feitian OTP".to_owned(),
+        Store::TrustKeyOtp => " TrustKey OTP".to_owned(),
         Store::Oath(_) => " OATH".to_owned(),
         Store::Molto2 => format!(", slots #{first_slot:02} to #99"),
     }
@@ -794,7 +854,12 @@ pub(crate) fn preview_lines(
         "{on_key}{} will be added, {} replaced, {} left as is, {} skipped.",
         c.add, c.replace, c.exists, c.skip
     ));
-    out.extend(plan.notes.iter().map(|n| format!("Note: {n}")));
+    // A note may carry a name from the key or the file.
+    out.extend(
+        plan.notes
+            .iter()
+            .map(|n| format!("Note: {}", sanitize_terminal(&n.to_string()))),
+    );
     if let Some(why) = view.unread {
         out.push(format!("Note: {}", sanitize_terminal(why)));
     }
@@ -880,6 +945,7 @@ pub(crate) fn import_json(
         destination: match plan.store {
             Store::Token2Otp => "otp",
             Store::FeitianOtp => "feitian",
+            Store::TrustKeyOtp => "trustkey",
             Store::Molto2 => "molto2",
             Store::Oath(_) => "oath",
         },
@@ -1387,5 +1453,20 @@ mod tests {
         );
         assert_eq!(real.entries[1].error.as_deref(), Some("no"));
         assert_eq!(real.stopped.as_deref(), Some("no"));
+    }
+
+    /// `trustkey import`'s stop line gets the `--debug` request only when the
+    /// key refused keyroost's signature on a write.
+    #[test]
+    fn a_refused_trustkey_signature_on_a_write_adds_the_debug_hint() {
+        let stop = || -> Result<(), Box<dyn Error>> { Err("the key refused it".into()) };
+        let e = trustkey_written(stop(), true).unwrap_err().to_string();
+        assert!(e.starts_with("the key refused it\n"), "{e}");
+        assert!(e.ends_with("run with --debug."), "{e}");
+        assert_eq!(
+            trustkey_written(stop(), false).unwrap_err().to_string(),
+            "the key refused it"
+        );
+        assert!(trustkey_written(Ok(()), true).is_ok());
     }
 }

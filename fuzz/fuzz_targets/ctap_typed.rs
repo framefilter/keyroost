@@ -10,6 +10,13 @@ fuzz_target!(|data: &[u8]| {
     let _ = keyroost_ctap::auth_data::parse_auth_data(data);
     let _ = keyroost_ctap::make_credential::parse_make_credential(data);
     let _ = keyroost_ctap::get_assertion::parse_get_assertion(data, None);
+    // TrustKey OTP answers: status byte, then the CBOR body.
+    let _ = keyroost_ctap::trustkey::parse_list_begin(data);
+    let _ = keyroost_ctap::trustkey::parse_list_next(data);
+    let _ = keyroost_ctap::trustkey::parse_calculate(data, 8);
+    let _ = keyroost_ctap::trustkey::parse_serial(data);
+    let _ = keyroost_ctap::trustkey::parse_firmware_version(data);
+    let _ = keyroost_ctap::trustkey::parse_touch(data);
     if let Ok((value, _)) = keyroost_ctap::cbor::decode(data) {
         let _ = keyroost_ctap::cmd::parse_authenticator_info(&value);
         let _ = keyroost_ctap::client_pin::parse_pin_response(&value);

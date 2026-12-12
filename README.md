@@ -11,8 +11,8 @@ in one place.
 
 keyroost is an open-source Rust toolchain for hardware security keys, working
 across vendors over PC/SC and USB HID. It speaks FIDO2/CTAP2, OATH (TOTP/HOTP),
-and the OpenPGP and PIV card protocols, manages on-device OTP on Token2 and
-Feitian FIDO keys, keeps passwords in an encrypted vault on FIDO2 keys
+and the OpenPGP and PIV card protocols, manages on-device OTP on Token2,
+Feitian and TrustKey FIDO keys, keeps passwords in an encrypted vault on FIDO2 keys
 (experimental), and also programs the Token2 Molto2 / Molto2v2 TOTP token. Ships a Rust library,
 a CLI (`keyroostctl`), and a desktop GUI (`keyroost`) with a dark and light
 theme — implemented from public standards, with no vendor SDKs, no Python, and
@@ -124,9 +124,9 @@ a short, vendor-neutral tour of what FIDO2, OATH, OpenPGP, and PIV actually do.
   plain or encrypted; 2FAS; a list of `otpauth://` URIs; a QR screenshot,
   including a Google Authenticator export) into a YubiKey, Solo 2,
   Nitrokey 3 or CanoKey (OATH), a Token2 key's OTP storage, a Feitian key's OTP applet,
-  or a Molto2. keyroost shows what each code becomes before it writes
-  anything (`oath import`, `otp import`, `feitian import`,
-  `molto import --in`, or drop the file on the GUI); see
+  a TrustKey B210H's OTP storage, or a Molto2. keyroost shows what each code
+  becomes before it writes anything (`oath import`, `otp import`,
+  `feitian import`, `trustkey import`, `molto import --in`, or drop the file on the GUI); see
   [Importing codes](#importing-codes).
 - **Token2 single-profile programmable TOTP token** — program the seed and TOTP
   configuration onto Token2's single-account card/fob tokens (OTPC-P1-i / P2-i,
@@ -161,6 +161,15 @@ a short, vendor-neutral tour of what FIDO2, OATH, OpenPGP, and PIV actually do.
   accounts wiped only when all of them read empty. The applet speaks
   Feitian's own protocol, documented in
   [`docs/PROTOCOL-feitianotp.md`](docs/PROTOCOL-feitianotp.md).
+- **TrustKey OTP (TrustKey B210H)** — list, read, add, import and delete
+  the TOTP/HOTP accounts the key stores, over the key's FIDO interface
+  (USB HID), with its FIDO2 PIN; on Windows from an administrator terminal
+  (`trustkey info` / `list` / `code` / `add` / `import` / `delete`, and
+  HOTP-on-touch with `trustkey button set` / `clear`, or the app's TrustKey
+  OTP tab). SHA-1, 6 to 8 digits, 30 s, as TrustKey Manager offers. The key
+  computes a code for the time keyroost sends, with no touch. Built from
+  captures of TrustKey Manager; the commands are documented in
+  [`docs/PROTOCOL-trustkey.md`](docs/PROTOCOL-trustkey.md).
 - **One-shot factory reset** — `keyroostctl factory-reset` (and a card on
   the GUI device Overview tab) resets every applet keyroost can reset on a key
   in turn: OATH, OpenPGP, Token2 OTP, Feitian OTP, PIV, then FIDO2. In a terminal you confirm by
@@ -209,6 +218,7 @@ a short, vendor-neutral tour of what FIDO2, OATH, OpenPGP, and PIV actually do.
 | **Nitrokey 3** | FIDO2, OATH (incl. import), OpenPGP, PIV | Built around the same Trussed firmware core as Solo 2, but the final firmware is different — e.g. Nitrokey 3 has PIV support, while Solo 2 does not. PIV verified on a Nitrokey 3A NFC (firmware 1.8.3), contributed by [@episource](https://github.com/episource); keyroost reads the serial and firmware version from the Nitrokey admin application. Importing an RSA-2048 key and certificate from a `.p12` / `.pfx` file into slot 9A verified on firmware 1.9.1. OATH verified on firmware 1.9.0: adding, listing, TOTP and HOTP codes, and touch-required accounts, which also need a touch to save; deleting any account, or resetting the Authenticator, also needs a touch. This firmware has no CALCULATE ALL, so the Authenticator tab reads codes one at a time. Importing codes into its OATH storage follows Nitrokey's published secrets-app source (see [Importing codes](#importing-codes)). OpenPGP key generation, signing and reset exercised on firmware 1.9.1. |
 | **Swissbit iShield Key 2 Pro** (and iShield Key 1) | PIV (partial) | Key generation and certificate handling verified by [@episource](https://github.com/episource) on their own iShield Key 2 Pro. keyroost doesn't use the slot key type and PIN/touch policy this card reports in GET METADATA ([#113](https://github.com/framefilter/keyroost/issues/113)), so a slot without a certificate reads "no certificate (a key may be present)". Answers the Yubico version extension with four bytes instead of three; keyroost keeps the reply as sent. On the iShield Key 1 and 2, keyroost reads the serial and device name from Swissbit's own management applications (and, on the Key 1, the firmware version) for `piv info` and the GUI, contributed by [@episource](https://github.com/episource) ([#163](https://github.com/framefilter/keyroost/pull/163)). Other applets not yet exercised by this project. |
 | **Feitian FIDO keys with the OTP applet** (e.g. ePass FIDO NFC Plus, BioPass FIDO Pro) | FIDO2, Feitian OTP (incl. import); OpenPGP / PIV only if the key carries those applets | Feitian keys' OTP applet, reached over PC/SC with Feitian's own protocol ([docs/PROTOCOL-feitianotp.md](docs/PROTOCOL-feitianotp.md)), or over the key's FIDO HID interface when it has no smart-card reader here. Verified by [@Snrat](https://github.com/Snrat) on an ePass FIDO NFC Plus (OTP applet 1.0.2) on Windows: listing accounts, reading TOTP and HOTP codes, and adding, importing and deleting accounts ([#268](https://github.com/framefilter/keyroost/pull/268)); resetting the applet with accounts in its default slot, on its own and as a `factory-reset` step; and reaching it over FIDO HID, on that key and on a BioPass FIDO Pro ([#273](https://github.com/framefilter/keyroost/pull/273)). The applet's slot access codes aren't supported. PIV on these two products — key import, PIN and touch policies, RSA-3072/4096, the PIN and PUK retry counts, a new management key, PIV reset, and a generated key's public key read from its attestation — checked by [@Snrat](https://github.com/Snrat) on one key of each with the command line ([#274](https://github.com/framefilter/keyroost/pull/274), [#286](https://github.com/framefilter/keyroost/pull/286)). On Windows, when the system reports a Feitian key's card as not responding, keyroost warm-resets it once and connects again. The FIDO2 side follows the generic row below. |
+| **TrustKey B210H** | FIDO2, TrustKey OTP (incl. import, HOTP-on-touch) | The key's OTP storage, reached over its FIDO HID interface with TrustKey's own CTAP2 vendor commands ([docs/PROTOCOL-trustkey.md](docs/PROTOCOL-trustkey.md)), with the key's FIDO2 PIN; on Windows that interface needs an administrator. Built from captures of TrustKey Manager supplied with [#314](https://github.com/framefilter/keyroost/issues/314); a test on the reporter's key is pending. Until then, how keyroost signs its requests to the key is unconfirmed (`--debug` shows the key's answer to each). Accounts are SHA-1, 6 to 8 digits, 30 seconds, as TrustKey Manager offers; the key computes a code for the time keyroost sends, with no touch. keyroost recognizes the key by its USB IDs and its FIDO AAGUID together, uses its USB serial as its identity and shows the serial the key reports as a detail. The FIDO2 side follows the generic row below. |
 | **CanoKey** (Canary) | FIDO2, OATH (incl. import), OpenPGP, PIV | Verified by [@Snrat](https://github.com/Snrat) on a CanoKey Canary, firmware 3.1.2, over USB on Windows ([#296](https://github.com/framefilter/keyroost/pull/296)): the key shows as one entry with its serial in decimal, as CanoKey's own tools show it (`openpgp info` and `piv info` add the hex GnuPG shows); OATH codes, import (replacing codes included) and `oath reset` with the CanoKey Admin PIN; PIV key generation and the self-test for RSA-2048/3072/4096, P-256/384/521, Ed25519 and X25519, the AES-192 management key and PIV reset; OpenPGP RSA key import and decryption; FIDO2 through the key's own smart-card reader, also from a non-administrator session on Windows, and FIDO2 reset over its FIDO interface; and `factory-reset`. keyroost reads the firmware version, model and serial from CanoKey's Admin applet. A CanoKey adds one to an HOTP counter before it computes a code, so an account that starts at counter 0 starts at 1 there; keyroost says so when it saves one. Its factory reset is CanoKey's own device-wide reset (see [resetting a whole key](docs/reset.html#canokey)). |
 | **Any standards-compliant FIDO2 key** (e.g. Thales, Feitian, Titan) | FIDO2 / CTAP2; OATH / OpenPGP / PIV only if the key carries those applets | keyroost implements the published specs. Vendor-specific behavior is limited to the rows above and a few identity reads (an Identiv/Hirsch uTrust FIDO2 key's serial and firmware, a Feitian key's COS version), so the `fido` commands — getInfo, passkey management, PIN, reset — work on any CTAP2 authenticator, including ones not listed here. Optional features (fingerprint, largeBlob, authenticatorConfig) surface only when the key advertises them in getInfo. The smart-card applets apply only to keys that expose an OATH / OpenPGP / PIV applet over PC/SC. Older U2F-only (CTAP1) keys show as U2F in `list` and the app and don't support the CTAP2 management commands. |
 
@@ -469,6 +479,11 @@ an open industry standard.
 - The OTP applet Feitian FIDO keys carry, reached over PC/SC or the key's FIDO
   HID interface, documented in
   [`docs/PROTOCOL-feitianotp.md`](docs/PROTOCOL-feitianotp.md).
+
+**TrustKey B210H OTP (vendor-specific)**
+- The B210H's OTP storage, managed with two CTAP2 vendor commands (`0xBE`,
+  `0xBF`) over the key's FIDO HID interface, documented from captures of
+  TrustKey Manager in [`docs/PROTOCOL-trustkey.md`](docs/PROTOCOL-trustkey.md).
 
 **CanoKey Admin applet (vendor-specific)**
 - CanoKey's own Admin applet (firmware version, hardware variant, serial,
@@ -923,6 +938,14 @@ keyroostctl feitian add --app GitHub --account me@x.com    # asks for the seed (
 keyroostctl feitian code --app GitHub --account me@x.com
 keyroostctl feitian import -i export.json                  # add every code in an export (asks first)
 
+# --- TrustKey OTP (TrustKey B210H; asks for the FIDO2 PIN; Windows: administrator) ---
+keyroostctl trustkey info                                   # firmware and serial (no PIN)
+keyroostctl trustkey list
+keyroostctl trustkey add --app GitHub --account me@x.com   # asks for the seed (hidden)
+keyroostctl trustkey code --app GitHub --account me@x.com
+keyroostctl trustkey import -i export.json                 # add every code in an export (asks first)
+keyroostctl trustkey button set --account "HOTP Test"      # the HOTP account a short touch types
+
 # --- Destructive operations (ask y/N, or type "reset", in a terminal) ---
 keyroostctl factory-reset --device my-yubikey          # asks you to type "reset"
 keyroostctl factory-reset --device my-yubikey --yes    # in a script
@@ -940,7 +963,7 @@ keyroostctl --json piv info --device my-yubikey
 keyroostctl manpage ./man && man -l ./man/keyroostctl-piv.1
 
 # launch the GUI (per-device tabs: Overview, FIDO2, Authenticator, Vault,
-# OpenPGP, PIV, On-device OTP, Feitian OTP, plus the distinct Molto2 and
+# OpenPGP, PIV, On-device OTP, Feitian OTP, TrustKey OTP, plus the distinct Molto2 and
 # single-profile programmable-token views)
 keyroost
 ```
@@ -1067,12 +1090,13 @@ keyroostctl oath import -i export.json --dry-run    # show what would happen; wr
 keyroostctl oath import -i export.json              # YubiKey, Solo 2, Nitrokey 3, CanoKey: asks once, then adds
 keyroostctl otp import -i export.json               # a Token2 key's OTP storage
 keyroostctl feitian import -i export.json           # a Feitian key's OTP applet
+keyroostctl trustkey import -i export.json          # a TrustKey B210H's OTP storage
 keyroostctl molto import -i export.json --slot 90   # a Molto2, from slot #90 on
 keyroostctl oath import -i export.json --file-password env:EXPORT_PW   # an encrypted Aegis export
 ```
 
 In the GUI, drop the file on the window, or click **Import file…** in a
-key's Authenticator, On-device OTP, Feitian OTP or Molto2 view. The **Import
+key's Authenticator, On-device OTP, Feitian OTP, TrustKey OTP or Molto2 view. The **Import
 authenticator codes** dialog lists the entries, lets you pick the key under
 **Add to**, and shows what each entry will become before anything is
 written. An encrypted export asks for its password in the dialog. A
@@ -1113,7 +1137,7 @@ keyroost asks once before writing (a script adds `-y`). It writes one code
 at a time and stops at the first error, saying what was added and what was
 not. Running the same import again is safe: codes it already added now
 show as **exists**. `--dry-run` writes nothing; for `oath import`, `otp
-import` and `feitian import` the key must be connected, because the preview
+import`, `feitian import` and `trustkey import` the key must be connected, because the preview
 depends on what is on it. `molto import --dry-run` reads slot use from a connected Molto2, and
 works without one too. `--json` prints the plan and, after writing, what
 happened to each entry.
@@ -1134,6 +1158,7 @@ What each key can store:
 | CanoKey | not reported (writing stops when it fills up) | names up to 64 bytes; SHA-1, SHA-256 or SHA-512; 6 to 8 digits; secrets up to 64 bytes; HOTP counters start one higher (an account from counter 0 starts at 1) |
 | Token2 OTP storage | 50 codes | app and account up to 64 bytes each, plain ASCII only; no SHA-512; HOTP only with a counter of 0 (the key always starts at 0) |
 | Feitian OTP | not known | names up to 64 bytes, counting the `30:` or `60:` period in front and the `_#_` between app and account; SHA-1 or SHA-256; 6 or 8 digits; TOTP 30 or 60 seconds; HOTP only with a counter of 0; secrets up to 64 bytes |
+| TrustKey OTP | 50 (what the key reports) | names up to 64 bytes, `app:account` or the account alone; SHA-1 only; 6 to 8 digits; TOTP 30 seconds only; HOTP only with a counter of 0; secrets up to 64 bytes |
 | Molto2 | 100 slots (#00 to #99) | TOTP only, 30 or 60 seconds; SHA-1 or SHA-256; 4, 6, 8 or 10 digits; titles shortened to 12 bytes |
 
 On a YubiKey, Solo 2 or CanoKey, a TOTP code with a period other than 30 seconds is
@@ -1222,9 +1247,9 @@ old script.
 | Crate | Purpose | External deps |
 |---|---|---|
 | `keyroost-proto` | Pure-Rust Molto2 wire protocol (SM4, SHA-1, APDU, MAC) | none |
-| `keyroost-transport` | PC/SC discovery, Molto2 session, CCID serial, OATH/OpenPGP/PIV applets, Token2 OTP, Feitian OTP and CanoKey Admin sessions (in-tree `keyroost-canokey`), import writers for OATH / Token2 OTP / Feitian OTP / Molto2 (in-tree `keyroost-import`), PIV key import from `.p12` / `.pfx` (in-tree `keyroost-p12`), the slot self-test (in-tree `keyroost-pivtest`) and FIDO2 password vault sessions (in-tree `keyroost-vault`) | `pcsc`, `aes`/`des`/`cipher` (mgmt-key auth), `getrandom`, `zeroize`, `miniz_oxide` (gzip-compressed PIV certificates); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
+| `keyroost-transport` | PC/SC discovery, Molto2 session, CCID serial, OATH/OpenPGP/PIV applets, Token2 OTP, Feitian OTP, TrustKey OTP and CanoKey Admin sessions (in-tree `keyroost-canokey`), import writers for OATH / Token2 OTP / Feitian OTP / TrustKey OTP / Molto2 (in-tree `keyroost-import`), PIV key import from `.p12` / `.pfx` (in-tree `keyroost-p12`), the slot self-test (in-tree `keyroost-pivtest`) and FIDO2 password vault sessions (in-tree `keyroost-vault`) | `pcsc`, `aes`/`des`/`cipher` (mgmt-key auth), `getrandom`, `zeroize`, `miniz_oxide` (gzip-compressed PIV certificates); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
 | `keyroost-hid` | USB HID enumeration of FIDO devices, and the "same physical USB device" evidence used to pair a key's FIDO and smart-card sides | none on Linux (`sysfs`); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
-| `keyroost-ctap` | FIDO2/CTAP-HID transport, CBOR, PIN protocols, credential management, creating and reading credentials (makeCredential / getAssertion with `hmac-secret`, `largeBlobKey` and `credProtect`), large-blob storage (including the name a key carries) | RustCrypto (`sha2`/`hmac`/`aes`/`cbc`/`p256`) and `getrandom` for client-PIN, `aes-gcm` + `miniz_oxide` for largeBlob entries, `zeroize`; `hidapi` on macOS/Windows |
+| `keyroost-ctap` | FIDO2/CTAP-HID transport, CBOR, PIN protocols, credential management, creating and reading credentials (makeCredential / getAssertion with `hmac-secret`, `largeBlobKey` and `credProtect`), large-blob storage (including the name a key carries), and the TrustKey B210H's OTP vendor commands (`0xBE`/`0xBF`, [docs/PROTOCOL-trustkey.md](docs/PROTOCOL-trustkey.md)) | RustCrypto (`sha2`/`hmac`/`aes`/`cbc`/`p256`) and `getrandom` for client-PIN, `aes-gcm` + `miniz_oxide` for largeBlob entries, `zeroize`; `hidapi` on macOS/Windows |
 | `keyroost-oath` | Pure-Rust Yubico/Trussed OATH (TOTP/HOTP) byte layer | `zeroize` |
 | `keyroost-openpgp` | Pure-Rust OpenPGP Card v3.4 byte layer (APDU + BER-TLV) | `zeroize` |
 | `keyroost-piv` | Pure-Rust PIV (SP 800-73-4) byte layer; full management + SPKI/PEM, applet fingerprinting and per-device feature gates | `zeroize` |
@@ -1257,7 +1282,8 @@ programmable token (OTPC / miniOTP / C30x) is documented the same way in
 can carry in its FIDO2 large-blob array is documented, with test vectors, in
 [`docs/PROTOCOL-device-label.md`](docs/PROTOCOL-device-label.md). The Feitian
 OTP applet protocol is documented in
-[`docs/PROTOCOL-feitianotp.md`](docs/PROTOCOL-feitianotp.md). The FIDO2,
+[`docs/PROTOCOL-feitianotp.md`](docs/PROTOCOL-feitianotp.md), and the TrustKey
+B210H's OTP commands in [`docs/PROTOCOL-trustkey.md`](docs/PROTOCOL-trustkey.md). The FIDO2,
 OATH, OpenPGP and PIV layers follow their respective public standards.
 
 ## Contact

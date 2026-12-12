@@ -65,6 +65,7 @@ mod overview;
 mod prompt;
 mod secrets;
 mod target;
+mod trustkey_cmd;
 mod vault_cmd;
 
 use crate::output::{emit_json, json_output};
@@ -84,7 +85,7 @@ const PATH_HELP: &str = "USB HID device path of the key, instead of --device";
 #[command(
     name = "keyroostctl",
     version,
-    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV, Token2 OTP and Feitian OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
+    about = "Manage hardware security keys: FIDO2, OATH, OpenPGP, PIV, Token2 OTP, Feitian OTP and TrustKey OTP, plus Token2 programmable TOTP tokens (Molto2 and the 2nd-generation single-profile token)",
     after_help = "Guide with examples: https://framefilter.github.io/keyroost/cli.html"
 )]
 struct Cli {
@@ -196,6 +197,25 @@ enum Cmd {
     Feitian {
         #[command(subcommand)]
         cmd: FtotpCmd,
+    },
+    /// Show codes and manage the OTP accounts on a TrustKey B210H.
+    ///
+    /// Talks to the key over USB (HID), with its FIDO2 PIN (all but `info`).
+    /// List accounts, print a code, add, import or delete accounts, and set
+    /// the HOTP account the key types on a short touch. This is TrustKey's own OTP
+    /// storage, distinct from the Yubico/Trussed applet the `oath` group
+    /// manages.
+    Trustkey {
+        #[arg(
+            id = "trustkey_path",
+            long = "path",
+            value_name = "PATH",
+            global = true,
+            help = PATH_HELP
+        )]
+        path: Option<std::path::PathBuf>,
+        #[command(subcommand)]
+        cmd: trustkey_cmd::TrustKeyCmd,
     },
     /// Manage the OpenPGP card applet: info, keys, sign, decrypt, PINs, the
     /// KDF setting, cardholder details, and reset.
@@ -4811,6 +4831,7 @@ fn list_json_rows(
                 vendor: d.vendor.clone(),
                 model: d.model.clone(),
                 serial: d.serial.clone(),
+                key_serial: d.key_serial.clone(),
                 kind: match d.kind {
                     DeviceKind::Key => "key",
                     DeviceKind::Token => "token",
@@ -6527,6 +6548,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // TrustKey OTP talks to the key's FIDO HID interface.
+    if let Cmd::Trustkey { path, cmd } = cmd {
+        return trustkey_cmd::run_trustkey(path.as_deref(), cmd);
+    }
+
     // OpenPGP likewise talks to a security key's CCID applet over PC/SC.
     if let Cmd::Openpgp { cmd } = cmd {
         run_openpgp(cmd, cli.debug)?;
@@ -7344,6 +7370,7 @@ fn test_device(serial: &str) -> keyroost_resolve::Device {
         former_serial: None,
         naming: Default::default(),
         smart_card_unlisted: false,
+        key_serial: None,
     }
 }
 
@@ -19711,6 +19738,7 @@ mod cli_tests {
             ("otp delete", IRREVERSIBLE),
             ("feitian delete", IRREVERSIBLE),
             ("feitian reset", IRREVERSIBLE),
+            ("trustkey delete", IRREVERSIBLE),
             ("otp reset", IRREVERSIBLE),
             ("otp button clear", IRREVERSIBLE),
             ("openpgp reset", IRREVERSIBLE),
@@ -19741,7 +19769,8 @@ mod cli_tests {
         // Commands that ask before a change that destroys no key, seed or
         // certificate: a token setting, `piv cert request`, which replaces a
         // key only with the optional `--generate-key`, a key's name, and the
-        // code imports, which replace a code only with `--replace`, a vault
+        // code imports, which replace a code only with `--replace`, the
+        // TrustKey touch assignment, which can be set back, a vault
         // rotate, whose old vault goes only after its entries are checked
         // in the new one, a vault import, which replaces an entry only
         // with a newer copy unless asked, the OpenPGP KDF switch, which
@@ -19756,6 +19785,9 @@ mod cli_tests {
             "oath import",
             "otp import",
             "feitian import",
+            "trustkey import",
+            "trustkey button set",
+            "trustkey button clear",
             "fido vault rotate",
             "fido vault import",
             "openpgp kdf enable",
@@ -20023,6 +20055,7 @@ mod cli_tests {
                 "oath",
                 "otp",
                 "feitian",
+                "trustkey",
                 "openpgp",
                 "piv",
                 "molto",
@@ -22562,6 +22595,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -23038,6 +23072,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         assert_eq!(
             fido_route(&both, false),
@@ -23427,6 +23462,44 @@ mod cli_tests {
         assert_eq!(
             reinserted_target("12345678", &["12345678", "12345678"]),
             ReinsertMatch::Ambiguous
+        );
+    }
+
+    /// A TrustKey B210H whose own serial was read before the reset is found
+    /// after the replug, where the quick scan asks no key and the new
+    /// plug-in has no serial cached: its row serial is the USB serial on both
+    /// sides.
+    #[test]
+    fn a_b210h_is_found_after_the_replug_by_its_usb_serial() {
+        let tk = |addr| keyroost_hid::HidDevice {
+            path: "/dev/hidraw6".into(),
+            vendor_id: 0x311f,
+            product_id: 0x4a2a,
+            product_name: "TrustKey".into(),
+            usage_page: keyroost_hid::HID_USAGE_PAGE_FIDO,
+            usage: keyroost_hid::HID_USAGE_FIDO_AUTHENTICATOR,
+            serial_number: Some("U00000000001".into()),
+            usb_device: keyroost_hid::UsbDeviceKey::from_bus_addr(Some(1), Some(addr)),
+        };
+        let ring = keyroost_keyring::Keyring::default();
+        let opts = keyroost_resolve::MatchOptions::default();
+        let before_hids = [tk(6)];
+        let mut read = keyroost_resolve::Identities::default();
+        read.trustkey
+            .insert("/dev/hidraw6".into(), "TKTEST000000000042".into());
+        let before = keyroost_resolve::correlate_with(&before_hids, &[], &ring, &read, &opts);
+        let after_hids = [tk(9)];
+        let none = keyroost_resolve::Identities::default();
+        let after = keyroost_resolve::correlate_with(&after_hids, &[], &ring, &none, &opts);
+        let expected = &before[0];
+        assert_eq!(
+            reinserted_match(
+                &expected.serial,
+                &expected.model,
+                hid_ids_at(expected.hid_path.as_deref(), &before_hids),
+                &candidates_of(&after, &after_hids),
+            ),
+            ReinsertMatch::Found(0)
         );
     }
 
@@ -24650,6 +24723,7 @@ mod cli_tests {
                 former_serial: None,
                 naming: keyroost_resolve::Naming::local(Some(name)),
                 smart_card_unlisted: false,
+                key_serial: None,
             }
         }
 
@@ -24711,6 +24785,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         match otp_target_for(&row, OtpTransportArg::Auto) {
             Ok(OtpTarget::Reader(r)) => assert_eq!(r, "Some Reader"),
@@ -29175,6 +29250,7 @@ mod cli_tests {
             Cmd::Openpgp { cmd } => pgp_secret_pair(cmd),
             Cmd::Otp { cmd, .. } => otp_secret_pair(cmd),
             Cmd::Oath { cmd } => oath_secret_pair(cmd),
+            Cmd::Trustkey { cmd, .. } => trustkey_cmd::trustkey_secret_pair(cmd),
             Cmd::Fido {
                 cmd: FidoCmd::Pin { cmd },
             } => fido_pin_secret_pair(cmd),
@@ -29309,6 +29385,8 @@ mod cli_tests {
                 "otp add",
                 "otp import",
                 "otp pin change",
+                "trustkey add",
+                "trustkey import",
             ]
         );
     }
@@ -30598,6 +30676,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         let hid = keyroost_hid::HidDevice {
             path: "/dev/hidraw16".into(),
@@ -30660,6 +30739,7 @@ mod cli_tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         // A normal detected row with a serial is nameable.
         assert!(nameable(&base).is_ok());
@@ -30701,6 +30781,7 @@ mod cli_tests {
                 former_serial: None,
                 naming: keyroost_resolve::Naming::local(Some(name)),
                 smart_card_unlisted: false,
+                key_serial: None,
             }
         }
         let devs = [
@@ -30763,6 +30844,17 @@ mod cli_tests {
                     FtotpCmd::Delete { yes, .. }
                     | FtotpCmd::Import { yes, .. }
                     | FtotpCmd::Reset { yes, .. },
+            } => yes,
+            Cmd::Trustkey {
+                cmd:
+                    trustkey_cmd::TrustKeyCmd::Delete { yes, .. }
+                    | trustkey_cmd::TrustKeyCmd::Import { yes, .. }
+                    | trustkey_cmd::TrustKeyCmd::Button {
+                        cmd:
+                            trustkey_cmd::TrustKeyButtonCmd::Set { yes, .. }
+                            | trustkey_cmd::TrustKeyButtonCmd::Clear { yes, .. },
+                    },
+                ..
             } => yes,
             Cmd::Fido {
                 cmd:
@@ -31004,6 +31096,10 @@ mod cli_tests {
             &["keyroostctl", "feitian", "delete", "--account", "a"],
             &["keyroostctl", "feitian", "import", "--in", "f.json"],
             &["keyroostctl", "feitian", "reset"],
+            &["keyroostctl", "trustkey", "delete", "--account", "a"],
+            &["keyroostctl", "trustkey", "import", "--in", "f.json"],
+            &["keyroostctl", "trustkey", "button", "set", "--account", "a"],
+            &["keyroostctl", "trustkey", "button", "clear"],
             &["keyroostctl", "fido", "credential", "delete", "00"],
             &["keyroostctl", "fido", "fingerprint", "delete", "00"],
             &[
@@ -31149,6 +31245,7 @@ mod cli_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         };
         let devs = [
             mk(Some("yubi-test"), "2", Some("Y 00")),
@@ -31231,13 +31328,18 @@ mod cli_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         };
-        let devs = [
-            mk(Some("yubi-test"), "2", Some("Y 00")),
-            mk(None, "1", None),
-        ];
+        let mut b210h = mk(None, "1", None);
+        b210h.key_serial = Some("TKTEST42".into());
+        let devs = [mk(Some("yubi-test"), "2", Some("Y 00")), b210h];
         let rows = list_json_rows(&devs, &overview::numbered(&devs));
         let v = serde_json::to_value(&rows).unwrap();
+        // A key's own serial sits beside the serial it is known by, never
+        // in its place; `null` on a row without one.
+        assert_eq!(v[0]["serial"], "1");
+        assert_eq!(v[0]["key_serial"], "TKTEST42");
+        assert!(v[1]["key_serial"].is_null());
         assert_eq!(v[1]["name_source"], "computer");
         assert!(v[0]["name_source"].is_null());
         assert_eq!(v[0]["number"], 1);
@@ -31375,6 +31477,7 @@ mod prop_tests {
             former_serial: None,
             naming: keyroost_resolve::Naming::local(name),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 

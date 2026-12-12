@@ -1,6 +1,7 @@
 //! How long a TOTP code is good for: the one piece keyroost's code commands
-//! and the app's code tabs (Authenticator, On-device OTP, Feitian OTP) keep a
-//! code's lifetime in, so none of them does its own window arithmetic.
+//! and the app's code tabs (Authenticator, On-device OTP, Feitian OTP,
+//! TrustKey OTP) keep a code's lifetime in, so none of them does its own
+//! window arithmetic.
 //!
 //! A code computed for a known time lasts until the end of that time's
 //! window ([`CodeWindow::for_time`]). A code read on touch is asked for a few

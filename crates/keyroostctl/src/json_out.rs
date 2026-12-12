@@ -53,7 +53,12 @@ pub(crate) struct ListRowJson {
     pub name_source: Option<&'static str>,
     pub vendor: String,
     pub model: String,
+    /// The serial keyroost knows the key by (its identity).
     pub serial: String,
+    /// The serial the key itself reports, where that is another string
+    /// than `serial` (a TrustKey B210H's): shown only, never the key's
+    /// identity. `null` when the key has none apart or it wasn't read.
+    pub key_serial: Option<String>,
     pub kind: &'static str,
     pub capabilities: Vec<&'static str>,
     pub capabilities_unverified: Vec<&'static str>,
@@ -489,6 +494,49 @@ pub(crate) struct FtotpSlotJson {
     pub slot: &'static str,
     /// Whether the slot has an access code; `null` when the key didn't say.
     pub access_code_set: Option<bool>,
+}
+
+/// `keyroostctl trustkey --json list` — one account on a TrustKey key.
+/// Mirrors the human line `<name>  [<type>/<algorithm>]  <period>s  (slot N)`,
+/// with `  (HOTP-on-touch)` after the account the key types on a short touch.
+#[derive(Serialize)]
+pub(crate) struct TrustKeyAccountJson {
+    /// The name as stored on the key.
+    pub name: String,
+    /// The slot the key keeps the account in: what `--slot` takes.
+    pub slot: u8,
+    /// The app part of the name (empty when it has none): what
+    /// `trustkey code --app` and `trustkey delete --app` take, as `feitian
+    /// list`'s `app` is.
+    pub app: String,
+    /// The account part of the name: what `--account` takes.
+    pub account: String,
+    /// "TOTP" or "HOTP" ("type N" for another type the key reports).
+    #[serde(rename = "type")]
+    pub oath_type: String,
+    /// "sha1" (lowercase, like `oath list`); `null` for an algorithm
+    /// keyroost doesn't know.
+    pub algorithm: Option<&'static str>,
+    /// The TOTP period in seconds; `null` for HOTP, or when the key leaves
+    /// it out.
+    pub period: Option<u32>,
+    pub digits: u8,
+    /// "short-touch" when the key types this account's code on a short
+    /// touch, "unknown-setting" when Configure Touch's other assignment
+    /// (not known to keyroost) names it, else "none"; `null` when the touch
+    /// setting couldn't be read.
+    pub hotp_on_touch: Option<&'static str>,
+}
+
+/// `keyroostctl trustkey --json info` — the key's firmware and own serial.
+#[derive(Serialize)]
+pub(crate) struct TrustKeyInfoJson {
+    /// The firmware version, e.g. "202.21.137"; `null` when the key didn't
+    /// say.
+    pub firmware: Option<String>,
+    /// The serial the key reports (not the USB serial keyroost knows it
+    /// by); `null` when the key didn't say.
+    pub serial: Option<String>,
 }
 
 /// `keyroostctl otp --json list` — one Token2 OTP entry. Mirrors the human
@@ -1059,13 +1107,17 @@ mod tests {
             ("vendor", "string"),
             ("model", "string"),
             ("serial", "string"),
+            ("key_serial", "string|null"),
             ("kind", "string"),
             ("capabilities", "array"),
             ("capabilities_unverified", "array"),
             ("readers", "array"),
             ("hid_paths", "array"),
         ];
-        for name in [Some("work".to_string()), None] {
+        for (name, key_serial) in [
+            (Some("work".to_string()), Some("TKTEST42".to_string())),
+            (None, None),
+        ] {
             let r = ListRowJson {
                 number: 1,
                 device: "1".into(),
@@ -1074,6 +1126,7 @@ mod tests {
                 vendor: "V".into(),
                 model: "M".into(),
                 serial: "1".into(),
+                key_serial,
                 kind: "key",
                 capabilities: vec![],
                 capabilities_unverified: vec![],

@@ -14,7 +14,7 @@ pub mod render;
 
 pub use facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
-    PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
+    PartOutcome, PivFacts, ProgFacts, TrustKeyOtpFacts, UsbFacts, YubiKeyOtpFacts,
 };
 
 pub use collect::{

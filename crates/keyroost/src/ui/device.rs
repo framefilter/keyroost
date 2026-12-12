@@ -25,6 +25,8 @@ pub enum CapTab {
     Otp,
     /// The Feitian OTP applet.
     Ftotp,
+    /// The on-key OTP accounts of a TrustKey B210H.
+    Tkotp,
     /// The FIDO2 password vault. Offered beside Authenticator on keys that
     /// can hold one (`vault_pane::with_vault_tab`), not by
     /// [`DeviceView::tabs`], since that takes the key's getInfo.
@@ -41,6 +43,7 @@ pub fn tab_cap(t: CapTab) -> Option<Caps> {
         CapTab::Piv => Some(Caps::PIV),
         CapTab::Otp => Some(Caps::OTP),
         CapTab::Ftotp => Some(Caps::FEITIAN_OTP),
+        CapTab::Tkotp => Some(Caps::TRUSTKEY_OTP),
         CapTab::Vault => Some(Caps::FIDO2),
     }
 }
@@ -92,6 +95,9 @@ impl DeviceView for Device {
         }
         if self.caps.has(Caps::FEITIAN_OTP) {
             v.push(CapTab::Ftotp);
+        }
+        if self.caps.has(Caps::TRUSTKEY_OTP) {
+            v.push(CapTab::Tkotp);
         }
         v
     }
@@ -269,6 +275,7 @@ mod tests {
                 ..Naming::default()
             },
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -305,6 +312,22 @@ mod tests {
         // The tab stands for that capability (`Caps` has no `Debug`).
         assert!(tab_cap(CapTab::Ftotp).is_some_and(|c| d.caps.has(c)));
         assert!(!d.tab_unverified(CapTab::Ftotp));
+    }
+
+    /// A TrustKey B210H gets its TrustKey OTP tab, after the Feitian one's
+    /// place; a key without the capability doesn't.
+    #[test]
+    fn a_key_with_trustkey_otp_gets_its_tab() {
+        let mut d = dev(false, false, KeyLabel::default());
+        assert!(!d.tabs().contains(&CapTab::Tkotp));
+        d.caps.insert(Caps::TRUSTKEY_OTP);
+        assert_eq!(d.tabs(), vec![CapTab::Overview, CapTab::Tkotp]);
+        assert!(tab_cap(CapTab::Tkotp).is_some_and(|c| d.caps.has(c)));
+        d.caps.insert(Caps::FEITIAN_OTP);
+        assert_eq!(
+            d.tabs(),
+            vec![CapTab::Overview, CapTab::Ftotp, CapTab::Tkotp]
+        );
     }
 
     /// A key whose FIDO protocol isn't known shows "FIDO2?" like an

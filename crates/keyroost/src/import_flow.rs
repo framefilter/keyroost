@@ -23,6 +23,7 @@ use keyroost_import::{Format, ImportFile, OtpKind};
 use keyroost_transport::import::molto_existing;
 
 use crate::otp_pane::{otp_target_for, OtpTransportSel};
+use crate::tkotp_pane::TkPinSource;
 use crate::ui::device::{CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
@@ -55,6 +56,8 @@ pub enum StoreKind {
     Token2Otp,
     /// The OTP applet on Feitian keys (default slot).
     FeitianOtp,
+    /// The on-key OTP accounts of a TrustKey B210H.
+    TrustKeyOtp,
 }
 
 /// One destination in the dialog: a connected key plus one of its stores.
@@ -116,8 +119,9 @@ pub struct FileNotice {
 }
 
 /// Every capable store of every connected key, in device-list order; per key
-/// Molto2, then OATH, then Token2 OTP, then Feitian OTP. From `Caps::TOTP`,
-/// `Caps::OATH`, `Caps::OTP`, `Caps::FEITIAN_OTP`. (`Caps::PROG`, the
+/// Molto2, then OATH, then Token2 OTP, then Feitian OTP, then TrustKey OTP.
+/// From `Caps::TOTP`, `Caps::OATH`, `Caps::OTP`, `Caps::FEITIAN_OTP`,
+/// `Caps::TRUSTKEY_OTP`. (`Caps::PROG`, the
 /// single-profile token, isn't a destination: it holds one code, programmed
 /// by hand.)
 pub fn destinations(devices: &[Device]) -> Vec<DestKey> {
@@ -128,6 +132,7 @@ pub fn destinations(devices: &[Device]) -> Vec<DestKey> {
             (Caps::OATH, StoreKind::Oath),
             (Caps::OTP, StoreKind::Token2Otp),
             (Caps::FEITIAN_OTP, StoreKind::FeitianOtp),
+            (Caps::TRUSTKEY_OTP, StoreKind::TrustKeyOtp),
         ] {
             if d.caps.has(cap) {
                 out.push(DestKey {
@@ -251,6 +256,7 @@ pub fn store_of(kind: StoreKind, vendor: &str, seen: OathSeen) -> Store {
         }
         StoreKind::Token2Otp => Store::Token2Otp,
         StoreKind::FeitianOtp => Store::FeitianOtp,
+        StoreKind::TrustKeyOtp => Store::TrustKeyOtp,
     }
 }
 
@@ -288,13 +294,14 @@ pub fn entry_line(item: &keyroost_import::ImportItem) -> (String, bool) {
 }
 
 /// `<display name> — Authenticator (OATH)` / `— OTP storage` / `— Molto2
-/// slots` / `— Feitian OTP`.
+/// slots` / `— Feitian OTP` / `— TrustKey OTP`.
 pub fn dest_label(device_name: &str, store: StoreKind) -> String {
     let what = match store {
         StoreKind::Oath => "Authenticator (OATH)",
         StoreKind::Token2Otp => "OTP storage",
         StoreKind::Molto2 => "Molto2 slots",
         StoreKind::FeitianOtp => "Feitian OTP",
+        StoreKind::TrustKeyOtp => "TrustKey OTP",
     };
     format!("{device_name} \u{2014} {what}")
 }
@@ -379,7 +386,7 @@ pub enum ImportBlock {
     Reading,
     /// The preview couldn't read the key.
     KeyNotRead,
-    /// The OATH password / OTP PIN is needed.
+    /// The OATH password / OTP PIN / FIDO2 PIN (TrustKey) is needed.
     Locked(StoreKind),
     /// The chosen Molto2's session isn't open yet (choosing it selects it,
     /// which opens the session).
@@ -477,6 +484,10 @@ impl ImportBlock {
             Self::KeyNotRead => "keyroost couldn't read this key. Check that it's connected, \
                  then click Try again."
                 .to_owned(),
+            Self::Locked(StoreKind::TrustKeyOtp) => {
+                "This key's codes are protected by a PIN. Enter its FIDO2 PIN and click Unlock."
+                    .to_owned()
+            }
             Self::Locked(StoreKind::Token2Otp) => {
                 "This key's codes are protected by a PIN. Enter its OTP PIN and click Unlock."
                     .to_owned()
@@ -938,6 +949,7 @@ impl App {
                 CapTab::Oath => Some(StoreKind::Oath),
                 CapTab::Otp => Some(StoreKind::Token2Otp),
                 CapTab::Ftotp => Some(StoreKind::FeitianOtp),
+                CapTab::Tkotp => Some(StoreKind::TrustKeyOtp),
                 _ => None,
             }
         };
@@ -986,6 +998,33 @@ impl App {
         None
     }
 
+    /// The FIDO2 PIN to send to a TrustKey `dest`, and where it came from:
+    /// typed in the dialog, else the one its TrustKey OTP tab holds, else
+    /// the FIDO2 tab's session PIN (both only for the selected key, which
+    /// is the one those tabs belong to).
+    pub(crate) fn import_tkotp_pin(
+        &self,
+        d: &ImportDialog,
+        dest: &DestKey,
+    ) -> Option<(zeroize::Zeroizing<String>, TkPinSource)> {
+        if !d.dest_secret.is_empty() {
+            return Some((
+                zeroize::Zeroizing::new(d.dest_secret.clone()),
+                TkPinSource::Typed,
+            ));
+        }
+        if self.selected_device.as_ref() != Some(&dest.device) {
+            return None;
+        }
+        if let Some(pin) = self.tkotp.pin.clone() {
+            return Some((pin, TkPinSource::Tab));
+        }
+        self.fido_session()
+            .and_then(|s| s.unlock.pin())
+            .filter(|pin| !pin.is_empty())
+            .map(|pin| (pin.clone(), TkPinSource::Fido))
+    }
+
     /// The OTP endpoint of `dev`: the pane's transport choice when it is the
     /// selected key, else Auto.
     fn import_otp_target(&self, dev: &Device) -> Result<crate::otp_pane::OtpTarget, String> {
@@ -1013,6 +1052,7 @@ impl App {
         };
         let oath_pw = self.import_oath_password(d, &dest);
         let otp_pin = self.import_otp_pin(d, &dest);
+        let tk_pin = self.import_tkotp_pin(d, &dest);
         let job: Box<dyn FnOnce() -> Preview + Send> = match dest.store {
             StoreKind::Molto2 => return,
             StoreKind::Oath => {
@@ -1097,6 +1137,51 @@ impl App {
                         Err(e) => Preview::Failed(e.to_string()),
                     }
                 })
+            }
+            StoreKind::TrustKeyOtp => {
+                // The key lists nothing without the PIN: asked for in the
+                // dialog when no tab holds it.
+                let Some((pin, source)) = tk_pin else {
+                    self.import_set_preview(id, &dest, Preview::Locked);
+                    return;
+                };
+                let Some(path) = dev.hid_path.clone() else {
+                    self.import_set_preview(
+                        id,
+                        &dest,
+                        Preview::Failed(crate::tkotp_pane::NO_HID.into()),
+                    );
+                    return;
+                };
+                let on = dest.device.clone();
+                let queued = self.spawn_job_on(Some(&on), "Reading the key\u{2026}", move || {
+                    let read = (|| {
+                        let mut s = keyroost_transport::TrustKeySession::open(&path)?;
+                        s.unlock(&pin)?;
+                        keyroost_transport::import::read_trustkey_existing(&mut s)
+                    })();
+                    drop(pin);
+                    Box::new(move |app: &mut App| {
+                        let preview = match read {
+                            Ok((ex, _)) => Preview::Read(ex, OathSeen::default()),
+                            Err(e) if crate::tkotp_pane::drops_pin(&e) => {
+                                // A tab's PIN is dropped there, as that tab
+                                // would; a typed one only from the field.
+                                app.tkotp_import_refused(source, &dest.device, &e);
+                                Preview::Refused(crate::tkotp_pane::error_text(&e))
+                            }
+                            Err(e) => Preview::Failed(crate::tkotp_pane::error_text(&e)),
+                        };
+                        app.import_set_preview(id, &dest, preview)
+                    })
+                });
+                if let Some(d) = self.import_flow.dialog.as_mut() {
+                    if queued {
+                        d.preview_wanted = false;
+                        d.reading = true;
+                    }
+                }
+                return;
             }
         };
         let on = dest.device.clone();
@@ -1269,6 +1354,7 @@ impl App {
         let timeout = d.molto_timeout.to_proto();
         let oath_pw = self.import_oath_password(d, &dest);
         let otp_pin = self.import_otp_pin(d, &dest);
+        let tk_pin = self.import_tkotp_pin(d, &dest);
         let progress = Arc::new(Mutex::new((0usize, shown.writes().count())));
         let counter = progress.clone();
         let on_progress = move |done: usize, total: usize, _row: &PlanRow| {
@@ -1479,6 +1565,75 @@ impl App {
                     Box::new(move |app: &mut App| app.import_finish(id, &dest, added))
                 })
             }
+            StoreKind::TrustKeyOtp => {
+                let Some((pin, source)) = tk_pin else {
+                    // The PIN went (a tab locked) since the preview: ask
+                    // for it again.
+                    if let Some(d) = self.import_flow.dialog.as_mut() {
+                        d.existing = None;
+                        d.dest_locked = true;
+                    }
+                    return;
+                };
+                let Some(path) = dev.hid_path.clone() else {
+                    self.import_add_refused(crate::tkotp_pane::NO_HID);
+                    return;
+                };
+                self.spawn_job_on(Some(&on), label, move || {
+                    let mut on_progress = on_progress;
+                    // The key's refusal of the PIN or of keyroost's signed
+                    // request, for the tab to drop its PIN.
+                    let mut refused: Option<keyroost_transport::TrustKeyError> = None;
+                    let added = (|| {
+                        let mut s = match keyroost_transport::TrustKeySession::open(&path) {
+                            Ok(s) => s,
+                            Err(e) => return Added::Failed(crate::tkotp_pane::error_text(&e)),
+                        };
+                        if let Err(e) = s.unlock(&pin) {
+                            let text = crate::tkotp_pane::error_text(&e);
+                            if crate::tkotp_pane::drops_pin(&e) {
+                                refused = Some(e);
+                                return Added::Refused(text);
+                            }
+                            return Added::Failed(text);
+                        }
+                        let (ex, listing) =
+                            match keyroost_transport::import::read_trustkey_existing(&mut s) {
+                                Ok(read) => read,
+                                Err(e) => {
+                                    let text = crate::tkotp_pane::error_text(&e);
+                                    if crate::tkotp_pane::drops_pin(&e) {
+                                        refused = Some(e);
+                                        return Added::Refused(text);
+                                    }
+                                    return Added::Failed(text);
+                                }
+                            };
+                        let mut again = plan_for(&file, Store::TrustKeyOtp, 0, ex.clone(), replace);
+                        again.set_touch(|r| touch_all || touch.contains(&r.index));
+                        if !again.same_rows(&shown) {
+                            return Added::Changed(ex, OathSeen::default());
+                        }
+                        let mut w =
+                            keyroost_transport::import::TrustKeyImportStore::new(&mut s, &listing);
+                        let report =
+                            keyroost_import::run::run(&file, &again, &mut w, &mut on_progress);
+                        if w.auth_rejected() {
+                            refused = Some(keyroost_transport::TrustKeyError::AuthRejected);
+                        }
+                        let line = report.summary(&again);
+                        Added::Done(report, line)
+                    })();
+                    drop(file);
+                    drop(pin);
+                    Box::new(move |app: &mut App| {
+                        if let Some(e) = &refused {
+                            app.tkotp_import_refused(source, &dest.device, e);
+                        }
+                        app.import_finish(id, &dest, added)
+                    })
+                })
+            }
         };
         if let Some(d) = self.import_flow.dialog.as_mut() {
             if queued {
@@ -1511,6 +1666,7 @@ impl App {
                     StoreKind::Oath => self.load_oath_creds(),
                     StoreKind::Token2Otp => self.load_otp_entries(),
                     StoreKind::FeitianOtp => self.load_ftotp_accounts(),
+                    StoreKind::TrustKeyOtp => self.load_tkotp_accounts(),
                     StoreKind::Molto2 => {}
                 }
             }
@@ -1783,6 +1939,13 @@ impl App {
                                  account",
                             );
                         }
+                        // Nor a TrustKey key, in the captured add command.
+                        Some(StoreKind::TrustKeyOtp) => {
+                            ui.checkbox(
+                                &mut d.replace,
+                                "Replace codes already on the key that have the same name",
+                            );
+                        }
                         Some(StoreKind::Oath | StoreKind::Token2Otp) => {
                             ui.checkbox(
                                 &mut d.replace,
@@ -1833,6 +1996,7 @@ impl App {
                     if d.dest_locked {
                         let what = match d.dest.as_ref().map(|k| k.store) {
                             Some(StoreKind::Token2Otp) => "OTP PIN:",
+                            Some(StoreKind::TrustKeyOtp) => "FIDO2 PIN:",
                             _ => "OATH password:",
                         };
                         ui.add_space(6.0);
@@ -2147,6 +2311,7 @@ mod tests {
             former_serial: None,
             naming: Default::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -2256,6 +2421,7 @@ mod tests {
             dev("fido-only", &[Caps::FIDO2, Caps::PIV]),
             dev("prog", &[Caps::PROG]),
             dev("feitian", &[Caps::FIDO2, Caps::PGP, Caps::FEITIAN_OTP]),
+            dev("trustkey", &[Caps::FIDO2, Caps::TRUSTKEY_OTP]),
         ];
         assert_eq!(
             destinations(&devices),
@@ -2264,7 +2430,16 @@ mod tests {
                 dk("both", StoreKind::Token2Otp),
                 dk("molto", StoreKind::Molto2),
                 dk("feitian", StoreKind::FeitianOtp),
+                dk("trustkey", StoreKind::TrustKeyOtp),
             ]
+        );
+        assert_eq!(
+            dest_label("B210H", StoreKind::TrustKeyOtp),
+            "B210H \u{2014} TrustKey OTP"
+        );
+        assert_eq!(
+            store_of(StoreKind::TrustKeyOtp, "TrustKey", OathSeen::default()),
+            Store::TrustKeyOtp
         );
         assert_eq!(
             dest_label("ePass", StoreKind::FeitianOtp),
@@ -2286,6 +2461,55 @@ mod tests {
             dest_label("Molto2", StoreKind::Molto2),
             "Molto2 \u{2014} Molto2 slots"
         );
+    }
+
+    /// A TrustKey destination unlocks in the dialog as a Token2 one does.
+    /// The PIN comes from the dialog's field first, then the TrustKey OTP
+    /// tab's held PIN, then the FIDO2 tab's session PIN, the tabs' only for
+    /// the key they belong to (the selected one).
+    #[test]
+    fn a_trustkey_destination_takes_the_typed_then_the_tabs_pin() {
+        assert_eq!(
+            ImportBlock::Locked(StoreKind::TrustKeyOtp).message(),
+            "This key's codes are protected by a PIN. Enter its FIDO2 PIN and click Unlock."
+        );
+        let mut app = App::default();
+        let key = dk("trustkey", StoreKind::TrustKeyOtp);
+        let mut d = ImportDialog::default();
+        let got = |app: &App, d: &ImportDialog| {
+            app.import_tkotp_pin(d, &key)
+                .map(|(p, s)| (p.as_str().to_owned(), s))
+        };
+        assert_eq!(got(&app, &d), None);
+
+        // The FIDO2 tab's PIN, for the selected key only.
+        app.security_keys.session = Some(crate::UnlockedSession {
+            token: keyroost_ctap::client_pin::PinUvAuthToken {
+                protocol: 2,
+                token: vec![7; 32],
+            },
+            metadata: keyroost_ctap::cred_mgmt::CredsMetadata {
+                existing_count: 0,
+                max_remaining: 0,
+            },
+            rps: Arc::new(Vec::new()),
+            fingerprints: None,
+            unlock: crate::SessionUnlock::Pin(zeroize::Zeroizing::new("fido".into())),
+        });
+        app.security_keys.session_device = Some(key.device.clone());
+        assert_eq!(got(&app, &d), None, "another key is selected");
+        app.selected_device = Some(key.device.clone());
+        assert_eq!(got(&app, &d), Some(("fido".into(), TkPinSource::Fido)));
+
+        // The TrustKey tab's held PIN before it.
+        app.tkotp.pin = Some(zeroize::Zeroizing::new("tab".into()));
+        assert_eq!(got(&app, &d), Some(("tab".into(), TkPinSource::Tab)));
+
+        // A typed PIN first, for any TrustKey key, selected or not.
+        d.dest_secret = "typed".into();
+        assert_eq!(got(&app, &d), Some(("typed".into(), TkPinSource::Typed)));
+        app.selected_device = None;
+        assert_eq!(got(&app, &d), Some(("typed".into(), TkPinSource::Typed)));
     }
 
     #[test]

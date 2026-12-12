@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
-    PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
+    PartOutcome, PivFacts, ProgFacts, TrustKeyOtpFacts, UsbFacts, YubiKeyOtpFacts,
 };
 use super::redact::{
     redact_device_text, sanitize_text, serial_agreement, shorten_serial, KnownSerials,
@@ -332,6 +332,22 @@ fn feitian_rows(f: &FeitianOtpFacts) -> Rows {
     r
 }
 
+fn trustkey_rows(f: &TrustKeyOtpFacts) -> Rows {
+    let mut r = Rows::default();
+    r.add("Firmware", read_or_reason(&f.firmware, str::to_owned));
+    r.add("Serial", read_or_reason(&f.serial, shorten_serial));
+    r
+}
+
+/// A read's value through `show`, or `(unavailable: <why>)` as a failed
+/// part says it.
+fn read_or_reason(read: &Result<String, String>, show: impl Fn(&str) -> String) -> String {
+    match read {
+        Ok(v) => show(v),
+        Err(why) => format!("(unavailable: {why})"),
+    }
+}
+
 fn canokey_rows(f: &CanoKeyFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Firmware", or_unavailable(f.firmware.clone()));
@@ -457,6 +473,13 @@ pub fn render_key(f: &KeyFacts) -> String {
         "Feitian OTP",
         f.feitian_otp.as_ref(),
         feitian_rows,
+    );
+    push_part(
+        &mut out,
+        k,
+        "TrustKey OTP",
+        f.trustkey_otp.as_ref(),
+        trustkey_rows,
     );
     push_part(&mut out, k, "CanoKey", f.canokey.as_ref(), canokey_rows);
     push_part(
@@ -911,6 +934,40 @@ mod tests {
             row(&render_key(&f), "ATR"),
             Some("(unavailable: card removed)")
         );
+    }
+
+    #[test]
+    fn trustkey_block_shows_firmware_and_a_shortened_serial() {
+        let mut f = base();
+        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts {
+            firmware: Ok("202.21.137".into()),
+            serial: Ok("TKTEST000000000042".into()),
+        }));
+        let text = render_key(&f);
+        assert_eq!(
+            block(&text, "TrustKey OTP"),
+            ["Firmware: 202.21.137", "Serial:   18 chars, ends …0042"]
+        );
+        assert!(!text.contains("TKTEST000000000042"), "{text}");
+
+        // A read that failed says why on its row, with a serial in the
+        // reason hidden as everywhere else.
+        f.known.add("TKTEST000000000042");
+        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts {
+            firmware: Err("CTAP status 0x01 (invalid command)".into()),
+            serial: Err("no answer from TKTEST000000000042".into()),
+        }));
+        let text = render_key(&f);
+        assert_eq!(
+            block(&text, "TrustKey OTP")[0],
+            "Firmware: (unavailable: CTAP status 0x01 (invalid command))"
+        );
+        let serial = block(&text, "TrustKey OTP")[1];
+        assert!(
+            serial.starts_with("Serial:   (unavailable: no answer from "),
+            "{serial}"
+        );
+        assert!(!text.contains("TKTEST000000000042"), "{text}");
     }
 
     #[test]
