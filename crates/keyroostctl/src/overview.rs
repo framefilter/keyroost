@@ -106,7 +106,8 @@ pub fn overview_lines(rows: &[(usize, &Device)]) -> Vec<String> {
 }
 
 /// One line per correlated physical device for the `list` diagnostic summary:
-/// its `list` number · kind · vendor model · badges · the reader/HID it paired.
+/// its `list` number · kind · vendor model · badges · the reader/HID it paired
+/// · the key's own serial, when it reports one apart from its row's.
 pub fn correlated_lines(rows: &[(usize, &Device)]) -> Vec<String> {
     if rows.is_empty() {
         return vec!["  (no devices)".to_string()];
@@ -135,14 +136,23 @@ pub fn correlated_lines(rows: &[(usize, &Device)]) -> Vec<String> {
                 Some(keyroost_resolve::NameSource::Key) if d.name.is_some() => " (name on the key)",
                 _ => "",
             };
+            // The serial the key itself reports, when it is another string
+            // than the one keyroost knows it by (a TrustKey B210H's): shown
+            // only, beside the row.
+            let key_serial = d
+                .key_serial
+                .as_deref()
+                .map(|k| format!("  key serial {}", sanitize_terminal(k)))
+                .unwrap_or_default();
             format!(
-                "  {n:>2}) {:5}  {} {}{}  {}  {}",
+                "  {n:>2}) {:5}  {} {}{}  {}  {}{}",
                 kind,
                 sanitize_terminal(&d.vendor),
                 label(d),
                 stored,
                 badge_line(d),
-                pairing
+                pairing,
+                key_serial
             )
         })
         .collect()
@@ -352,6 +362,33 @@ mod tests {
         let lines = overview_lines(&numbered(devs));
         assert!(lines[0].contains("FIDO2 · OTP"));
         assert!(!lines[0].contains("OTP?"));
+    }
+
+    /// A B210H's own serial is shown beside its row, never in place of the
+    /// USB serial keyroost knows it by; a row without one shows nothing.
+    #[test]
+    fn correlated_line_shows_a_key_serial_when_there_is_one() {
+        let mut d = dev(
+            "TrustKey",
+            "B210H",
+            None,
+            "USB0001",
+            "USB · FIDO HID",
+            caps_of(&[Caps::FIDO2, Caps::TRUSTKEY_OTP]),
+            DeviceKind::Key,
+        );
+        d.hid_path = Some("/dev/hidraw3".into());
+        let devs = std::slice::from_ref(&d);
+        let line = &correlated_lines(&numbered(devs))[0];
+        assert!(!line.contains("key serial"), "{line}");
+        d.key_serial = Some("TKTEST\x1b[2J42".into());
+        let devs = std::slice::from_ref(&d);
+        let line = &correlated_lines(&numbered(devs))[0];
+        assert!(
+            line.ends_with("/dev/hidraw3  key serial TKTEST [2J42"),
+            "{line}"
+        );
+        assert!(!line.chars().any(|c| c.is_control()), "{line:?}");
     }
 
     #[test]

@@ -20736,6 +20736,32 @@ const MOLTO_SLOT_ROW_H: f32 = 30.0;
 /// page scrolls instead.
 const MOLTO_SLOT_MIN_ROWS: f32 = 6.0;
 
+/// The key header's details line: vendor, the serial the key is known by,
+/// transport, firmware, the key's own serial when it reports one apart
+/// from that (a TrustKey B210H's; shown only, never the key's identity),
+/// and where its name lives.
+fn hero_meta(dev: &Device) -> String {
+    let serial = if dev.serial.is_empty() {
+        "\u{2014}".to_string()
+    } else {
+        keyroost_resolve::serial_for_display(&dev.serial).into_owned()
+    };
+    let mut meta = format!(
+        "{} \u{00B7} #{} \u{00B7} {}",
+        dev.vendor, serial, dev.transport
+    );
+    if !dev.firmware.is_empty() {
+        meta.push_str(&format!(" \u{00B7} fw {}", dev.firmware));
+    }
+    if let Some(key_serial) = &dev.key_serial {
+        meta.push_str(&format!(" \u{00B7} key serial {key_serial}"));
+    }
+    if dev.naming.source == Some(keyroost_resolve::NameSource::Key) {
+        meta.push_str(" \u{00B7} name on key");
+    }
+    meta
+}
+
 /// Whether a key's header is compact this frame: one line (a smaller tile,
 /// the name, its "?" and naming link, "Connected"), the details line moved
 /// into the name's hover text. Decided from the central area's `height` in
@@ -20752,6 +20778,19 @@ fn header_compact(height: f32, was_compact: bool) -> bool {
 #[cfg(test)]
 mod header_compact_tests {
     use super::*;
+
+    /// A B210H's own serial is shown in the details line beside the serial
+    /// it is known by, never in its place; a key without one shows none.
+    #[test]
+    fn the_details_line_shows_a_key_serial_beside_the_serial() {
+        let mut dev = crate::tests::test_key("k", "USB0001", None);
+        assert_eq!(hero_meta(&dev), "Yubico \u{00B7} #USB0001 \u{00B7} USB");
+        dev.key_serial = Some("TKTEST42".into());
+        assert_eq!(
+            hero_meta(&dev),
+            "Yubico \u{00B7} #USB0001 \u{00B7} USB \u{00B7} key serial TKTEST42"
+        );
+    }
 
     #[test]
     fn short_windows_get_the_compact_header() {
@@ -22731,21 +22770,7 @@ impl App {
         let offer = device::write_back_offer(dev, self.write_back_dismissed.contains(&dev.id))
             .filter(|_| self.rename_target.is_none())
             .map(str::to_owned);
-        let serial = if dev.serial.is_empty() {
-            "\u{2014}".to_string()
-        } else {
-            keyroost_resolve::serial_for_display(&dev.serial).into_owned()
-        };
-        let mut meta = format!(
-            "{} \u{00B7} #{} \u{00B7} {}",
-            dev.vendor, serial, dev.transport
-        );
-        if !dev.firmware.is_empty() {
-            meta.push_str(&format!(" \u{00B7} fw {}", dev.firmware));
-        }
-        if dev.naming.source == Some(keyroost_resolve::NameSource::Key) {
-            meta.push_str(" \u{00B7} name on key");
-        }
+        let meta = hero_meta(dev);
         // A short window gets the one-line header: a smaller tile, and the
         // details line on the name's hover instead of under it.
         let compact = self.header_compact;

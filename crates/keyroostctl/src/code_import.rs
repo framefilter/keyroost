@@ -652,7 +652,7 @@ pub(crate) fn run_trustkey_import(
         replace,
         touch: TouchPick::new(false, &[]),
     };
-    let dev = crate::target::select(Need::TrustKeyOtp, None, path)?;
+    let dev = crate::trustkey_cmd::select(path)?;
     let pin = pair.second.read(&mut sec)?.text()?;
     crate::prompt::reverify_if_asked(&dev, sec.prompted())?;
     let open = || crate::trustkey_cmd::open_unlocked(&dev, &pin);

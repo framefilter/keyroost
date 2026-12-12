@@ -77,13 +77,21 @@ fn pin_itself_refused(e: &TrustKeyError) -> bool {
     )
 }
 
+/// Said after the error when the key refuses keyroost's signed request:
+/// the CLI's request for `--debug` output, naming the command to run.
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is not confirmed on \
+                                  a key yet; please run `keyroostctl --debug trustkey list` and \
+                                  share its output.";
+
 /// A TrustKey error in the app's words: as the session says it, except
-/// where it names a CLI command the app has a tab for.
+/// where it names a CLI command the app has a tab for, and a refused
+/// signature, which is followed by the request for `--debug` output.
 pub(crate) fn error_text(e: &TrustKeyError) -> String {
     match e {
         TrustKeyError::NoPin => {
             "this key has no FIDO2 PIN; TrustKey OTP needs one (set it on the FIDO2 tab)".to_owned()
         }
+        TrustKeyError::AuthRejected => format!("{e}\n{AUTH_REJECTED_HINT}"),
         other => other.to_string(),
     }
 }
@@ -328,6 +336,19 @@ pub struct TkHidHotpDialog {
 }
 
 impl TkHidHotpDialog {
+    /// The form as it opens: on the account HOTP-on-touch names when that
+    /// is one of its [`choices`](Self::choices), else on "(none)", so the
+    /// list never shows "(none)" while a slot it doesn't offer is held
+    /// (Save then clears the setting, as the list says).
+    pub(crate) fn opened(rows: &[TkotpRow], touch: Option<TouchAssignments>) -> Self {
+        let stored = touch.and_then(|t| t.short_touch);
+        let offered = Self::choices(rows).iter().any(|(s, _)| *s == stored);
+        TkHidHotpDialog {
+            open: true,
+            slot: stored.filter(|_| offered),
+        }
+    }
+
     /// What the "Short touch types" list offers: "(none)", then each HOTP
     /// account by slot, as TrustKey Manager offers Configure Touch on HOTP
     /// accounts only.
@@ -382,6 +403,18 @@ impl TkotpState {
         }
         let set = self.touch.is_some_and(|t| t.short_touch.is_some());
         (!set && !self.rows.iter().any(|r| r.hotp)).then(|| "Add an HOTP account first.".to_owned())
+    }
+
+    /// The line under the delete question for the account in `slot`: it
+    /// says when that account is on HOTP-on-touch. Nothing is cleared with
+    /// it: what the key does with that setting when its account goes is not
+    /// known yet.
+    pub(crate) fn delete_note(&self, slot: u8) -> &'static str {
+        if self.touch.is_some_and(|t| t.short_touch == Some(slot)) {
+            "It is on HOTP-on-touch. This cannot be undone."
+        } else {
+            "This cannot be undone."
+        }
     }
 
     /// Whether any row shows a code.
@@ -1245,10 +1278,7 @@ impl App {
             _ => {}
         }
         if open_hidhotp {
-            self.tkotp.hidhotp = TkHidHotpDialog {
-                open: true,
-                slot: self.tkotp.touch.and_then(|t| t.short_touch),
-            };
+            self.tkotp.hidhotp = TkHidHotpDialog::opened(&self.tkotp.rows, self.tkotp.touch);
         }
         if lock {
             self.lock_tkotp();
@@ -1693,7 +1723,7 @@ impl App {
             ui.colored_label(p.err, format!("Delete OTP account \"{label}\"?"));
             ui.add_space(4.0);
             ui.label(
-                egui::RichText::new("This cannot be undone.")
+                egui::RichText::new(self.tkotp.delete_note(slot))
                     .font(theme::f_reg(11.5))
                     .color(p.txt3),
             );
@@ -2137,9 +2167,67 @@ mod tests {
             "this key has no FIDO2 PIN; TrustKey OTP needs one (set it on the FIDO2 tab)"
         );
         assert_eq!(
-            error_text(&TrustKeyError::AuthRejected),
-            TrustKeyError::AuthRejected.to_string()
+            error_text(&TrustKeyError::Locked),
+            TrustKeyError::Locked.to_string()
         );
+    }
+
+    /// A refused signature asks for the CLI's `--debug` output, as the CLI
+    /// does, naming the command to run.
+    #[test]
+    fn auth_rejected_asks_for_the_debug_output() {
+        let text = error_text(&TrustKeyError::AuthRejected);
+        assert_eq!(
+            text,
+            format!("{}\n{AUTH_REJECTED_HINT}", TrustKeyError::AuthRejected)
+        );
+        assert!(text.contains("CTAP2_ERR_PIN_AUTH_INVALID"), "{text}");
+        assert!(
+            text.contains("run `keyroostctl --debug trustkey list` and share its output"),
+            "{text}"
+        );
+    }
+
+    /// The delete question says when the account is on HOTP-on-touch, and
+    /// only then; an unread touch setting says nothing.
+    #[test]
+    fn delete_note_names_hotp_on_touch() {
+        let mut state = TkotpState::default();
+        assert_eq!(state.delete_note(2), "This cannot be undone.");
+        state.touch = Some(TouchAssignments {
+            short_touch: Some(2),
+            key6_unknown: None,
+        });
+        assert_eq!(
+            state.delete_note(2),
+            "It is on HOTP-on-touch. This cannot be undone."
+        );
+        assert_eq!(state.delete_note(3), "This cannot be undone.");
+    }
+
+    /// The HID-HOTP form opens on the stored account only when the list
+    /// offers it; a stored slot that isn't an HOTP row (or isn't listed)
+    /// opens on "(none)", so Save does what the list shows.
+    #[test]
+    fn the_hidhotp_form_opens_on_an_offered_slot_only() {
+        let rows = vec![
+            row(0, "Mail:me", OtpKind::Totp),
+            row(1, "Bank:me", OtpKind::Hotp),
+        ];
+        let touch = |slot: Option<u8>| {
+            Some(TouchAssignments {
+                short_touch: slot,
+                key6_unknown: None,
+            })
+        };
+        let opened = TkHidHotpDialog::opened(&rows, touch(Some(1)));
+        assert!(opened.open);
+        assert_eq!(opened.slot, Some(1));
+        for stale in [touch(Some(0)), touch(Some(7)), touch(None), None] {
+            let d = TkHidHotpDialog::opened(&rows, stale);
+            assert!(d.open);
+            assert_eq!(d.slot, None, "{stale:?}");
+        }
     }
 
     /// With no key selected nothing is opened: the pane shows why.

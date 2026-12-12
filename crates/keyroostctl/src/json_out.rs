@@ -53,7 +53,12 @@ pub(crate) struct ListRowJson {
     pub name_source: Option<&'static str>,
     pub vendor: String,
     pub model: String,
+    /// The serial keyroost knows the key by (its identity).
     pub serial: String,
+    /// The serial the key itself reports, where that is another string
+    /// than `serial` (a TrustKey B210H's): shown only, never the key's
+    /// identity. `null` when the key has none apart or it wasn't read.
+    pub key_serial: Option<String>,
     pub kind: &'static str,
     pub capabilities: Vec<&'static str>,
     pub capabilities_unverified: Vec<&'static str>,
@@ -1102,13 +1107,17 @@ mod tests {
             ("vendor", "string"),
             ("model", "string"),
             ("serial", "string"),
+            ("key_serial", "string|null"),
             ("kind", "string"),
             ("capabilities", "array"),
             ("capabilities_unverified", "array"),
             ("readers", "array"),
             ("hid_paths", "array"),
         ];
-        for name in [Some("work".to_string()), None] {
+        for (name, key_serial) in [
+            (Some("work".to_string()), Some("TKTEST42".to_string())),
+            (None, None),
+        ] {
             let r = ListRowJson {
                 number: 1,
                 device: "1".into(),
@@ -1117,6 +1126,7 @@ mod tests {
                 vendor: "V".into(),
                 model: "M".into(),
                 serial: "1".into(),
+                key_serial,
                 kind: "key",
                 capabilities: vec![],
                 capabilities_unverified: vec![],

@@ -176,8 +176,9 @@ impl<T: CtapTransport> TrustKeySession<T> {
         Ok(())
     }
 
-    /// Use `token` as the session's PIN token (tests).
-    pub fn unlock_with_token(&mut self, token: PinUvAuthToken) {
+    /// Use `token` as the session's PIN token (this crate's tests).
+    #[cfg(test)]
+    pub(crate) fn unlock_with_token(&mut self, token: PinUvAuthToken) {
         self.token = Some(token);
     }
 

@@ -4831,6 +4831,7 @@ fn list_json_rows(
                 vendor: d.vendor.clone(),
                 model: d.model.clone(),
                 serial: d.serial.clone(),
+                key_serial: d.key_serial.clone(),
                 kind: match d.kind {
                     DeviceKind::Key => "key",
                     DeviceKind::Token => "token",
@@ -31329,12 +31330,16 @@ mod cli_tests {
             smart_card_unlisted: false,
             key_serial: None,
         };
-        let devs = [
-            mk(Some("yubi-test"), "2", Some("Y 00")),
-            mk(None, "1", None),
-        ];
+        let mut b210h = mk(None, "1", None);
+        b210h.key_serial = Some("TKTEST42".into());
+        let devs = [mk(Some("yubi-test"), "2", Some("Y 00")), b210h];
         let rows = list_json_rows(&devs, &overview::numbered(&devs));
         let v = serde_json::to_value(&rows).unwrap();
+        // A key's own serial sits beside the serial it is known by, never
+        // in its place; `null` on a row without one.
+        assert_eq!(v[0]["serial"], "1");
+        assert_eq!(v[0]["key_serial"], "TKTEST42");
+        assert!(v[1]["key_serial"].is_null());
         assert_eq!(v[1]["name_source"], "computer");
         assert!(v[0]["name_source"].is_null());
         assert_eq!(v[0]["number"], 1);

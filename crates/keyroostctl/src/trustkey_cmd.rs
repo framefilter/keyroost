@@ -16,7 +16,7 @@ use keyroost_import::entry::HashAlg;
 use keyroost_import::plan::{
     limits, trustkey_account, trustkey_checked_name, trustkey_name, trustkey_refusal, Skip, Store,
 };
-use keyroost_resolve::{Device, Need};
+use keyroost_resolve::{Caps, Device, Need};
 use keyroost_transport::{TrustKeyError, TrustKeyListing, TrustKeySession};
 use zeroize::Zeroizing;
 
@@ -392,21 +392,28 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             yes,
         } => {
             let label = trustkey_name(app, account);
-            let mut sec = Secrets::real();
-            let src = Source::from_flag(pin.as_ref());
-            sec.check(&FIDO_PIN, src)?;
-            let dev = select(path)?;
-            let asked = crate::prompt::confirm_then_read(
-                &dev,
-                *yes,
-                &format!("delete TrustKey OTP account {label:?}"),
-            )?;
-            let pin = sec.read(&FIDO_PIN, src)?;
-            crate::prompt::reverify_if_asked(&dev, asked || sec.prompted())?;
+            let action = format!("delete TrustKey OTP account {label:?}");
+            let (dev, pin) = select_with_pin_asking(path, pin.as_ref(), *yes, &action)?;
             let mut session = open_unlocked(&dev, &pin)?;
-            // A name the key doesn't hold is refused before anything is sent.
+            // The key is read before the question: a name it doesn't hold is
+            // refused without asking, and the question says when the account
+            // is on HOTP-on-touch. A touch setting that can't be read only
+            // leaves that out.
             let listing = session.list()?;
             let found = find_account(&listing, app, account, *slot)?;
+            let on_touch = session
+                .touch()
+                .ok()
+                .as_ref()
+                .is_some_and(|t| is_on_touch(found, t));
+            let key = key_label(&dev);
+            crate::prompt::confirm_statement(
+                &mut RealTerm,
+                *yes,
+                &delete_statement(&label, on_touch, &key),
+                &action,
+                &key,
+            )?;
             session.delete(found.slot)?;
             outln!("Deleted TrustKey OTP account {label:?}.");
         }
@@ -420,7 +427,8 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
                     yes,
                 },
         } => {
-            let (dev, pin) = select_with_pin_asking(path, pin.as_ref(), *yes)?;
+            let (dev, pin) =
+                select_with_pin_asking(path, pin.as_ref(), *yes, "change HOTP-on-touch")?;
             let mut session = open_unlocked(&dev, &pin)?;
             let listing = session.list()?;
             let target = button_target(&listing, app, account, *slot)?;
@@ -447,7 +455,8 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
         TrustKeyCmd::Button {
             cmd: TrustKeyButtonCmd::Clear { pin, yes },
         } => {
-            let (dev, pin) = select_with_pin_asking(path, pin.as_ref(), *yes)?;
+            let (dev, pin) =
+                select_with_pin_asking(path, pin.as_ref(), *yes, "change HOTP-on-touch")?;
             let mut session = open_unlocked(&dev, &pin)?;
             let touch = session.touch()?;
             let Some(old) = touch.short_touch else {
@@ -470,20 +479,51 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// The B210H the command is for: `--path`, `-d`, or the one plugged in.
-fn select(path: Option<&Path>) -> Result<Device, Box<dyn Error>> {
-    crate::target::select(Need::TrustKeyOtp, None, path)
+/// The B210H the command is for: `--path`, `-d`, or the one plugged in. A
+/// `--path` that isn't a B210H is refused here, before any secret is read
+/// ([`require_b210h`]).
+pub(crate) fn select(path: Option<&Path>) -> Result<Device, Box<dyn Error>> {
+    let dev = crate::target::select(Need::TrustKeyOtp, None, path)?;
+    require_b210h(&dev)?;
+    Ok(dev)
 }
 
 /// Open the key's FIDO HID interface. Nothing but getInfo is sent until it
 /// reports the B210H's AAGUID.
 pub(crate) fn open_on(dev: &Device) -> Result<TrustKeySession, Box<dyn Error>> {
+    open_with(dev, |path| Ok(TrustKeySession::open(path)?))
+}
+
+/// [`open_on`] with the opener given. A row without
+/// [`Caps::TRUSTKEY_OTP`] (USB 311F:4A2A) is refused before `open` is
+/// called: `--path` hands over the row it names, or a stand-in for a path
+/// the scan didn't find, without the USB-ID check `-d` makes, and the
+/// AAGUID alone isn't enough to send a TrustKey request.
+fn open_with<S>(
+    dev: &Device,
+    open: impl FnOnce(&Path) -> Result<S, Box<dyn Error>>,
+) -> Result<S, Box<dyn Error>> {
+    require_b210h(dev)?;
     let path = dev
         .hid_path
         .as_deref()
         .ok_or("internal error: a TrustKey OTP row with no USB HID path")?;
-    Ok(TrustKeySession::open(path)?)
+    open(path)
 }
+
+/// Refuse a row without [`Caps::TRUSTKEY_OTP`]: only a B210H by its USB
+/// IDs is sent a TrustKey request.
+fn require_b210h(dev: &Device) -> Result<(), &'static str> {
+    if dev.caps.has(Caps::TRUSTKEY_OTP) {
+        Ok(())
+    } else {
+        Err(NOT_A_B210H)
+    }
+}
+
+/// [`require_b210h`]'s refusal of a key that isn't a B210H by its USB IDs.
+const NOT_A_B210H: &str = "this key does not offer TrustKey OTP: it is not a TrustKey B210H \
+                           (USB 311F:4A2A); no TrustKey request was sent";
 
 /// [`open_on`], then a PIN token for `pin`.
 pub(crate) fn open_unlocked(dev: &Device, pin: &str) -> Result<TrustKeySession, Box<dyn Error>> {
@@ -510,17 +550,18 @@ fn select_with_pin(
 
 /// [`select_with_pin`] for a command that asks its question only after
 /// reading the key: a script with no terminal and no `--yes` is refused
-/// before the PIN is used.
+/// (named by `action`) before the PIN is used.
 fn select_with_pin_asking(
     path: Option<&Path>,
     pin: Option<&SecretSource>,
     yes: bool,
+    action: &str,
 ) -> Result<(Device, Zeroizing<String>), Box<dyn Error>> {
     let mut sec = Secrets::real();
     let src = Source::from_flag(pin);
     sec.check(&FIDO_PIN, src)?;
     let dev = select(path)?;
-    refuse_unaskable(&RealTerm, yes, "change HOTP-on-touch", &key_label(&dev))?;
+    refuse_unaskable(&RealTerm, yes, action, &key_label(&dev))?;
     let pin = sec.read(&FIDO_PIN, src)?;
     crate::prompt::reverify_if_asked(&dev, sec.prompted())?;
     Ok((dev, pin))
@@ -589,11 +630,27 @@ fn list_line(a: &Account, touch: &TouchAssignments) -> String {
     line
 }
 
+/// Whether `a` is the account the key types on a short touch.
+fn is_on_touch(a: &Account, touch: &TouchAssignments) -> bool {
+    touch.short_touch == Some(a.slot)
+}
+
+/// `trustkey delete`'s question, before " Continue? [y/N]": it says when the
+/// account is on HOTP-on-touch. Nothing is cleared with it: what the key
+/// does with that setting when its account goes is not known yet.
+fn delete_statement(label: &str, on_touch: bool, key: &str) -> String {
+    let mut s = format!("This deletes TrustKey OTP account {label:?} on {key}.");
+    if on_touch {
+        s.push_str(" It is on HOTP-on-touch.");
+    }
+    s
+}
+
 /// The JSON `hotp_on_touch` word for `a`: "short-touch" (the account the key
 /// types on a short touch), "unknown-setting" (Configure Touch's other
 /// assignment, which keyroost doesn't know), or "none".
 fn touch_word(a: &Account, touch: &TouchAssignments) -> &'static str {
-    if touch.short_touch == Some(a.slot) {
+    if is_on_touch(a, touch) {
         "short-touch"
     } else if touch.key6_unknown == Some(a.slot) {
         "unknown-setting"
@@ -865,6 +922,82 @@ mod tests {
             "HOTP-on-touch takes an HOTP account; \"GitHub:me\" is TOTP"
         );
         assert_eq!(button_target(&l, "", "HOTP Test", None).unwrap().slot, 1);
+    }
+
+    /// A row as `--path` hands it over: `caps` and an HID path.
+    fn path_row(caps: Caps, model: &str) -> Device {
+        Device {
+            id: "path:/dev/hidraw9".into(),
+            name: None,
+            vendor: String::new(),
+            model: model.into(),
+            serial: String::new(),
+            transport: String::new(),
+            firmware: String::new(),
+            caps,
+            unverified: Caps::default(),
+            kind: keyroost_resolve::DeviceKind::Key,
+            hid_path: Some(PathBuf::from("/dev/hidraw9")),
+            reader: None,
+            hid_serial: None,
+            former_serial: None,
+            naming: Default::default(),
+            smart_card_unlisted: false,
+            key_serial: None,
+        }
+    }
+
+    /// `--path` skips the USB-ID check `-d` makes: a detected key that isn't
+    /// a B210H (another PID, same AAGUID) and a path the scan didn't find
+    /// are both refused before the key is opened, so no 0xBE / 0xBF can be
+    /// sent to them.
+    #[test]
+    fn a_path_that_is_not_a_b210h_is_never_opened() {
+        let mut fido = Caps::default();
+        fido.insert(Caps::FIDO2);
+        for row in [
+            path_row(fido, "eFA500"),
+            path_row(Caps::default(), "key not detected"),
+        ] {
+            assert_eq!(require_b210h(&row), Err(NOT_A_B210H));
+            let r = open_with(&row, |_| -> Result<(), Box<dyn Error>> {
+                panic!("opened a key without TRUSTKEY_OTP")
+            });
+            assert_eq!(r.unwrap_err().to_string(), NOT_A_B210H);
+        }
+        let mut b210h = Caps::default();
+        b210h.insert(Caps::FIDO2);
+        b210h.insert(Caps::TRUSTKEY_OTP);
+        let row = path_row(b210h, "B210H");
+        assert_eq!(require_b210h(&row), Ok(()));
+        let opened = open_with(&row, |p| Ok(p.to_path_buf())).expect("opened");
+        assert_eq!(opened, PathBuf::from("/dev/hidraw9"));
+    }
+
+    /// The delete question says when the account is on HOTP-on-touch, and
+    /// only then.
+    #[test]
+    fn delete_question_names_hotp_on_touch() {
+        let a = hotp(3, "Bank:me");
+        let on = TouchAssignments {
+            short_touch: Some(3),
+            ..TouchAssignments::default()
+        };
+        let other = TouchAssignments {
+            short_touch: Some(4),
+            ..TouchAssignments::default()
+        };
+        assert!(is_on_touch(&a, &on));
+        assert!(!is_on_touch(&a, &other));
+        assert!(!is_on_touch(&a, &TouchAssignments::default()));
+        assert_eq!(
+            delete_statement("Bank:me", true, "B210H"),
+            "This deletes TrustKey OTP account \"Bank:me\" on B210H. It is on HOTP-on-touch."
+        );
+        assert_eq!(
+            delete_statement("Bank:me", false, "B210H"),
+            "This deletes TrustKey OTP account \"Bank:me\" on B210H."
+        );
     }
 
     #[test]
