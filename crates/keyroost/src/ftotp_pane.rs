@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use keyroost_feitianotp as fotp;
+use keyroost_proto::code_window::CodeWindow;
 use keyroost_transport::{FeitianOtpListing, FeitianOtpSession, TransportError};
 
 use crate::ui::theme::{self, BtnKind, Palette};
@@ -90,8 +91,9 @@ pub struct FtotpRow {
     pub period: u32,
     /// The code read on the last touch.
     pub code: Option<String>,
-    /// The TOTP window (unix time / period) `code` is for; `None` for HOTP.
-    pub code_window: Option<u64>,
+    /// The TOTP time window `code` was computed for: it shows, and counts
+    /// down, until that ends. `None` for HOTP.
+    pub window: Option<CodeWindow>,
 }
 
 impl FtotpRow {
@@ -107,7 +109,7 @@ impl FtotpRow {
             sha256: c.algorithm == fotp::Algorithm::Sha256,
             period: if hotp { 0 } else { fotp::totp_period(&c.name) },
             code: None,
-            code_window: None,
+            window: None,
         }
     }
 
@@ -149,16 +151,13 @@ impl FtotpRow {
         if let Some(mut code) = self.code.take() {
             wipe(&mut code);
         }
-        self.code_window = None;
+        self.window = None;
     }
 
     /// Whether the shown code is a TOTP code whose time window has ended at
     /// `now`. An HOTP code has no window.
     fn code_expired(&self, now: u64) -> bool {
-        self.code.is_some()
-            && self
-                .code_window
-                .is_some_and(|w| w != now / u64::from(self.period.max(1)))
+        self.code.is_some() && self.window.is_some_and(|w| w.expired(now))
     }
 }
 
@@ -502,7 +501,7 @@ impl App {
                                 .find(|o| o.slot == row.slot && o.stored == row.stored)
                             {
                                 row.code = old.code.take();
-                                row.code_window = old.code_window.take();
+                                row.window = old.window.take();
                             }
                         }
                         app.ftotp.rows = load.rows;
@@ -545,15 +544,20 @@ impl App {
         let period = row.period.max(1);
         let for_device = self.selected_device.clone();
         self.spawn_job("Reading code \u{2014} touch your key\u{2026}", move || {
-            // A TOTP code comes with its window; one whose window ended while
-            // the key waited for the touch is refused by the session, in the
-            // same words as `keyroostctl feitian code`.
-            let result = (|| -> Result<(String, Option<u64>), TransportError> {
+            // A TOTP code is read a few seconds ahead, as the Authenticator
+            // tab reads a touch code: the command carries the time window to
+            // compute it for (`docs/PROTOCOL-feitianotp.md`), so it doesn't
+            // run out right after the touch. One whose window ended while the
+            // key waited for the touch is refused by the session, in the same
+            // words as `keyroostctl feitian code`.
+            let result = (|| -> Result<(String, Option<CodeWindow>), TransportError> {
                 let mut session = target.open()?;
                 Ok(if hotp {
                     (session.calculate_hotp(slot, &stored)?.code, None)
                 } else {
-                    let (answer, window) = session.calculate_totp_now(slot, &stored, period)?;
+                    let (at, window) = CodeWindow::touch_read(unix_now(), u64::from(period));
+                    let (answer, _) =
+                        session.calculate_totp_in_window(slot, &stored, at, period)?;
                     (answer.code, Some(window))
                 })
             })();
@@ -573,7 +577,7 @@ impl App {
                             Some(row) => {
                                 row.forget_code();
                                 row.code = Some(code);
-                                row.code_window = window;
+                                row.window = window;
                             }
                             None => wipe(&mut code),
                         }
@@ -760,8 +764,7 @@ impl App {
     }
 
     /// Drop TOTP codes whose time window has ended.
-    fn ftotp_expire_codes(&mut self) {
-        let now = unix_now();
+    fn ftotp_expire_codes(&mut self, now: u64) {
         for row in &mut self.ftotp.rows {
             if row.code_expired(now) {
                 row.forget_code();
@@ -776,7 +779,8 @@ impl App {
             self.ftotp_tried = true;
             self.load_ftotp_accounts();
         }
-        self.ftotp_expire_codes();
+        let now = unix_now();
+        self.ftotp_expire_codes(now);
 
         // Same header as the Authenticator tab: when the row runs short,
         // "Import file…" moves into a "…" menu, so the row stays one line and
@@ -879,6 +883,8 @@ impl App {
         let copied = self.copied.as_ref().map(|(k, _)| k.clone());
         let mut delete: Option<(fotp::Slot, String)> = None;
         let mut read: Option<(fotp::Slot, String)> = None;
+        let mut wait_help: Option<egui::Response> = None;
+        let wait_help_open = self.help_open == Some(crate::CODE_WAIT_HELP);
         theme::card_frame(p).show(ui, |ui| {
             let n = self.ftotp.rows.len();
             for (i, row) in self.ftotp.rows.iter().enumerate() {
@@ -905,20 +911,23 @@ impl App {
                             Some(code) => {
                                 let copy_key = ftotp_copy_key(row.slot, &row.stored);
                                 let is_copied = copied.as_ref().is_some_and(|k| k == &copy_key);
-                                let totp = (!row.hotp)
-                                    .then(|| theme::totp_window(u64::from(row.period.max(1))));
-                                let code_color =
-                                    crate::code_row_color(p, totp.map(|(secs, _)| secs));
+                                // A TOTP code counts down to the end of the
+                                // window it was read for.
+                                let countdown =
+                                    row.window.map(|w| crate::totp_countdown(p, now, &w));
+                                let code_color = countdown
+                                    .as_ref()
+                                    .map_or_else(|| crate::code_row_color(p, None), |c| c.color);
                                 crate::code_row_code(ui, code, code_color);
                                 ui.add_space(crate::CODE_ROW_CODE_GAP);
-                                if let Some((secs, pct)) = totp {
-                                    crate::code_row_countdown(
+                                if let Some(c) = &countdown {
+                                    let dot = crate::code_row_totp_countdown(
                                         ui,
                                         p,
-                                        &format!("{secs}s"),
-                                        pct,
-                                        code_color,
+                                        c,
+                                        Some(wait_help_open),
                                     );
+                                    crate::keep_wait_help(&mut wait_help, dot);
                                 }
                                 ui.add_space(crate::CODE_ROW_COPY_GAP);
                                 if crate::code_row_copy(ui, p, is_copied) {
@@ -989,6 +998,9 @@ impl App {
             self.ftotp.confirm_reset = true;
         }
 
+        if let Some(r) = &wait_help {
+            self.on_help_dot(ui, r, crate::CODE_WAIT_HELP);
+        }
         if let Some((key, code)) = copy {
             self.copied = Some((key, crate::now_secs_f64() + 1.2));
             self.copy_secret(ui.ctx(), code);
@@ -1277,7 +1289,7 @@ mod tests {
             FtotpRow::from_credential(&cred("30:a", fotp::OathType::Totp, fotp::Algorithm::Sha1));
         assert!(!totp.code_expired(1_000), "no code, nothing to expire");
         totp.code = Some("123456".into());
-        totp.code_window = Some(1_000 / 30);
+        totp.window = Some(CodeWindow::touch_read(1_000, 30).1); // 990 to 1020
         assert!(!totp.code_expired(1_000));
         assert!(!totp.code_expired(1_019), "last second of the window");
         assert!(totp.code_expired(1_020), "the next window");
@@ -1288,6 +1300,72 @@ mod tests {
         assert!(!hotp.code_expired(u64::MAX));
     }
 
+    /// A code read for an earlier window is gone before the list is drawn;
+    /// one for the current window stays, and so does an HOTP code.
+    #[test]
+    fn a_code_from_an_earlier_window_is_not_shown() {
+        let row = |name: &str, oath_type, read_at: Option<u64>| {
+            let mut r = FtotpRow::from_credential(&cred(name, oath_type, fotp::Algorithm::Sha1));
+            r.code = Some("123456".into());
+            r.window = read_at.map(|t| CodeWindow::touch_read(t, 30).1);
+            r
+        };
+        let mut app = App::default();
+        app.ftotp.rows = vec![
+            row("30:old", fotp::OathType::Totp, Some(960)), // 960 to 990
+            row("30:now", fotp::OathType::Totp, Some(1_000)), // 990 to 1020
+            row("count", fotp::OathType::Hotp, None),
+        ];
+        app.ftotp_expire_codes(1_000);
+        let codes: Vec<_> = app.ftotp.rows.iter().map(|r| r.code.is_some()).collect();
+        assert_eq!(codes, [false, true, true]);
+        assert_eq!(app.ftotp.rows[0].window, None);
+    }
+
+    /// Feitian OTP tab: a touch read at :05 gets this window's code,
+    /// counting down 25 s and gone at :30; one at :25 asks the key for the
+    /// next window's code, which says wait 5 s and lasts until :60.
+    #[test]
+    fn ftotp_touch_code_expires_at_its_window_end_and_waits_when_read_ahead() {
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let start = 33_334 * 30; // the start of a 30 s window
+        let mut app = App::default();
+        let read = |app: &mut App, now: u64| {
+            let mut row = FtotpRow::from_credential(&cred(
+                "30:a",
+                fotp::OathType::Totp,
+                fotp::Algorithm::Sha1,
+            ));
+            let (at, window) = CodeWindow::touch_read(now, u64::from(row.period));
+            row.code = Some("123456".into());
+            row.window = Some(window);
+            app.ftotp.rows = vec![row];
+            at
+        };
+        let countdown =
+            |app: &App, now| crate::totp_countdown(&p, now, &app.ftotp.rows[0].window.unwrap());
+
+        read(&mut app, start + 5);
+        assert_eq!(countdown(&app, start + 5).text, "25s");
+        app.ftotp_expire_codes(start + 29);
+        assert!(app.ftotp.has_codes());
+        app.ftotp_expire_codes(start + 30);
+        assert!(!app.ftotp.has_codes(), "back to Read code");
+
+        let at = read(&mut app, start + 25);
+        assert_eq!(
+            fotp::totp_challenge(at, 30),
+            fotp::totp_challenge(start + 30, 30),
+            "the next window's challenge"
+        );
+        let c = countdown(&app, start + 25);
+        assert_eq!((c.text.as_str(), c.waiting), ("wait 5s", true));
+        app.ftotp_expire_codes(start + 59);
+        assert!(app.ftotp.has_codes());
+        app.ftotp_expire_codes(start + 60);
+        assert!(!app.ftotp.has_codes());
+    }
+
     #[test]
     fn forgetting_codes_clears_every_row() {
         let mut state = FtotpState::default();
@@ -1295,13 +1373,13 @@ mod tests {
             let mut row =
                 FtotpRow::from_credential(&cred(name, fotp::OathType::Totp, fotp::Algorithm::Sha1));
             row.code = Some("123456".into());
-            row.code_window = Some(1);
+            row.window = Some(CodeWindow::touch_read(1, 30).1);
             state.rows.push(row);
         }
         assert!(state.has_codes() && state.shows_totp_code());
         state.forget_codes();
         assert!(!state.has_codes() && !state.shows_totp_code());
-        assert!(state.rows.iter().all(|r| r.code_window.is_none()));
+        assert!(state.rows.iter().all(|r| r.window.is_none()));
     }
 
     #[test]

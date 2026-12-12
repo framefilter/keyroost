@@ -13,6 +13,7 @@ use crate::recover::{self, FirstContact};
 use crate::TransportError;
 use keyroost_ctap::hid::{CtapHidDevice, CTAPHID_MSG};
 use keyroost_feitianotp as fotp;
+use keyroost_proto::code_window::CodeWindow;
 use pcsc::Card;
 use zeroize::Zeroizing;
 
@@ -251,9 +252,24 @@ impl FeitianOtpSession {
         name: &str,
         period: u32,
     ) -> Result<(fotp::OtpCode, u64), TransportError> {
-        let asked = unix_now();
-        let code = self.calculate_totp(slot, name, asked, period)?;
-        same_window(code, asked, unix_now(), period)
+        self.calculate_totp_in_window(slot, name, unix_now(), period)
+    }
+
+    /// [`Self::calculate_totp`] for the time window `unix_time` falls in,
+    /// which may be one still to come (a code read a few seconds ahead). The
+    /// clock is read again once the key answered: a code whose window ended
+    /// while the key waited for its touch is wiped and refused
+    /// ([`TransportError::FeitianOtpWindowEnded`]), never returned. Returns
+    /// the code and its window (`unix_time` / `period`).
+    pub fn calculate_totp_in_window(
+        &mut self,
+        slot: fotp::Slot,
+        name: &str,
+        unix_time: u64,
+        period: u32,
+    ) -> Result<(fotp::OtpCode, u64), TransportError> {
+        let code = self.calculate_totp(slot, name, unix_time, period)?;
+        window_not_ended(code, unix_time, unix_now(), period)
     }
 
     /// Compute the next HOTP for the credential stored as `name` in `slot`.
@@ -412,21 +428,21 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// `code`, computed for the window `asked` falls in, with that window, while
-/// `now` is still in it; else wiped and refused.
-fn same_window(
+/// `code`, computed for the window `asked` falls in, with that window's
+/// number (`asked` / `period`, the TOTP counter), until `now` is past it
+/// (before it began is fine: a code read ahead); else wiped and refused.
+fn window_not_ended(
     mut code: fotp::OtpCode,
     asked: u64,
     now: u64,
     period: u32,
 ) -> Result<(fotp::OtpCode, u64), TransportError> {
     let period = u64::from(period.max(1));
-    let window = asked / period;
-    if now / period != window {
+    if CodeWindow::for_time(asked, period).expired(now) {
         zeroize::Zeroize::zeroize(&mut code.code);
         return Err(TransportError::FeitianOtpWindowEnded);
     }
-    Ok((code, window))
+    Ok((code, asked / period))
 }
 
 /// Read every slot through `exchange` (one APDU in, `(payload, sw)` out).
@@ -601,10 +617,18 @@ mod tests {
             digits: 6,
             code: "123456".into(),
         };
-        let (got, window) = same_window(code(), 1_000, 1_019, 30).unwrap();
+        let (got, window) = window_not_ended(code(), 1_000, 1_019, 30).unwrap();
         assert_eq!((got.code.as_str(), window), ("123456", 1_000 / 30));
-        assert_eq!(same_window(code(), 1_000, 1_000, 60).unwrap().1, 1_000 / 60);
-        let err = same_window(code(), 1_019, 1_020, 30).err().unwrap();
+        assert_eq!(
+            window_not_ended(code(), 1_000, 1_000, 60).unwrap().1,
+            1_000 / 60
+        );
+        // A code read ahead, for a window that has yet to begin, is kept.
+        assert_eq!(
+            window_not_ended(code(), 1_025, 1_015, 30).unwrap().1,
+            1_025 / 30
+        );
+        let err = window_not_ended(code(), 1_019, 1_020, 30).err().unwrap();
         assert!(matches!(err, TransportError::FeitianOtpWindowEnded));
         assert_eq!(
             err.to_string(),

@@ -138,7 +138,9 @@ keyroostctl oath import -i export.json  # add every code in an authenticator exp
       <strong>wait 4s</strong> (counting down) until those 30 seconds begin. Enter it once
       its countdown starts. Some sites accept it a little earlier, but every site accepts
       it then. The code stays on screen until its time is up.
-      <code>keyroostctl oath code</code> prints the code for the current 30 seconds.</p>
+      <code>keyroostctl oath code</code> reads it the same way and prints the code, then
+      on stderr how long it is valid: <code>valid for 24s</code>, or
+      <code>valid in 4s, for 30s</code> for the next window's code.</p>
   </section>
 
   <section class="kr-section" id="import">

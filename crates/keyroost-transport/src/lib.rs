@@ -1004,11 +1004,9 @@ impl fmt::Display for TransportError {
                  this way for a slot protected by an access code, which keyroost \
                  cannot enter"
             ),
-            TransportError::FeitianOtpWindowEnded => write!(
-                f,
-                "that code's time window ended while the key waited for the touch; \
-                 read it again"
-            ),
+            TransportError::FeitianOtpWindowEnded => {
+                f.write_str(keyroost_proto::code_window::WINDOW_ENDED_DURING_TOUCH)
+            }
             TransportError::FeitianOtpResetUnconfirmed { left } => write!(
                 f,
                 "the key accepted the Feitian OTP reset, but not every slot reads empty: {}",

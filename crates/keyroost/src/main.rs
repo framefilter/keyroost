@@ -21,6 +21,7 @@ mod settings;
 mod ui;
 mod vault_pane;
 use ftotp_pane::FtotpState;
+use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use otp_pane::OtpState;
 use settings::{Settings, SidebarSetting};
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
@@ -1755,36 +1756,11 @@ struct OathRow {
     /// request: re-reading it every time window would make the key wait for a
     /// touch each time, holding back every other row's fresh code meanwhile.
     touch: bool,
-    /// For a touch code read on request: the end (Unix seconds) of the time
-    /// window it was computed for. It is kept across refreshes until then
-    /// (they never re-read it), and its countdown runs to it. `None` for
-    /// codes the listing computes, which follow the current window.
-    valid_until: Option<u64>,
-}
-
-/// How far ahead a touch read computes its code, as Yubico Authenticator
-/// does: one read in the last seconds of a window gets the next window's
-/// code (services accept it) instead of one that is about to expire.
-const OATH_TOUCH_READ_AHEAD_SECS: u64 = 10;
-
-/// The time a touch read computes its code for, and the end of that code's
-/// window, at `now` (Unix seconds) for a `period`-second credential.
-fn oath_touch_read_window(now: u64, period: u64) -> (u64, u64) {
-    let period = period.max(1);
-    let at = now + OATH_TOUCH_READ_AHEAD_SECS;
-    (at, (at / period + 1) * period)
-}
-
-/// Seconds left on a row's code at `now` and the ring's fill (0 to 1): to
-/// the end of the current window, or of the code's own window for a touch
-/// code read ahead ([`OathRow::valid_until`]).
-fn oath_code_left(now: u64, period: u64, valid_until: Option<u64>) -> (u64, f32) {
-    let period = period.max(1);
-    let secs = match valid_until {
-        Some(end) => end.saturating_sub(now),
-        None => period - now % period,
-    };
-    (secs, (secs as f32 / period as f32).min(1.0))
+    /// The time window of a TOTP row's code: the current one for codes the
+    /// listing computes; for a touch code read on request, the window it was
+    /// computed for. That one is kept across refreshes until it ends (they
+    /// never re-read it), and its countdown runs to it. `None` for HOTP.
+    window: Option<CodeWindow>,
 }
 
 /// Move each touch code still in its window from `old` rows into the
@@ -1799,16 +1775,45 @@ fn carry_touch_codes(rows: &mut [OathRow], old: &mut [OathRow], now: u64) {
             .find(|o| o.name == row.name && o.code_at(now).is_some())
         {
             row.code = prev.code.take();
-            row.valid_until = prev.valid_until;
+            row.window = prev.window;
         }
     }
 }
 
-/// Seconds until a read-ahead touch code's window begins at `now`, or `None`
-/// once it has (or for a code that follows the current window).
-fn oath_wait_secs(now: u64, period: u64, valid_until: Option<u64>) -> Option<u64> {
-    let start = valid_until?.saturating_sub(period.max(1));
-    (now < start).then(|| start - now)
+/// A TOTP code's countdown at `now`, as every code row shows it.
+struct TotpCountdown {
+    /// Beside the ring: the seconds left ("11s"), or "wait 3s" before the
+    /// window of a code read ahead begins.
+    text: String,
+    /// The ring's fill, 0 to 1; full while waiting.
+    pct: f32,
+    /// The code's and the ring's color: gray while waiting, else
+    /// [`code_row_color`].
+    color: egui::Color32,
+    /// Whether the code's window has yet to begin.
+    waiting: bool,
+}
+
+/// The countdown of a TOTP code in `window` at `now`: to the end of the
+/// current window, or of its own for a code read on touch.
+fn totp_countdown(p: &Palette, now: u64, window: &CodeWindow) -> TotpCountdown {
+    match window.wait(now) {
+        Some(left) => TotpCountdown {
+            text: format!("wait {left}s"),
+            pct: 1.0,
+            color: p.txt3,
+            waiting: true,
+        },
+        None => {
+            let (secs, pct) = window.left(now);
+            TotpCountdown {
+                text: format!("{secs}s"),
+                pct,
+                color: code_row_color(p, Some(secs)),
+                waiting: false,
+            }
+        }
+    }
 }
 
 impl OathRow {
@@ -1827,7 +1832,7 @@ impl OathRow {
             hotp,
             period,
             touch: false,
-            valid_until: None,
+            window: (!hotp).then(|| CodeWindow::listed(u64::from(period))),
         }
     }
 
@@ -1835,7 +1840,7 @@ impl OathRow {
     fn code_at(&self, now: u64) -> Option<&str> {
         self.code
             .as_deref()
-            .filter(|_| self.valid_until.is_none_or(|end| now < end))
+            .filter(|_| self.window.is_none_or(|w| w.shown_at(now)))
     }
 }
 
@@ -9181,9 +9186,8 @@ impl App {
                 wipe(&mut code);
             }
         }
-        for (_, mut code) in self.otp.touch_codes.drain() {
-            wipe(&mut code);
-        }
+        // Each wipes itself as it goes.
+        self.otp.touch_codes.clear();
         if self.otp.pin.take().is_some() {
             self.otp.pin_required = true;
             self.otp.rows.clear();
@@ -10521,7 +10525,7 @@ impl App {
         self.spawn_job(label, move || {
             // `Ok(None)`: the account is no longer on the key (deleted
             // elsewhere since the list was read), so nothing was asked.
-            let result = (|| -> Result<Option<(String, Option<u64>)>, TransportError> {
+            let result = (|| -> Result<Option<(String, Option<CodeWindow>)>, TransportError> {
                 let mut session = Self::oath_open_unlock(&reader, &password)?;
                 if session.list().is_ok_and(|l| l.lacks(&cred)) {
                     return Ok(None);
@@ -10535,9 +10539,9 @@ impl App {
                             .duration_since(UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        let (at, until) = oath_touch_read_window(now, u64::from(period));
+                        let (at, window) = CodeWindow::touch_read(now, u64::from(period));
                         let code = session.calculate_totp(&cred, at, period)?.code;
-                        Ok(Some((code, Some(until))))
+                        Ok(Some((code, Some(window))))
                     }
                     None => Ok(Some((session.calculate_hotp(&cred)?.code, None))),
                 }
@@ -10550,13 +10554,28 @@ impl App {
                 // apply_oath_rows).
                 wipe(&mut app.oath.password_input);
                 match result {
-                    Ok(Some((code, valid_until))) => {
+                    Ok(Some((mut code, window))) => {
                         // This password worked (or none was needed): retain it,
                         // like a successful listing does.
                         app.oath.unlocked_password = Some(password);
-                        if let Some(row) = app.oath.creds.iter_mut().find(|r| r.name == cred) {
+                        let now = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if window.is_some_and(|w| w.expired(now)) {
+                            // The touch came after the code's window ended:
+                            // say so, as the Feitian OTP tab does, rather
+                            // than drop it unseen.
+                            wipe(&mut code);
+                            app.log(
+                                Severity::Err,
+                                format!("Authenticator: {WINDOW_ENDED_DURING_TOUCH}"),
+                            );
+                            app.oath.error = Some(WINDOW_ENDED_DURING_TOUCH.into());
+                        } else if let Some(row) = app.oath.creds.iter_mut().find(|r| r.name == cred)
+                        {
                             row.code = Some(code);
-                            row.valid_until = valid_until;
+                            row.window = window;
                         }
                     }
                     Ok(None) => {
@@ -20337,8 +20356,8 @@ impl eframe::App for App {
                 .otp
                 .rows
                 .iter()
-                .filter(|r| r.type_str.eq_ignore_ascii_case("TOTP") && r.code.is_some())
-                .map(|r| if r.period == 0 { 30 } else { r.period as u64 })
+                .filter(|r| r.is_totp() && r.code.is_some())
+                .map(otp_pane::OtpRow::period_secs)
                 .min();
             if let Some(period) = min_period {
                 let now = std::time::SystemTime::now()
@@ -20346,8 +20365,11 @@ impl eframe::App for App {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let window = now / period;
+                // As for the Authenticator codes below: a reload that can't
+                // start yet (a job is running) is retried on a later frame,
+                // not skipped for the whole window.
                 match self.otp_last_window {
-                    Some(prev) if prev != window => {
+                    Some(prev) if prev != window && !self.busy() => {
                         self.otp_last_window = Some(window);
                         self.load_otp_entries();
                     }
@@ -20399,12 +20421,9 @@ impl eframe::App for App {
             || (matches!(self.cap_tab, CapTab::Overview)
                 && self.oath.loaded
                 && !self.oath.creds.is_empty())
-            || (matches!(self.cap_tab, CapTab::Otp)
-                && self
-                    .otp
-                    .rows
-                    .iter()
-                    .any(|r| r.type_str.eq_ignore_ascii_case("TOTP") && r.code.is_some()))
+            // An On-device OTP code's countdown, and a touch code's removal
+            // when its window ends.
+            || (matches!(self.cap_tab, CapTab::Otp) && self.otp.shows_totp_code())
             // A Feitian OTP code's countdown, and its removal when the
             // window ends.
             || (matches!(self.cap_tab, CapTab::Ftotp) && self.ftotp.shows_totp_code())
@@ -29190,7 +29209,7 @@ impl App {
         let mut delete: Option<String> = None;
         let mut read: Option<String> = None;
         let mut wait_help: Option<egui::Response> = None;
-        let wait_help_open = self.help_open == Some(OATH_WAIT_HELP);
+        let wait_help_open = self.help_open == Some(CODE_WAIT_HELP);
         theme::card_frame(p).show(ui, |ui| {
             let n = self.oath.creds.len();
             for (i, row) in self.oath.creds.iter().enumerate() {
@@ -29213,9 +29232,7 @@ impl App {
                 if clicks.read {
                     read = Some(row.name.clone());
                 }
-                if clicks.wait_help.is_some() {
-                    wait_help = clicks.wait_help;
-                }
+                keep_wait_help(&mut wait_help, clicks.wait_help);
                 if i + 1 < n {
                     ui.add_space(5.0);
                     let y = ui.cursor().top();
@@ -29229,7 +29246,7 @@ impl App {
             }
         });
         if let Some(r) = &wait_help {
-            self.on_help_dot(ui, r, OATH_WAIT_HELP);
+            self.on_help_dot(ui, r, CODE_WAIT_HELP);
         }
         if let Some((name, code)) = copy {
             self.copied = Some((name, now_secs_f64() + 1.2));
@@ -32698,16 +32715,12 @@ fn oath_row(
         .unwrap_or(0);
     let (name, code, hotp) = (row.name.as_str(), row.code_at(now), row.hotp);
     let (issuer, account, period) = oath_display_name(name, hotp);
-    let (secs, pct) = oath_code_left(now, u64::from(row.period), row.valid_until);
-    // A touch code read ahead whose window hasn't begun: gray, with "wait Ns".
-    let wait =
-        oath_wait_secs(now, u64::from(row.period), row.valid_until).filter(|_| code.is_some());
-    let code_color = if wait.is_some() {
-        p.txt3
-    } else {
-        // HOTP codes don't expire: no countdown, no about-to-roll color.
-        code_row_color(p, (!hotp).then_some(secs))
-    };
+    // HOTP codes don't expire: no countdown, no about-to-roll color. A touch
+    // code read ahead whose window hasn't begun is gray, with "wait Ns".
+    let countdown = row.window.map(|w| totp_countdown(p, now, &w));
+    let code_color = countdown
+        .as_ref()
+        .map_or_else(|| code_row_color(p, None), |c| c.color);
     let mut copy = None;
     let mut delete = false;
     let mut read = false;
@@ -32773,18 +32786,16 @@ fn oath_row(
                 }
             }
             ui.add_space(CODE_ROW_COPY_GAP);
-            if let Some(left) = wait {
-                // Before the code's window: what to do, and a full gray ring.
-                // The compact overview card has no help dot to click.
-                if with_delete {
-                    wait_help = Some(ui::help_button(ui, p, wait_help_open));
-                    ui.add_space(6.0);
-                }
-                code_row_countdown(ui, p, &format!("wait {left}s"), 1.0, code_color);
-            } else if !hotp {
-                // The countdown is a TOTP concept; an HOTP code stays valid
-                // until used.
-                code_row_countdown(ui, p, &format!("{secs}s"), pct, code_color);
+            // The countdown is a TOTP concept; an HOTP code stays valid until
+            // used.
+            // The compact overview card has no help dot to click.
+            if let Some(c) = &countdown {
+                wait_help = code_row_totp_countdown(
+                    ui,
+                    p,
+                    c,
+                    (code.is_some() && with_delete).then_some(wait_help_open),
+                );
             }
             ui.add_space(CODE_ROW_CODE_GAP);
             match code {
@@ -32857,6 +32868,44 @@ fn code_row_countdown(ui: &mut egui::Ui, p: &Palette, text: &str, pct: f32, colo
     }
 }
 
+/// A TOTP code row's countdown ([`TotpCountdown`]). Before the code's
+/// window begins, a help dot on what to do follows it, when `help_open` is
+/// given (whether that help shows); the dot's response is returned. Reads
+/// ring, text, dot in a left-to-right group and in a right-to-left one alike.
+fn code_row_totp_countdown(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    c: &TotpCountdown,
+    help_open: Option<bool>,
+) -> Option<egui::Response> {
+    let help_open = help_open.filter(|_| c.waiting);
+    if ui.layout().prefer_right_to_left() {
+        let dot = help_open.map(|open| {
+            let r = ui::help_button(ui, p, open);
+            ui.add_space(6.0);
+            r
+        });
+        code_row_countdown(ui, p, &c.text, c.pct, c.color);
+        dot
+    } else {
+        code_row_countdown(ui, p, &c.text, c.pct, c.color);
+        help_open.map(|open| {
+            ui.add_space(6.0);
+            ui::help_button(ui, p, open)
+        })
+    }
+}
+
+/// Keep, of the wait help dots a list's rows drew, the one the pointer is on
+/// (else the last), so a click on any of them reaches the pane.
+fn keep_wait_help(kept: &mut Option<egui::Response>, dot: Option<egui::Response>) {
+    let Some(dot) = dot else { return };
+    let busy = |r: &egui::Response| r.clicked() || r.hovered();
+    if !kept.as_ref().is_some_and(busy) {
+        *kept = Some(dot);
+    }
+}
+
 /// A code row's copy icon (a check for a moment after a copy). True when
 /// clicked.
 fn code_row_copy(ui: &mut egui::Ui, p: &Palette, copied: bool) -> bool {
@@ -32888,7 +32937,7 @@ struct OathRowClicks {
 }
 
 /// The help topic of the "?" by a touch code whose window hasn't begun.
-const OATH_WAIT_HELP: &str = "oath-wait";
+const CODE_WAIT_HELP: &str = "oath-wait";
 
 /// Flatten control characters out of a device-provided title before display
 /// (same policy as the CLI's sanitize_cert_field).
@@ -37947,6 +37996,25 @@ mod tests {
         assert_eq!(code_row_color(&p, None), p.accent);
     }
 
+    /// Every code row's countdown: a listed code to the current window's
+    /// end, a touch code to its own window's end, gray "wait" before it.
+    #[test]
+    fn totp_countdown_runs_to_the_codes_own_window() {
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        let start = 33_334 * 30; // the start of a 30 s window
+        let listed = totp_countdown(&p, start + 26, &CodeWindow::listed(30));
+        assert_eq!((listed.text.as_str(), listed.waiting), ("4s", false));
+        assert_eq!(listed.color, p.warn);
+        let (_, touch) = CodeWindow::touch_read(start + 5, 30);
+        let touched = totp_countdown(&p, start + 5, &touch);
+        assert_eq!((touched.text.as_str(), touched.color), ("25s", p.accent));
+        let (_, ahead) = CodeWindow::touch_read(start + 25, 30);
+        let ahead = totp_countdown(&p, start + 25, &ahead);
+        assert_eq!(ahead.text, "wait 5s");
+        assert!(ahead.waiting);
+        assert_eq!((ahead.pct, ahead.color), (1.0, p.txt3));
+    }
+
     #[test]
     fn oath_row_period_from_prefix() {
         assert_eq!(
@@ -38000,49 +38068,34 @@ mod tests {
         assert!(!secret.is_empty());
     }
 
-    /// `apply_oath_rows` mirrors the provision outcome into the open add modal
-    /// (busy clears; success → `Ok`, error → `Err(message)`) and does *not*
-    /// double-report into the pane-level `oath.error` while the modal owns the op.
+    /// Authenticator tab: a touch-read TOTP code counts down to the end of
+    /// its window and is gone then; read late in a window, it is the next
+    /// window's code and says wait until that window begins.
     #[test]
-    fn a_touch_read_late_in_a_window_gets_the_next_windows_code() {
+    fn oath_touch_code_expires_at_its_window_end_and_waits_when_read_ahead() {
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
         let start = 33_334 * 30; // the start of a 30 s window
-                                 // At :05 the code is for this window, valid until :30.
-        assert_eq!(
-            oath_touch_read_window(start + 5, 30),
-            (start + 15, start + 30)
-        );
-        // At :25 it reads for :35, so the code lasts until :60.
-        assert_eq!(
-            oath_touch_read_window(start + 25, 30),
-            (start + 35, start + 60)
-        );
-    }
+        let read_at = |now: u64| {
+            let mut r = OathRow::new("kr-touch".into(), Some("123456".into()), false);
+            r.touch = true;
+            r.window = Some(CodeWindow::touch_read(now, u64::from(r.period)).1);
+            r
+        };
+        let row = read_at(start + 5);
+        let w = row.window.unwrap();
+        assert_eq!(totp_countdown(&p, start + 5, &w).text, "25s");
+        assert_eq!(row.code_at(start + 29), Some("123456"));
+        assert_eq!(row.code_at(start + 30), None);
 
-    #[test]
-    fn a_read_ahead_code_counts_down_to_its_own_window_end() {
-        let start = 33_334 * 30; // the start of a 30 s window
-                                 // A listed code follows the current window.
-        assert_eq!(oath_code_left(start + 25, 30, None).0, 5);
-        // A touch code read at :25 for the next window has 35 s left; the
-        // ring is full until it is under one period.
-        let (secs, pct) = oath_code_left(start + 25, 30, Some(start + 60));
-        assert_eq!(secs, 35);
-        assert_eq!(pct, 1.0);
-        assert_eq!(oath_code_left(start + 60, 30, Some(start + 60)).0, 0);
-    }
-
-    #[test]
-    fn a_read_ahead_code_says_wait_until_its_window_begins() {
-        let start = 33_334 * 30; // the start of a 30 s window
-                                 // Read at :25 for the window :30 to :60: wait 5 s, then 4 s, ...
-        assert_eq!(oath_wait_secs(start + 25, 30, Some(start + 60)), Some(5));
-        assert_eq!(oath_wait_secs(start + 29, 30, Some(start + 60)), Some(1));
-        // ... and nothing once it has begun.
-        assert_eq!(oath_wait_secs(start + 30, 30, Some(start + 60)), None);
-        // A code read for the window it is in never waits.
-        assert_eq!(oath_wait_secs(start + 5, 30, Some(start + 30)), None);
-        // Nor does a listed code.
-        assert_eq!(oath_wait_secs(start + 25, 30, None), None);
+        let row = read_at(start + 25);
+        let w = row.window.unwrap();
+        let c = totp_countdown(&p, start + 25, &w);
+        assert_eq!((c.text.as_str(), c.waiting), ("wait 5s", true));
+        assert_eq!(totp_countdown(&p, start + 30, &w).text, "30s");
+        assert_eq!(row.code_at(start + 59), Some("123456"));
+        assert_eq!(row.code_at(start + 60), None);
+        // An HOTP row has no window at all.
+        assert_eq!(OathRow::new("h".into(), None, true).window, None);
     }
 
     #[test]
@@ -38051,7 +38104,7 @@ mod tests {
         let touched = || {
             let mut r = OathRow::new("kr-touch".into(), Some("123456".into()), false);
             r.touch = true;
-            r.valid_until = Some(start + 60);
+            r.window = Some(CodeWindow::touch_read(start + 25, 30).1);
             r
         };
         let fresh = || {
@@ -38066,7 +38119,7 @@ mod tests {
         let mut rows = fresh();
         carry_touch_codes(&mut rows, &mut [touched()], start + 30);
         assert_eq!(rows[0].code_at(start + 30), Some("123456"));
-        assert_eq!(rows[0].valid_until, Some(start + 60));
+        assert_eq!(rows[0].window, touched().window);
         // The refresh at :60 drops it, and the row offers Read code again.
         let mut rows = fresh();
         carry_touch_codes(&mut rows, &mut [touched()], start + 60);
@@ -43063,9 +43116,13 @@ mod tests {
     fn idle_lock_wipes_touch_read_otp_codes() {
         let mut app = App::default();
         app.otp.rows = vec![otp_row(None)];
-        app.otp
-            .touch_codes
-            .insert(("Example".into(), "alice".into()), "112233".into());
+        app.otp.touch_codes.insert(
+            ("Example".into(), "alice".into()),
+            otp_pane::OtpTouchCode {
+                code: "112233".into(),
+                window: Some(CodeWindow::touch_read(1_000, 30).1),
+            },
+        );
         assert!(app.holds_unlocked_secrets());
         let t0 = std::time::Instant::now();
         app.idle_lock_tick(t0, false);
@@ -43094,7 +43151,7 @@ mod tests {
             sha256: false,
             period: 30,
             code: Some("112233".into()),
-            code_window: Some(1),
+            window: Some(CodeWindow::touch_read(1_000, 30).1),
         }];
         app.ftotp.add.secret = "JBSWY3DP".into();
         assert!(app.holds_unlocked_secrets());

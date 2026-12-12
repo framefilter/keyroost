@@ -72,6 +72,23 @@ pub struct Entry {
     pub code: Option<String>,
 }
 
+/// The TOTP period in seconds an entry's `timestep` gives: the time-step
+/// itself, or 30 when it reads 0.
+pub fn totp_period_secs(timestep: u16) -> u64 {
+    if timestep == 0 {
+        30
+    } else {
+        u64::from(timestep)
+    }
+}
+
+impl Entry {
+    /// This entry's TOTP period in seconds ([`totp_period_secs`]).
+    pub fn period_secs(&self) -> u64 {
+        totp_period_secs(self.timestep)
+    }
+}
+
 /// Parameters for provisioning (or overwriting) an entry via `WRITE_SEED`
 /// (spec §6.3). The seed is the raw, Base32-decoded shared secret.
 pub struct WriteEntry<'a> {
