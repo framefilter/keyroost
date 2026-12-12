@@ -41,9 +41,6 @@ fn unix_now() -> u64 {
 /// FIDO HID interface.
 pub(crate) const NO_HID: &str = "This key has no FIDO HID interface keyroost can open.";
 
-/// What an import into a TrustKey key says while the tab holds no PIN.
-pub(crate) const UNLOCK_TAB_FIRST: &str = "Unlock the TrustKey OTP tab first.";
-
 /// The add form's one line about the settings it doesn't offer.
 const CONFIRMED_SETTINGS: &str =
     "SHA-1 \u{b7} 30 s, the only settings confirmed on TrustKey keys so far";
@@ -359,10 +356,10 @@ pub struct TkotpState {
     /// The held PIN came from the FIDO2 tab's session, so a refusal of it
     /// locks that tab too.
     pub pin_from_fido: bool,
-    /// The last automatic code read failed: no other starts until the tab
-    /// is read again (Refresh, an unlock), so a failing key isn't asked
-    /// again every frame.
-    pub codes_failed: bool,
+    /// The window of the last automatic code read that failed (not for the
+    /// PIN): no other starts until it ends, so a failing key is asked once
+    /// a window, not every frame. `None` after a read that worked.
+    pub codes_failed: Option<CodeWindow>,
 }
 
 impl TkotpState {
@@ -403,7 +400,7 @@ impl TkotpState {
         self.rows.clear();
         self.touch = None;
         self.loaded = false;
-        self.codes_failed = false;
+        self.codes_failed = None;
         self.add = TkotpAddDialog::default();
         self.hidhotp = TkHidHotpDialog::default();
         self.confirm_delete = None;
@@ -460,6 +457,48 @@ fn open_unlocked(path: &Path, pin: &str) -> Result<TrustKeySession, TrustKeyErro
 /// Codes read in one session: each account's slot, stored name and code.
 type ReadCodes = Vec<(u8, String, String)>;
 
+/// What an automatic code read brought back: the time sent, the codes,
+/// and the accounts the key gave no code for.
+pub(crate) struct CodesRead {
+    at: u64,
+    codes: ReadCodes,
+    skipped: Vec<(u8, TrustKeyError)>,
+}
+
+impl CodesRead {
+    fn wipe(&mut self) {
+        for (_, _, code) in &mut self.codes {
+            wipe(code);
+        }
+        self.codes.clear();
+    }
+}
+
+/// Whether a code read's failure is about that one account (the key
+/// answered it with a status of its own, or an answer keyroost couldn't
+/// read), so the other accounts' codes are still read. A refused PIN, and
+/// the link or the session failing, are not.
+fn skips_account(e: &TrustKeyError) -> bool {
+    !drops_pin(e)
+        && matches!(
+            e,
+            TrustKeyError::Ctap(CtapError::StatusCode(_) | CtapError::InvalidResponseShape(_))
+        )
+}
+
+/// Where the PIN an import into a TrustKey key sends came from: what that
+/// key's refusal of it locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TkPinSource {
+    /// Typed in the import dialog: only that field is wiped.
+    Typed,
+    /// The TrustKey OTP tab's held PIN: the tab locks.
+    Tab,
+    /// The FIDO2 tab's session PIN: that tab locks when the PIN itself is
+    /// refused.
+    Fido,
+}
+
 /// What a pane read brought back.
 struct TkotpLoad {
     firmware: Option<String>,
@@ -490,12 +529,27 @@ impl App {
         self.tkotp_failed_text(error_text(e), background);
     }
 
-    /// The key refused the TrustKey PIN, or keyroost's signed request, for
-    /// another part of the app (an import): when `device` is the selected
-    /// key, its tab drops the PIN as it would itself.
-    pub(crate) fn tkotp_refused_for(&mut self, device: &crate::DeviceId, e: &TrustKeyError) {
-        if drops_pin(e) && self.selected_device.as_ref() == Some(device) {
-            self.tkotp_apply_error(e, true);
+    /// The key refused the PIN an import sent (from `source`), or its
+    /// signed request: the tab that lent the PIN drops it, as it would
+    /// itself. A PIN typed in the import dialog locks no tab (the dialog
+    /// wipes its own field).
+    pub(crate) fn tkotp_import_refused(
+        &mut self,
+        source: TkPinSource,
+        device: &crate::DeviceId,
+        e: &TrustKeyError,
+    ) {
+        if !drops_pin(e) || self.selected_device.as_ref() != Some(device) {
+            return;
+        }
+        match source {
+            TkPinSource::Typed => {}
+            TkPinSource::Tab => self.tkotp_apply_error(e, true),
+            TkPinSource::Fido => {
+                if pin_itself_refused(e) && self.fido_session().is_some() {
+                    self.relock_fido_session();
+                }
+            }
         }
     }
 
@@ -545,7 +599,7 @@ impl App {
     /// Read the pane again from scratch. The pane's part of a Refresh.
     pub(crate) fn refresh_tkotp(&mut self) {
         self.tkotp.error = None;
-        self.tkotp.codes_failed = false;
+        self.tkotp.codes_failed = None;
         self.load_tkotp_accounts();
     }
 
@@ -582,7 +636,7 @@ impl App {
             }
         };
         self.tkotp.pin_from_fido = from_fido;
-        self.tkotp.codes_failed = false;
+        self.tkotp.codes_failed = None;
         self.spawn_tkotp_load(Some(pin.clone()), Some(pin));
     }
 
@@ -685,7 +739,8 @@ impl App {
     /// PIN and the last automatic read didn't fail. Empty otherwise, so a
     /// dropped PIN is never sent again unasked.
     pub(crate) fn tkotp_codes_due(&self, now: u64) -> Vec<u8> {
-        if self.tkotp.pin.is_none() || !self.tkotp.loaded || self.tkotp.codes_failed {
+        let waiting = self.tkotp.codes_failed.is_some_and(|w| !w.expired(now));
+        if self.tkotp.pin.is_none() || !self.tkotp.loaded || waiting {
             return Vec::new();
         }
         self.tkotp.totp_rows_due(now)
@@ -712,45 +767,79 @@ impl App {
         self.spawn_job("Reading TrustKey OTP codes\u{2026}", move || {
             // The key computes each code for the time sent; that time is
             // also the start of the codes' window.
-            let result = (|| -> Result<(u64, ReadCodes), TrustKeyError> {
+            // An account the key won't compute is skipped; the PIN, the
+            // session or the link failing stops the batch.
+            let result = (|| -> Result<CodesRead, TrustKeyError> {
                 let mut session = open_unlocked(&path, &pin)?;
                 let at = unix_now();
-                let mut codes = Vec::new();
+                let mut read = CodesRead {
+                    at,
+                    codes: Vec::new(),
+                    skipped: Vec::new(),
+                };
                 for (slot, stored, digits) in reads {
                     match session.calculate_at(slot, at, digits) {
-                        Ok(code) => codes.push((slot, stored, code)),
+                        Ok(code) => read.codes.push((slot, stored, code)),
+                        Err(e) if skips_account(&e) => read.skipped.push((slot, e)),
                         Err(e) => {
-                            for (_, _, mut code) in codes {
-                                wipe(&mut code);
-                            }
+                            read.wipe();
                             return Err(e);
                         }
                     }
                 }
-                Ok((at, codes))
+                Ok(read)
             })();
             drop(pin);
             Box::new(move |app: &mut App| {
                 if !completion_still_valid(for_device.as_ref(), app.selected_device.as_ref()) {
-                    if let Ok((_, codes)) = result {
-                        for (_, _, mut code) in codes {
-                            wipe(&mut code);
-                        }
+                    if let Ok(mut read) = result {
+                        read.wipe();
                     }
                     return;
                 }
                 match result {
-                    Ok((at, codes)) => app.tkotp_set_codes(
-                        codes,
-                        Some(CodeWindow::for_time(at, u64::from(tk::CONFIRMED_PERIOD))),
-                    ),
-                    Err(e) => {
-                        app.tkotp.codes_failed = true;
-                        app.tkotp_apply_error(&e, true);
-                    }
+                    Ok(read) => app.tkotp_codes_read(read),
+                    Err(e) => app.tkotp_codes_read_failed(&e, unix_now()),
                 }
             })
         });
+    }
+
+    /// An automatic code read's codes: each in its row, with the window of
+    /// the time sent. An account the key wouldn't compute stays at "—",
+    /// and is tried again once that window ends (one try a window).
+    pub(crate) fn tkotp_codes_read(&mut self, read: CodesRead) {
+        let CodesRead { at, codes, skipped } = read;
+        let window = CodeWindow::for_time(at, u64::from(tk::CONFIRMED_PERIOD));
+        self.tkotp_set_codes(codes, Some(window));
+        match skipped.first() {
+            None => self.tkotp.codes_failed = None,
+            Some((slot, e)) => {
+                self.tkotp.codes_failed = Some(window);
+                let label = self
+                    .tkotp
+                    .rows
+                    .iter()
+                    .find(|r| r.slot == *slot)
+                    .map_or_else(|| format!("slot {slot}"), TkotpRow::label);
+                self.tkotp_failed_text(
+                    format!("the key gave no code for {label:?}: {}", error_text(e)),
+                    true,
+                );
+            }
+        }
+    }
+
+    /// An automatic code read failed at `now`. A refused PIN is dropped at
+    /// once ([`Self::tkotp_apply_error`]); any other failure is tried again
+    /// once the current window ends, not before, as the On-device OTP tab
+    /// does.
+    pub(crate) fn tkotp_codes_read_failed(&mut self, e: &TrustKeyError, now: u64) {
+        self.tkotp_apply_error(e, true);
+        if self.tkotp.pin.is_some() {
+            self.tkotp.codes_failed =
+                Some(CodeWindow::for_time(now, u64::from(tk::CONFIRMED_PERIOD)));
+        }
     }
 
     /// Put the codes read into their rows (`window` for every one: `None`
@@ -1898,18 +1987,111 @@ mod tests {
         assert_eq!(app.tkotp.error, before);
     }
 
-    /// A failure that isn't about the PIN keeps it, but no automatic read
-    /// starts again until the tab is read again.
+    /// A failure that isn't about the PIN keeps it, and the codes are read
+    /// again once the window it failed in ends: once a window, not every
+    /// frame, and not never (as the On-device OTP tab). A refused PIN
+    /// still locks at once.
     #[test]
-    fn a_failed_code_read_stops_the_automatic_reads() {
+    fn a_failed_code_read_is_tried_again_the_next_window() {
+        let unlocked = || {
+            let mut app = App::default();
+            app.tkotp.pin = Some(Zeroizing::new("1234".into()));
+            app.tkotp.loaded = true;
+            app.tkotp.rows = vec![row(0, "GitHub:me", OtpKind::Totp)];
+            app
+        };
+        let mut app = unlocked();
+        app.tkotp_codes_read_failed(&TrustKeyError::Hid("timeout".into()), 1_020);
+        assert!(app.tkotp.pin.is_some());
+        assert!(app.tkotp.error.is_some());
+        assert!(app.tkotp_codes_due(1_020).is_empty());
+        assert!(
+            app.tkotp_codes_due(1_049).is_empty(),
+            "not again this window"
+        );
+        assert_eq!(
+            app.tkotp_codes_due(1_050),
+            vec![0],
+            "due at the next window"
+        );
+
+        let mut app = unlocked();
+        app.tkotp_codes_read_failed(&TrustKeyError::Ctap(CtapError::StatusCode(0x31)), 1_020);
+        assert!(app.tkotp.pin.is_none());
+        assert!(app.tkotp_codes_due(1_050).is_empty(), "never again unasked");
+    }
+
+    /// An account the key won't compute stays at "—" while the others get
+    /// their codes; it is asked for again the next window, not every frame.
+    #[test]
+    fn one_account_without_a_code_leaves_the_others_shown() {
+        assert!(skips_account(&TrustKeyError::Ctap(CtapError::StatusCode(
+            0x2E
+        ))));
+        assert!(skips_account(&TrustKeyError::Ctap(
+            CtapError::InvalidResponseShape("x")
+        )));
+        assert!(!skips_account(&TrustKeyError::Ctap(CtapError::StatusCode(
+            0x31
+        ))));
+        assert!(!skips_account(&TrustKeyError::AuthRejected));
+        assert!(!skips_account(&TrustKeyError::Hid("gone".into())));
+        assert!(!skips_account(&TrustKeyError::Ctap(CtapError::Transport(
+            "gone".into()
+        ))));
+
         let mut app = App::default();
         app.tkotp.pin = Some(Zeroizing::new("1234".into()));
         app.tkotp.loaded = true;
-        app.tkotp.rows = vec![row(0, "GitHub:me", OtpKind::Totp)];
-        app.tkotp.codes_failed = true;
-        app.tkotp_apply_error(&TrustKeyError::Hid("timeout".into()), true);
-        assert!(app.tkotp.pin.is_some());
-        assert!(app.tkotp_codes_due(1_000).is_empty());
+        app.tkotp.rows = vec![
+            row(0, "GitHub:me", OtpKind::Totp),
+            row(1, "Bank:me", OtpKind::Totp),
+        ];
+        app.tkotp_codes_read(CodesRead {
+            at: 1_020,
+            codes: vec![(0, "GitHub:me".into(), "111111".into())],
+            skipped: vec![(1, TrustKeyError::Ctap(CtapError::StatusCode(0x2E)))],
+        });
+        assert_eq!(app.tkotp.rows[0].code.as_deref(), Some("111111"));
+        assert_eq!(app.tkotp.rows[1].code, None);
+        assert!(app
+            .tkotp
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("Bank:me")));
+        assert!(app.tkotp_codes_due(1_049).is_empty());
+        assert_eq!(app.tkotp_codes_due(1_050), vec![0, 1]);
+
+        // A read with nothing skipped clears the wait.
+        app.tkotp_codes_read(CodesRead {
+            at: 1_050,
+            codes: vec![(1, "Bank:me".into(), "222222".into())],
+            skipped: Vec::new(),
+        });
+        assert_eq!(app.tkotp.codes_failed, None);
+    }
+
+    /// An import's refusal locks only the tab whose PIN it sent: a PIN
+    /// typed in the dialog locks nothing.
+    #[test]
+    fn an_import_refusal_locks_only_the_tab_that_lent_the_pin() {
+        let refused = TrustKeyError::Ctap(CtapError::StatusCode(0x31));
+        let id: crate::DeviceId = "serial:TK".into();
+        let held = || {
+            let mut app = App {
+                selected_device: Some(id.clone()),
+                ..App::default()
+            };
+            app.tkotp.pin = Some(Zeroizing::new("1234".into()));
+            app
+        };
+        let mut app = held();
+        app.tkotp_import_refused(TkPinSource::Typed, &id, &refused);
+        assert!(app.tkotp.pin.is_some(), "a typed PIN locks no tab");
+        app.tkotp_import_refused(TkPinSource::Tab, &"serial:OTHER".into(), &refused);
+        assert!(app.tkotp.pin.is_some(), "another key's refusal");
+        app.tkotp_import_refused(TkPinSource::Tab, &id, &refused);
+        assert!(app.tkotp.pin.is_none());
     }
 
     #[test]

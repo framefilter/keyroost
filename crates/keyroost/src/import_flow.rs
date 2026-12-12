@@ -23,6 +23,7 @@ use keyroost_import::{Format, ImportFile, OtpKind};
 use keyroost_transport::import::molto_existing;
 
 use crate::otp_pane::{otp_target_for, OtpTransportSel};
+use crate::tkotp_pane::TkPinSource;
 use crate::ui::device::{CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
@@ -385,8 +386,7 @@ pub enum ImportBlock {
     Reading,
     /// The preview couldn't read the key.
     KeyNotRead,
-    /// The OATH password / OTP PIN is needed (for a TrustKey key, the PIN
-    /// its tab holds).
+    /// The OATH password / OTP PIN / FIDO2 PIN (TrustKey) is needed.
     Locked(StoreKind),
     /// The chosen Molto2's session isn't open yet (choosing it selects it,
     /// which opens the session).
@@ -484,7 +484,10 @@ impl ImportBlock {
             Self::KeyNotRead => "keyroost couldn't read this key. Check that it's connected, \
                  then click Try again."
                 .to_owned(),
-            Self::Locked(StoreKind::TrustKeyOtp) => crate::tkotp_pane::UNLOCK_TAB_FIRST.to_owned(),
+            Self::Locked(StoreKind::TrustKeyOtp) => {
+                "This key's codes are protected by a PIN. Enter its FIDO2 PIN and click Unlock."
+                    .to_owned()
+            }
             Self::Locked(StoreKind::Token2Otp) => {
                 "This key's codes are protected by a PIN. Enter its OTP PIN and click Unlock."
                     .to_owned()
@@ -995,13 +998,31 @@ impl App {
         None
     }
 
-    /// The FIDO2 PIN for a TrustKey `dest`: the one its TrustKey OTP tab
-    /// holds, for the selected key only. The import never asks for it.
-    pub(crate) fn import_tkotp_pin(&self, dest: &DestKey) -> Option<zeroize::Zeroizing<String>> {
-        if self.selected_device.as_ref() == Some(&dest.device) {
-            return self.tkotp.pin.clone();
+    /// The FIDO2 PIN to send to a TrustKey `dest`, and where it came from:
+    /// typed in the dialog, else the one its TrustKey OTP tab holds, else
+    /// the FIDO2 tab's session PIN (both only for the selected key, which
+    /// is the one those tabs belong to).
+    pub(crate) fn import_tkotp_pin(
+        &self,
+        d: &ImportDialog,
+        dest: &DestKey,
+    ) -> Option<(zeroize::Zeroizing<String>, TkPinSource)> {
+        if !d.dest_secret.is_empty() {
+            return Some((
+                zeroize::Zeroizing::new(d.dest_secret.clone()),
+                TkPinSource::Typed,
+            ));
         }
-        None
+        if self.selected_device.as_ref() != Some(&dest.device) {
+            return None;
+        }
+        if let Some(pin) = self.tkotp.pin.clone() {
+            return Some((pin, TkPinSource::Tab));
+        }
+        self.fido_session()
+            .and_then(|s| s.unlock.pin())
+            .filter(|pin| !pin.is_empty())
+            .map(|pin| (pin.clone(), TkPinSource::Fido))
     }
 
     /// The OTP endpoint of `dev`: the pane's transport choice when it is the
@@ -1031,6 +1052,7 @@ impl App {
         };
         let oath_pw = self.import_oath_password(d, &dest);
         let otp_pin = self.import_otp_pin(d, &dest);
+        let tk_pin = self.import_tkotp_pin(d, &dest);
         let job: Box<dyn FnOnce() -> Preview + Send> = match dest.store {
             StoreKind::Molto2 => return,
             StoreKind::Oath => {
@@ -1117,9 +1139,9 @@ impl App {
                 })
             }
             StoreKind::TrustKeyOtp => {
-                // Only with the PIN the tab holds: nothing is read into a
-                // plan before it.
-                let Some(pin) = self.import_tkotp_pin(&dest) else {
+                // The key lists nothing without the PIN: asked for in the
+                // dialog when no tab holds it.
+                let Some((pin, source)) = tk_pin else {
                     self.import_set_preview(id, &dest, Preview::Locked);
                     return;
                 };
@@ -1143,8 +1165,9 @@ impl App {
                         let preview = match read {
                             Ok((ex, _)) => Preview::Read(ex, OathSeen::default()),
                             Err(e) if crate::tkotp_pane::drops_pin(&e) => {
-                                // The tab's PIN is dropped, as the tab would.
-                                app.tkotp_refused_for(&dest.device, &e);
+                                // A tab's PIN is dropped there, as that tab
+                                // would; a typed one only from the field.
+                                app.tkotp_import_refused(source, &dest.device, &e);
                                 Preview::Refused(crate::tkotp_pane::error_text(&e))
                             }
                             Err(e) => Preview::Failed(crate::tkotp_pane::error_text(&e)),
@@ -1331,6 +1354,7 @@ impl App {
         let timeout = d.molto_timeout.to_proto();
         let oath_pw = self.import_oath_password(d, &dest);
         let otp_pin = self.import_otp_pin(d, &dest);
+        let tk_pin = self.import_tkotp_pin(d, &dest);
         let progress = Arc::new(Mutex::new((0usize, shown.writes().count())));
         let counter = progress.clone();
         let on_progress = move |done: usize, total: usize, _row: &PlanRow| {
@@ -1542,8 +1566,13 @@ impl App {
                 })
             }
             StoreKind::TrustKeyOtp => {
-                let Some(pin) = self.import_tkotp_pin(&dest) else {
-                    self.import_add_refused(crate::tkotp_pane::UNLOCK_TAB_FIRST);
+                let Some((pin, source)) = tk_pin else {
+                    // The PIN went (a tab locked) since the preview: ask
+                    // for it again.
+                    if let Some(d) = self.import_flow.dialog.as_mut() {
+                        d.existing = None;
+                        d.dest_locked = true;
+                    }
                     return;
                 };
                 let Some(path) = dev.hid_path.clone() else {
@@ -1575,6 +1604,7 @@ impl App {
                                     let text = crate::tkotp_pane::error_text(&e);
                                     if crate::tkotp_pane::drops_pin(&e) {
                                         refused = Some(e);
+                                        return Added::Refused(text);
                                     }
                                     return Added::Failed(text);
                                 }
@@ -1598,7 +1628,7 @@ impl App {
                     drop(pin);
                     Box::new(move |app: &mut App| {
                         if let Some(e) = &refused {
-                            app.tkotp_refused_for(&dest.device, e);
+                            app.tkotp_import_refused(source, &dest.device, e);
                         }
                         app.import_finish(id, &dest, added)
                     })
@@ -1963,12 +1993,10 @@ impl App {
                         }
                         None => {}
                     }
-                    // A TrustKey key's PIN comes from its tab, never typed
-                    // here: the reason line says to unlock the tab.
-                    let tab_pin = d.dest.as_ref().map(|k| k.store) == Some(StoreKind::TrustKeyOtp);
-                    if d.dest_locked && !tab_pin {
+                    if d.dest_locked {
                         let what = match d.dest.as_ref().map(|k| k.store) {
                             Some(StoreKind::Token2Otp) => "OTP PIN:",
+                            Some(StoreKind::TrustKeyOtp) => "FIDO2 PIN:",
                             _ => "OATH password:",
                         };
                         ui.add_space(6.0);
@@ -2435,25 +2463,53 @@ mod tests {
         );
     }
 
-    /// A TrustKey key takes codes only with the PIN its tab holds: the
-    /// import never asks for it, and says to unlock the tab.
+    /// A TrustKey destination unlocks in the dialog as a Token2 one does.
+    /// The PIN comes from the dialog's field first, then the TrustKey OTP
+    /// tab's held PIN, then the FIDO2 tab's session PIN, the tabs' only for
+    /// the key they belong to (the selected one).
     #[test]
-    fn a_trustkey_destination_needs_the_unlocked_tab() {
+    fn a_trustkey_destination_takes_the_typed_then_the_tabs_pin() {
         assert_eq!(
             ImportBlock::Locked(StoreKind::TrustKeyOtp).message(),
-            "Unlock the TrustKey OTP tab first."
+            "This key's codes are protected by a PIN. Enter its FIDO2 PIN and click Unlock."
         );
         let mut app = App::default();
         let key = dk("trustkey", StoreKind::TrustKeyOtp);
-        assert!(app.import_tkotp_pin(&key).is_none());
-        app.tkotp.pin = Some(zeroize::Zeroizing::new("1234".into()));
-        // Held for another key than the one selected: not this key's PIN.
-        assert!(app.import_tkotp_pin(&key).is_none());
+        let mut d = ImportDialog::default();
+        let got = |app: &App, d: &ImportDialog| {
+            app.import_tkotp_pin(d, &key)
+                .map(|(p, s)| (p.as_str().to_owned(), s))
+        };
+        assert_eq!(got(&app, &d), None);
+
+        // The FIDO2 tab's PIN, for the selected key only.
+        app.security_keys.session = Some(crate::UnlockedSession {
+            token: keyroost_ctap::client_pin::PinUvAuthToken {
+                protocol: 2,
+                token: vec![7; 32],
+            },
+            metadata: keyroost_ctap::cred_mgmt::CredsMetadata {
+                existing_count: 0,
+                max_remaining: 0,
+            },
+            rps: Arc::new(Vec::new()),
+            fingerprints: None,
+            unlock: crate::SessionUnlock::Pin(zeroize::Zeroizing::new("fido".into())),
+        });
+        app.security_keys.session_device = Some(key.device.clone());
+        assert_eq!(got(&app, &d), None, "another key is selected");
         app.selected_device = Some(key.device.clone());
-        assert_eq!(
-            app.import_tkotp_pin(&key).as_deref().map(|p| p.as_str()),
-            Some("1234")
-        );
+        assert_eq!(got(&app, &d), Some(("fido".into(), TkPinSource::Fido)));
+
+        // The TrustKey tab's held PIN before it.
+        app.tkotp.pin = Some(zeroize::Zeroizing::new("tab".into()));
+        assert_eq!(got(&app, &d), Some(("tab".into(), TkPinSource::Tab)));
+
+        // A typed PIN first, for any TrustKey key, selected or not.
+        d.dest_secret = "typed".into();
+        assert_eq!(got(&app, &d), Some(("typed".into(), TkPinSource::Typed)));
+        app.selected_device = None;
+        assert_eq!(got(&app, &d), Some(("typed".into(), TkPinSource::Typed)));
     }
 
     #[test]
