@@ -667,7 +667,21 @@ pub(crate) fn run_trustkey_import(
     let again = how.plan(&import, Store::TrustKeyOtp, existing);
     recheck(&first, &again)?;
     let mut writer = TrustKeyImportStore::new(&mut session, &listing);
-    write_and_report(&import, &again, &mut writer)
+    let written = write_and_report(&import, &again, &mut writer);
+    trustkey_written(written, writer.auth_rejected())
+}
+
+/// A TrustKey import's result: when the key refused keyroost's signature on
+/// a write, the stop line is followed by the line asking for `--debug`
+/// output, as every other `trustkey` command's error is.
+fn trustkey_written(
+    written: Result<(), Box<dyn Error>>,
+    auth_rejected: bool,
+) -> Result<(), Box<dyn Error>> {
+    match written {
+        Err(e) if auth_rejected => Err(crate::trustkey_cmd::followed_by_auth_hint(e)),
+        other => other,
+    }
 }
 
 /// The name column never grows past this many characters, so a long name
@@ -840,7 +854,12 @@ pub(crate) fn preview_lines(
         "{on_key}{} will be added, {} replaced, {} left as is, {} skipped.",
         c.add, c.replace, c.exists, c.skip
     ));
-    out.extend(plan.notes.iter().map(|n| format!("Note: {n}")));
+    // A note may carry a name from the key or the file.
+    out.extend(
+        plan.notes
+            .iter()
+            .map(|n| format!("Note: {}", sanitize_terminal(&n.to_string()))),
+    );
     if let Some(why) = view.unread {
         out.push(format!("Note: {}", sanitize_terminal(why)));
     }
@@ -1434,5 +1453,20 @@ mod tests {
         );
         assert_eq!(real.entries[1].error.as_deref(), Some("no"));
         assert_eq!(real.stopped.as_deref(), Some("no"));
+    }
+
+    /// `trustkey import`'s stop line gets the `--debug` request only when the
+    /// key refused keyroost's signature on a write.
+    #[test]
+    fn a_refused_trustkey_signature_on_a_write_adds_the_debug_hint() {
+        let stop = || -> Result<(), Box<dyn Error>> { Err("the key refused it".into()) };
+        let e = trustkey_written(stop(), true).unwrap_err().to_string();
+        assert!(e.starts_with("the key refused it\n"), "{e}");
+        assert!(e.ends_with("run with --debug."), "{e}");
+        assert_eq!(
+            trustkey_written(stop(), false).unwrap_err().to_string(),
+            "the key refused it"
+        );
+        assert!(trustkey_written(Ok(()), true).is_ok());
     }
 }

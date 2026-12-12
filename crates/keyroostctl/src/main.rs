@@ -200,9 +200,9 @@ enum Cmd {
     },
     /// Show codes and manage the OTP accounts on a TrustKey B210H.
     ///
-    /// Talks to the key over USB (HID), with its FIDO2 PIN. List accounts,
-    /// print a code, add, import or delete accounts, and set the HOTP
-    /// account the key types on a short touch. This is TrustKey's own OTP
+    /// Talks to the key over USB (HID), with its FIDO2 PIN (all but `info`).
+    /// List accounts, print a code, add, import or delete accounts, and set
+    /// the HOTP account the key types on a short touch. This is TrustKey's own OTP
     /// storage, distinct from the Yubico/Trussed applet the `oath` group
     /// manages.
     Trustkey {

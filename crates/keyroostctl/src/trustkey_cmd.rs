@@ -14,7 +14,7 @@ use clap::Subcommand;
 use keyroost_ctap::trustkey::{self as tk, Account, OtpKind, TouchAssignments};
 use keyroost_import::entry::HashAlg;
 use keyroost_import::plan::{
-    limits, trustkey_account, trustkey_checked_name, trustkey_name, trustkey_refusal, Store,
+    limits, trustkey_account, trustkey_checked_name, trustkey_name, trustkey_refusal, Skip, Store,
 };
 use keyroost_resolve::{Device, Need};
 use keyroost_transport::{TrustKeyError, TrustKeyListing, TrustKeySession};
@@ -228,9 +228,16 @@ pub(crate) fn run_trustkey(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(),
 /// `e`, followed on its own line by [`hint_for`]'s line when it has one.
 fn with_hint(e: Box<dyn Error>) -> Box<dyn Error> {
     match e.downcast_ref::<TrustKeyError>().and_then(hint_for) {
-        Some(hint) => format!("{e}\n{hint}").into(),
+        Some(_) => followed_by_auth_hint(e),
         None => e,
     }
+}
+
+/// `e`, followed on its own line by the request for `--debug` output: for
+/// an error that comes from a refused signature but no longer carries its
+/// type (an import's stop line).
+pub(crate) fn followed_by_auth_hint(e: Box<dyn Error>) -> Box<dyn Error> {
+    format!("{e}\n{AUTH_REJECTED_HINT}").into()
 }
 
 /// The line said after a TrustKey error, when there is one: only a refused
@@ -262,8 +269,19 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             let (dev, pin) = select_with_pin(path, pin.as_ref())?;
             let mut session = open_unlocked(&dev, &pin)?;
             let listing = session.list()?;
-            let touch = session.touch()?;
-            print_list(&listing, &touch)?;
+            // The accounts are shown even when the touch setting can't be
+            // read; that read's error goes to stderr.
+            let touch = match session.touch() {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    crate::output::warn(&format!(
+                        "the touch setting couldn't be read: {}",
+                        with_hint(e.into())
+                    ));
+                    None
+                }
+            };
+            print_list(&listing, touch.as_ref())?;
         }
         TrustKeyCmd::Code {
             app,
@@ -322,12 +340,10 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             let secret = crate::decode_seed(&seed_text.text()?, *encoding)?;
             let max = limits(Store::TrustKeyOtp).secret_max.unwrap_or(usize::MAX);
             if secret.len() > max {
-                return Err(format!(
-                    "the secret is {} bytes; keyroost writes secrets of up to {max} bytes to \
-                     a TrustKey key",
-                    secret.len()
-                )
-                .into());
+                let len = secret.len();
+                return Err(Skip::SecretLength { len, max }
+                    .reason(Store::TrustKeyOtp)
+                    .into());
             }
             let pin = pin.read(&mut sec)?.text()?;
             crate::prompt::reverify_if_asked(&dev, sec.prompted())?;
@@ -586,7 +602,13 @@ fn touch_word(a: &Account, touch: &TouchAssignments) -> &'static str {
     }
 }
 
-fn print_list(listing: &TrustKeyListing, touch: &TouchAssignments) -> Result<(), Box<dyn Error>> {
+/// `trustkey list`'s output. `touch` is `None` when the touch setting
+/// couldn't be read: the accounts are listed without a touch marker, then
+/// `HOTP-on-touch: (unavailable)` (in JSON, `hotp_on_touch` is `null`).
+fn print_list(
+    listing: &TrustKeyListing,
+    touch: Option<&TouchAssignments>,
+) -> Result<(), Box<dyn Error>> {
     if json_output() {
         let accounts = listing
             .accounts
@@ -606,19 +628,32 @@ fn print_list(listing: &TrustKeyListing, touch: &TouchAssignments) -> Result<(),
                         a.period
                     },
                     digits: a.digits,
-                    hotp_on_touch: touch_word(a, touch),
+                    hotp_on_touch: touch.map(|t| touch_word(a, t)),
                 }
             })
             .collect();
         return emit_json(&json_out::AccountsJson { accounts });
     }
-    if listing.accounts.is_empty() {
-        outln!("(no TrustKey OTP accounts)");
-    }
-    for a in &listing.accounts {
-        outln!("{}", list_line(a, touch));
+    for line in list_lines(listing, touch) {
+        outln!("{line}");
     }
     Ok(())
+}
+
+/// `trustkey list`'s text lines (see [`print_list`]).
+fn list_lines(listing: &TrustKeyListing, touch: Option<&TouchAssignments>) -> Vec<String> {
+    let mut lines: Vec<String> = listing
+        .accounts
+        .iter()
+        .map(|a| list_line(a, touch.unwrap_or(&TouchAssignments::default())))
+        .collect();
+    if lines.is_empty() {
+        lines.push("(no TrustKey OTP accounts)".to_owned());
+    }
+    if touch.is_none() {
+        lines.push("HOTP-on-touch: (unavailable)".to_owned());
+    }
+    lines
 }
 
 /// The account `--app` / `--account` names, narrowed by `--slot`. The name
@@ -759,15 +794,47 @@ mod tests {
     }
 
     #[test]
+    fn list_shows_the_accounts_when_the_touch_setting_is_unread() {
+        let l = listing(vec![hotp(1, "HOTP Test")]);
+        let on = TouchAssignments {
+            short_touch: Some(1),
+            key6_unknown: None,
+        };
+        assert_eq!(
+            list_lines(&l, Some(&on)),
+            ["HOTP Test  [HOTP/SHA1]  (slot 1)  (HOTP-on-touch)"]
+        );
+        assert_eq!(
+            list_lines(&l, None),
+            [
+                "HOTP Test  [HOTP/SHA1]  (slot 1)",
+                "HOTP-on-touch: (unavailable)"
+            ]
+        );
+        assert_eq!(
+            list_lines(&listing(vec![]), Some(&on)),
+            ["(no TrustKey OTP accounts)"]
+        );
+    }
+
+    #[test]
     fn manager_written_names_list_and_match_as_accounts() {
         let l = listing(vec![
             totp(0, "TOTP Test"),
             totp(1, "GitHub:me"),
             totp(2, "\u{1b}[2Jx"),
+            totp(3, "Bänk"),
         ]);
+        let none = TouchAssignments::default();
         assert_eq!(find_account(&l, "", "TOTP Test", None).unwrap().slot, 0);
         assert_eq!(find_account(&l, "GitHub", "me", None).unwrap().slot, 1);
-        assert!(!list_line(&l.accounts[2], &TouchAssignments::default()).contains('\u{1b}'));
+        assert!(!list_line(&l.accounts[2], &none).contains('\u{1b}'));
+        // A non-ASCII name lists unchanged and is found as an account.
+        assert_eq!(find_account(&l, "", "Bänk", None).unwrap().slot, 3);
+        assert_eq!(
+            list_line(&l.accounts[3], &none),
+            "Bänk  [TOTP/SHA1]  30s  (slot 3)"
+        );
     }
 
     #[test]

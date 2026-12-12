@@ -571,6 +571,7 @@ pub struct TrustKeyImportStore<'a, T: CtapTransport> {
     session: &'a mut TrustKeySession<T>,
     accounts: Vec<tk::Account>,
     capacity: u64,
+    auth_rejected: bool,
 }
 
 impl<'a, T: CtapTransport> TrustKeyImportStore<'a, T> {
@@ -581,7 +582,24 @@ impl<'a, T: CtapTransport> TrustKeyImportStore<'a, T> {
             session,
             accounts: listing.accounts.clone(),
             capacity: listing.capacity.unwrap_or(tk::SLOTS_SEEN),
+            auth_rejected: false,
         }
+    }
+
+    /// Whether the key refused keyroost's signed request
+    /// ([`TrustKeyError::AuthRejected`]) on a write. The run's report only
+    /// carries the error's text, so a front end asks here before it adds
+    /// what it says about that refusal.
+    pub fn auth_rejected(&self) -> bool {
+        self.auth_rejected
+    }
+
+    /// A session error as the run reports it, noting a refused signature.
+    fn failed(&mut self, e: TrustKeyError) -> StoreError {
+        if matches!(e, TrustKeyError::AuthRejected) {
+            self.auth_rejected = true;
+        }
+        StoreError::Failed(e.to_string())
     }
 }
 
@@ -622,15 +640,15 @@ impl<T: CtapTransport> CodeStore for TrustKeyImportStore<'_, T> {
             return Err(StoreError::Failed(refusal));
         }
         let slot = tk::first_free_slot(&self.accounts, self.capacity).ok_or(StoreError::Full)?;
-        self.session
-            .add(&tk::NewAccount {
-                slot,
-                name: n,
-                kind,
-                digits: entry.digits,
-                secret: &entry.secret,
-            })
-            .map_err(|e| StoreError::Failed(e.to_string()))?;
+        if let Err(e) = self.session.add(&tk::NewAccount {
+            slot,
+            name: n,
+            kind,
+            digits: entry.digits,
+            secret: &entry.secret,
+        }) {
+            return Err(self.failed(e));
+        }
         self.accounts.push(tk::Account {
             slot,
             name: n.to_owned(),
@@ -651,9 +669,9 @@ impl<T: CtapTransport> CodeStore for TrustKeyImportStore<'_, T> {
             .map(|a| a.slot)
             .collect();
         for slot in slots {
-            self.session
-                .delete(slot)
-                .map_err(|e| StoreError::Failed(e.to_string()))?;
+            if let Err(e) = self.session.delete(slot) {
+                return Err(self.failed(e));
+            }
             self.accounts.retain(|a| a.slot != slot);
         }
         Ok(())
@@ -2504,6 +2522,41 @@ mod tests {
             tk_params(&sent[2]),
             keyroost_ctap::trustkey::delete_params(2)
         );
+    }
+
+    /// A refused signature on a write fails that write (the run stops; nothing
+    /// is retried) and is remembered, so the CLI can add its `--debug` line.
+    #[test]
+    fn trustkey_import_store_remembers_a_refused_signature() {
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let script = TkScript {
+            answers: [crate::trustkey::B210H_GET_INFO_HEX, "33"]
+                .iter()
+                .map(|a| unhex(a))
+                .collect(),
+            sent: sent.clone(),
+        };
+        let mut session = TrustKeySession::with_transport(script).expect("a B210H");
+        session.unlock_with_token(keyroost_ctap::client_pin::PinUvAuthToken {
+            protocol: 1,
+            token: vec![7; 32],
+        });
+        let listing = TrustKeyListing {
+            accounts: vec![],
+            capacity: Some(50),
+        };
+        let mut store = TrustKeyImportStore::new(&mut session, &listing);
+        assert!(!store.auth_rejected());
+        let mut e = entry(OtpKind::Totp { period: 30 });
+        e.hash = HashAlg::Sha1;
+        e.digits = 6;
+        let r = store.add(&StoredName::TrustKey("C".to_owned()), &e, false);
+        assert!(
+            matches!(&r, Err(StoreError::Failed(m)) if m.contains("CTAP2_ERR_PIN_AUTH_INVALID")),
+            "{r:?}"
+        );
+        assert!(store.auth_rejected());
+        assert_eq!(sent.borrow().len(), 2, "getInfo and the one add");
     }
 
     #[test]

@@ -430,6 +430,9 @@ pub enum Note {
     /// A CanoKey adds one to an HOTP counter before computing a code, so an
     /// account whose first code is counter 0 starts at 1 there.
     CanoKeyHotpStartsAtOne,
+    /// A replaced name is in `slots` slots on a TrustKey key (another tool
+    /// wrote it more than once); replacing it removes every one.
+    ReplacesSeveral { name: String, slots: usize },
 }
 
 impl core::fmt::Display for Note {
@@ -461,6 +464,11 @@ impl core::fmt::Display for Note {
             ),
             Note::MoltoReplacesSlots => f.write_str("Slots already in use will be replaced."),
             Note::CanoKeyHotpStartsAtOne => f.write_str(CANOKEY_HOTP_STARTS_AT_ONE),
+            Note::ReplacesSeveral { name, slots } => write!(
+                f,
+                "{:?} is in {} slots on the key; replacing it removes all {}.",
+                name, slots, slots
+            ),
         }
     }
 }
@@ -1267,7 +1275,10 @@ pub fn plan(file: &ImportFile, target: &Target) -> Plan {
         }
     }
 
-    let notes = notes_for(store, &rows, capacity, existing.hidden, file);
+    let mut notes = notes_for(store, &rows, capacity, existing.hidden, file);
+    if store == Store::TrustKeyOtp {
+        notes.extend(replaces_several(&rows, existing));
+    }
     Plan {
         store,
         rows,
@@ -1307,6 +1318,22 @@ pub const CANOKEY_HOTP_STARTS_AT_ONE: &str =
      counter before it computes a code, so its first code is the service's \
      second. Services usually accept a code a few steps ahead and catch up; if \
      one refuses the first code, it doesn't accept codes ahead of its count.";
+
+/// [`Note::ReplacesSeveral`] for each replaced name the key holds more than
+/// once, in row order.
+fn replaces_several(rows: &[PlanRow], existing: &Existing) -> Vec<Note> {
+    rows.iter()
+        .filter(|r| r.verdict == Verdict::Replace)
+        .filter_map(|r| r.name.as_ref())
+        .filter_map(|n| {
+            let slots = existing.names.iter().filter(|x| *x == n).count();
+            (slots > 1).then(|| Note::ReplacesSeveral {
+                name: n.to_string(),
+                slots,
+            })
+        })
+        .collect()
+}
 
 /// Whether a row that writes is an HOTP entry with counter 0.
 fn writes_hotp_from_zero(rows: &[PlanRow], file: &ImportFile) -> bool {
@@ -2858,5 +2885,32 @@ mod tests {
         let p = plan(&f, &target(tk, on_key, true));
         assert_eq!(verdicts(&p), vec![Verdict::Replace, Verdict::Add]);
         assert!(p.notes.contains(&Note::ReplaceMayLoseOld));
+        assert!(!p
+            .notes
+            .iter()
+            .any(|n| matches!(n, Note::ReplacesSeveral { .. })));
+    }
+
+    #[test]
+    fn trustkey_replace_says_when_it_removes_more_than_one_slot() {
+        let tk = Store::TrustKeyOtp;
+        let twice = vec![
+            StoredName::TrustKey("GitHub:alice".to_owned()),
+            StoredName::TrustKey("GitHub:alice".to_owned()),
+        ];
+        let f = file(vec![simple("GitHub", "alice")]);
+        let p = plan(&f, &target(tk, twice.clone(), true));
+        let note = Note::ReplacesSeveral {
+            name: "GitHub:alice".to_owned(),
+            slots: 2,
+        };
+        assert!(p.notes.contains(&note), "{:?}", p.notes);
+        assert_eq!(
+            note.to_string(),
+            "\"GitHub:alice\" is in 2 slots on the key; replacing it removes all 2."
+        );
+        // Left as is without --replace: nothing is removed, nothing said.
+        let p = plan(&f, &target(tk, twice, false));
+        assert!(!p.notes.contains(&note));
     }
 }

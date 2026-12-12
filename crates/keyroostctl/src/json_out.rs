@@ -518,8 +518,9 @@ pub(crate) struct TrustKeyAccountJson {
     pub digits: u8,
     /// "short-touch" when the key types this account's code on a short
     /// touch, "unknown-setting" when Configure Touch's other assignment
-    /// (not known to keyroost) names it, else "none".
-    pub hotp_on_touch: &'static str,
+    /// (not known to keyroost) names it, else "none"; `null` when the touch
+    /// setting couldn't be read.
+    pub hotp_on_touch: Option<&'static str>,
 }
 
 /// `keyroostctl trustkey --json info` — the key's firmware and own serial.
