@@ -10,8 +10,8 @@
   tabs now say so, as the Feitian OTP tab does, instead of dropping the
   code unseen. The On-device OTP list's own refresh at the end of a window
   is no longer skipped when another read is running at that moment.
-  ([#322])
+  ([#325])
 - Library API (`keyroost-transport`): new
   `FeitianOtpSession::calculate_totp_in_window`, which reads a code for a
   given time, a later window included, and refuses one whose window ended
-  while the key waited for the touch. ([#322])
+  while the key waited for the touch. ([#325])
