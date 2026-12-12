@@ -294,6 +294,10 @@ pub fn add_params(a: &NewAccount<'_>) -> Result<Value, CtapError> {
             Value::UInt(CONFIRMED_PERIOD.into()),
         ),
         (Value::UInt(ACC_DIGITS), Value::UInt(a.digits.into())),
+        // The seed stays the last field: `cbor::encode` grows its buffer as
+        // it goes, and `otp_request` / `auth_message` leave no unwiped copy
+        // only because nothing is encoded after the seed. A field added
+        // after it would leave a copy in a freed, unwiped buffer.
         (Value::UInt(ACC_SECRET), Value::Bytes(a.secret.to_vec())),
     ]))
 }
@@ -855,6 +859,13 @@ mod tests {
             7
         );
         assert_eq!(parse_list_next(&h(NEXT_8)).unwrap().digits, 8);
+        // NEXT_HOTP without key 5: the period reads as absent.
+        assert_eq!(
+            parse_list_next(&h("00a101a501010269484f54502054657374030104010606"))
+                .unwrap()
+                .period,
+            None
+        );
     }
 
     #[test]
@@ -882,6 +893,11 @@ mod tests {
             parse_touch(&h("00a1051820")),
             Err(CtapError::InvalidResponseShape(_))
         ));
+        // Key 5 = -2, neither a slot nor -1.
+        assert!(matches!(
+            parse_touch(&h("00a205210620")),
+            Err(CtapError::InvalidResponseShape(_))
+        ));
         // Key 5 = 300, past any slot.
         assert!(matches!(
             parse_touch(&h("00a20519012c0620")),
@@ -901,6 +917,13 @@ mod tests {
             parse_list_begin(&h("00a20202031832")),
             Err(CtapError::InvalidResponseShape(_))
         ));
+        // An account, but a total of 0.
+        assert!(matches!(
+            parse_list_begin(&h(
+                "00a301a601000269544f545020546573740302040105181e06060200031832"
+            )),
+            Err(CtapError::InvalidResponseShape(_))
+        ));
     }
 
     #[test]
@@ -912,6 +935,8 @@ mod tests {
         assert_eq!(format_code(42, 8).as_deref(), Some("00000042"));
         assert_eq!(format_code(4321, 6).as_deref(), Some("004321"));
         assert_eq!(format_code(1_000_000, 6), None);
+        assert_eq!(format_code(1, 0), None);
+        assert_eq!(format_code(1, 11), None);
     }
 
     #[test]
@@ -925,6 +950,16 @@ mod tests {
             parse_status_only(&[]),
             Err(CtapError::EmptyResponse)
         ));
+        // A non-zero status reaches the parsers that read a body too.
+        assert!(matches!(
+            parse_calculate(&[0x33], 6),
+            Err(CtapError::StatusCode(0x33))
+        ));
+        // A body that is not a map.
+        assert!(matches!(
+            parse_firmware_version(&h("0001")),
+            Err(CtapError::InvalidResponseShape(_))
+        ));
     }
 
     #[test]
@@ -937,11 +972,26 @@ mod tests {
             digits,
             secret,
         };
-        assert!(add_params(&n("x", OtpKind::Other(3), 6, &s)).is_err());
-        assert!(add_params(&n("", OtpKind::Totp, 6, &s)).is_err());
-        assert!(add_params(&n("x", OtpKind::Totp, 6, &[])).is_err());
-        assert!(add_params(&n("x", OtpKind::Totp, 5, &s)).is_err());
-        assert!(add_params(&n("x", OtpKind::Totp, 9, &s)).is_err());
+        assert!(matches!(
+            add_params(&n("x", OtpKind::Other(3), 6, &s)),
+            Err(CtapError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            add_params(&n("", OtpKind::Totp, 6, &s)),
+            Err(CtapError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            add_params(&n("x", OtpKind::Totp, 6, &[])),
+            Err(CtapError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            add_params(&n("x", OtpKind::Totp, 5, &s)),
+            Err(CtapError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            add_params(&n("x", OtpKind::Totp, 9, &s)),
+            Err(CtapError::InvalidArgument(_))
+        ));
         assert!(add_params(&n("x", OtpKind::Hotp, 8, &s)).is_ok());
     }
 
