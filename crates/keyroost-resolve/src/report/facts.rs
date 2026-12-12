@@ -184,6 +184,17 @@ pub struct FeitianOtpFacts {
     pub version: Option<(u8, u8, u8)>,
 }
 
+/// The TrustKey B210H's OTP part: what its `0xBE` info command answers,
+/// read without a PIN. No `Debug`: it holds the key's full serial.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct TrustKeyOtpFacts {
+    pub firmware: Option<String>,
+    /// The key's own serial, in full; shortened when rendered. Not compared
+    /// with the USB serial, whose format differs.
+    pub serial: Option<String>,
+}
+
 /// The CanoKey admin applet.
 #[derive(Clone, Debug, Default)]
 #[non_exhaustive]
@@ -239,6 +250,7 @@ pub struct KeyFacts {
     pub openpgp: Option<PartOutcome<OpenPgpFacts>>,
     pub piv: Option<PartOutcome<PivFacts>>,
     pub feitian_otp: Option<PartOutcome<FeitianOtpFacts>>,
+    pub trustkey_otp: Option<PartOutcome<TrustKeyOtpFacts>>,
     pub canokey: Option<PartOutcome<CanoKeyFacts>>,
     pub molto: Option<PartOutcome<MoltoFacts>>,
     pub prog: Option<PartOutcome<ProgFacts>>,

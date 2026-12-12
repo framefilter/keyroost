@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
-    PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
+    PartOutcome, PivFacts, ProgFacts, TrustKeyOtpFacts, UsbFacts, YubiKeyOtpFacts,
 };
 use super::redact::{
     redact_device_text, sanitize_text, serial_agreement, shorten_serial, KnownSerials,
@@ -332,6 +332,16 @@ fn feitian_rows(f: &FeitianOtpFacts) -> Rows {
     r
 }
 
+fn trustkey_rows(f: &TrustKeyOtpFacts) -> Rows {
+    let mut r = Rows::default();
+    r.add("Firmware", or_unavailable(f.firmware.clone()));
+    r.add(
+        "Serial",
+        or_unavailable(f.serial.as_deref().map(shorten_serial)),
+    );
+    r
+}
+
 fn canokey_rows(f: &CanoKeyFacts) -> Rows {
     let mut r = Rows::default();
     r.add("Firmware", or_unavailable(f.firmware.clone()));
@@ -457,6 +467,13 @@ pub fn render_key(f: &KeyFacts) -> String {
         "Feitian OTP",
         f.feitian_otp.as_ref(),
         feitian_rows,
+    );
+    push_part(
+        &mut out,
+        k,
+        "TrustKey OTP",
+        f.trustkey_otp.as_ref(),
+        trustkey_rows,
     );
     push_part(&mut out, k, "CanoKey", f.canokey.as_ref(), canokey_rows);
     push_part(
@@ -910,6 +927,28 @@ mod tests {
         assert_eq!(
             row(&render_key(&f), "ATR"),
             Some("(unavailable: card removed)")
+        );
+    }
+
+    #[test]
+    fn trustkey_block_shows_firmware_and_a_shortened_serial() {
+        let mut f = base();
+        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts {
+            firmware: Some("202.21.137".into()),
+            serial: Some("TKTEST000000000042".into()),
+        }));
+        let text = render_key(&f);
+        assert_eq!(
+            block(&text, "TrustKey OTP"),
+            ["Firmware: 202.21.137", "Serial:   18 chars, ends …0042"]
+        );
+        assert!(!text.contains("TKTEST000000000042"), "{text}");
+
+        // A read that gave nothing says so on its row.
+        f.trustkey_otp = Some(PartOutcome::Done(TrustKeyOtpFacts::default()));
+        assert_eq!(
+            block(&render_key(&f), "TrustKey OTP"),
+            ["Firmware: (unavailable)", "Serial:   (unavailable)"]
         );
     }
 
