@@ -119,6 +119,11 @@ pub struct OpenPgpStatus {
     pub fingerprint_sig: pgp::Fingerprint,
     pub fingerprint_dec: pgp::Fingerprint,
     pub fingerprint_aut: pgp::Fingerprint,
+    /// Whether PW1 (`0x81`, signature PIN) remains valid for multiple `PSO:CDS`
+    /// commands (`DO 0xC4` byte 0 == `0x01`). When `false` (`forcesig`, byte 0
+    /// == `0x00`), the card requires a fresh PW1 verification for every
+    /// signature.
+    pub pw1_valid_multiple: bool,
     /// Remaining PIN retry counters (PW1, resetting code, PW3).
     pub tries_pw1: u8,
     pub tries_rc: u8,
@@ -145,6 +150,37 @@ pub struct OpenPgpStatus {
 }
 
 impl OpenPgpStatus {
+    fn from_ard(
+        ard: pgp::AppRelatedData,
+        signature_count: Option<u32>,
+        otp_applet_serial: Option<u128>,
+        cardholder_name: Option<Option<String>>,
+        url: Option<Option<String>>,
+        kdf: Option<OpenPgpKdf>,
+    ) -> Self {
+        Self {
+            sig_algo_id: ard.sig_algo_id(),
+            dec_algo_id: ard.dec_algo_id(),
+            aut_algo_id: ard.aut_algo_id(),
+            sig_attrs: ard.algo_attr_sig,
+            dec_attrs: ard.algo_attr_dec,
+            aut_attrs: ard.algo_attr_aut,
+            aid: ard.aid,
+            fingerprint_sig: ard.fingerprint_sig,
+            fingerprint_dec: ard.fingerprint_dec,
+            fingerprint_aut: ard.fingerprint_aut,
+            pw1_valid_multiple: ard.pw_status.pw1_valid_multiple,
+            tries_pw1: ard.pw_status.tries_pw1,
+            tries_rc: ard.pw_status.tries_rc,
+            tries_pw3: ard.pw_status.tries_pw3,
+            signature_count,
+            otp_applet_serial,
+            cardholder_name,
+            url,
+            kdf,
+        }
+    }
+
     /// The card serial number — the last 4 bytes of the AID (per the spec, the
     /// manufacturer-assigned serial sits at AID bytes 10..14).
     ///
@@ -443,26 +479,14 @@ impl OpenPgpSession {
             Some(OpenPgpKdf::NotSupported)
         };
 
-        Ok(OpenPgpStatus {
-            sig_algo_id: ard.sig_algo_id(),
-            dec_algo_id: ard.dec_algo_id(),
-            aut_algo_id: ard.aut_algo_id(),
-            sig_attrs: ard.algo_attr_sig,
-            dec_attrs: ard.algo_attr_dec,
-            aut_attrs: ard.algo_attr_aut,
-            aid: ard.aid,
-            fingerprint_sig: ard.fingerprint_sig,
-            fingerprint_dec: ard.fingerprint_dec,
-            fingerprint_aut: ard.fingerprint_aut,
-            tries_pw1: ard.pw_status.tries_pw1,
-            tries_rc: ard.pw_status.tries_rc,
-            tries_pw3: ard.pw_status.tries_pw3,
+        Ok(OpenPgpStatus::from_ard(
+            ard,
             signature_count,
             otp_applet_serial,
             cardholder_name,
             url,
             kdf,
-        })
+        ))
     }
 
     /// Best-effort read of a public text object for [`status`](Self::status):
@@ -2260,6 +2284,7 @@ mod tests {
             fingerprint_sig: [0; 20],
             fingerprint_dec: [0; 20],
             fingerprint_aut: [0; 20],
+            pw1_valid_multiple: false,
             tries_pw1: 3,
             tries_rc: 0,
             tries_pw3: 3,
@@ -2272,6 +2297,36 @@ mod tests {
         assert_eq!(st.algorithm_label(pgp::KeyCrt::Sign), "EdDSA Ed25519");
         assert_eq!(st.algorithm_label(pgp::KeyCrt::Decrypt), "ECDH X25519");
         assert_eq!(st.algorithm_label(pgp::KeyCrt::Auth), "none");
+    }
+
+    #[test]
+    fn status_surfaces_pw1_valid_multiple_from_ard() {
+        for (c4_byte0, expected) in [(0x00, false), (0x01, true)] {
+            let disc = [
+                tlv(0xC0, &[0x7C, 0, 0x0B, 0xFE, 8, 0, 0, 0xFF, 0, 0]),
+                tlv(0xC1, &[0x01, 0x08, 0x00, 0x00, 0x11, 0x00]),
+                tlv(0xC2, &[0x01, 0x08, 0x00, 0x00, 0x11, 0x00]),
+                tlv(0xC3, &[0x01, 0x08, 0x00, 0x00, 0x11, 0x00]),
+                tlv(0xC4, &[c4_byte0, 0x7F, 0x7F, 0x7F, 0x03, 0x00, 0x03]),
+                tlv(0xC5, &[0u8; 60]),
+            ]
+            .concat();
+            let mut body = tlv(
+                0x4F,
+                &[0xD2, 0x76, 0, 1, 0x24, 1, 3, 4, 0, 6, 0, 0, 0, 1, 0, 0],
+            );
+            body.push(0x73);
+            body.push(0x81);
+            body.push(disc.len() as u8);
+            body.extend_from_slice(&disc);
+
+            let parsed = pgp::parse_application_related_data(&body).expect("parse ARD");
+            let status = OpenPgpStatus::from_ard(parsed, None, None, None, None, None);
+            assert_eq!(status.pw1_valid_multiple, expected);
+            assert_eq!(status.tries_pw1, 3);
+            assert_eq!(status.tries_rc, 0);
+            assert_eq!(status.tries_pw3, 3);
+        }
     }
 
     /// Build a minimal 16-byte OpenPGP AID: prefix, version `03 04`,
@@ -2298,6 +2353,7 @@ mod tests {
             fingerprint_sig: [0; 20],
             fingerprint_dec: [0; 20],
             fingerprint_aut: [0; 20],
+            pw1_valid_multiple: false,
             tries_pw1: 3,
             tries_rc: 0,
             tries_pw3: 3,
