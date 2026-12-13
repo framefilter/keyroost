@@ -14,7 +14,8 @@
 //! Only what the captures show is built here: subcommands 1, 2, 3, 4, 6, 7
 //! and 8; SHA-1, 6 to 8 digits and a 30-second period on add; Configure
 //! Touch's key 12 always -1. The input to the pinUvAuthParam is not
-//! confirmed yet and lives only in [`auth_message`].
+//! confirmed yet and lives only in [`auth_message`]; the hidden probe's
+//! other candidates are [`AuthMessageForm`].
 //!
 //! Every `parse_*` takes the raw response (status byte, then the CBOR body).
 //! A non-zero status is [`CtapError::StatusCode`].
@@ -374,6 +375,128 @@ pub fn auth_message(sub: SubCommand, params: Option<&Value>) -> Vec<u8> {
     out
 }
 
+/// The pinUvAuthParam inputs the hidden `keyroostctl trustkey probe` tries,
+/// one list-begin each, to find the one a B210H accepts. Only
+/// [`AuthMessageForm::SubParams`] is what [`auth_message`] builds; the rest
+/// are other plausible inputs, none confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMessageForm {
+    /// a. `sub || CBOR(params)`: [`auth_message`]'s form.
+    SubParams,
+    /// b. `sub` alone.
+    SubOnly,
+    /// c. `CBOR(params)` alone (empty with no params).
+    ParamsOnly,
+    /// d. `0xBF || sub || CBOR(params)`.
+    CommandSubParams,
+    /// e. `0xFF × 32 || 0xBF || sub || CBOR(params)`, as CTAP 2.1
+    /// authenticatorConfig builds its input.
+    ConfigStyle,
+    /// f. The CBOR of the request map without key 4, as sent: `{3: 1, 1:
+    /// sub, 2: params}` in that key order (key 2 left out with no params).
+    RequestMap,
+    /// g. `0x00 × 32 || sub || CBOR(params)`.
+    ZerosSubParams,
+}
+
+impl AuthMessageForm {
+    /// Every form, in the order the probe tries them.
+    pub const ALL: [AuthMessageForm; 7] = [
+        AuthMessageForm::SubParams,
+        AuthMessageForm::SubOnly,
+        AuthMessageForm::ParamsOnly,
+        AuthMessageForm::CommandSubParams,
+        AuthMessageForm::ConfigStyle,
+        AuthMessageForm::RequestMap,
+        AuthMessageForm::ZerosSubParams,
+    ];
+
+    /// The form's letter in the probe's output, `a` to `g`.
+    pub fn letter(self) -> char {
+        match self {
+            AuthMessageForm::SubParams => 'a',
+            AuthMessageForm::SubOnly => 'b',
+            AuthMessageForm::ParamsOnly => 'c',
+            AuthMessageForm::CommandSubParams => 'd',
+            AuthMessageForm::ConfigStyle => 'e',
+            AuthMessageForm::RequestMap => 'f',
+            AuthMessageForm::ZerosSubParams => 'g',
+        }
+    }
+
+    /// A short name for trace lines; the first is [`AUTH_MESSAGE_FORM`].
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMessageForm::SubParams => AUTH_MESSAGE_FORM,
+            AuthMessageForm::SubOnly => "sub",
+            AuthMessageForm::ParamsOnly => "cbor(params)",
+            AuthMessageForm::CommandSubParams => "bf||sub||cbor(params)",
+            AuthMessageForm::ConfigStyle => "ff*32||bf||sub||cbor(params)",
+            AuthMessageForm::RequestMap => "cbor(request without key 4)",
+            AuthMessageForm::ZerosSubParams => "00*32||sub||cbor(params)",
+        }
+    }
+
+    /// The form in words, for the probe's output.
+    pub fn describe(self) -> &'static str {
+        match self {
+            AuthMessageForm::SubParams => "subcommand, then the params' CBOR (keyroost's today)",
+            AuthMessageForm::SubOnly => "subcommand only",
+            AuthMessageForm::ParamsOnly => "the params' CBOR only",
+            AuthMessageForm::CommandSubParams => "0xBF, subcommand, then the params' CBOR",
+            AuthMessageForm::ConfigStyle => {
+                "32 bytes of 0xFF, 0xBF, subcommand, then the params' CBOR \
+                 (authenticatorConfig style)"
+            }
+            AuthMessageForm::RequestMap => "the request's CBOR map without key 4, as sent",
+            AuthMessageForm::ZerosSubParams => "32 zero bytes, subcommand, then the params' CBOR",
+        }
+    }
+}
+
+/// The message `form` computes the pinUvAuthParam over, for `sub` and
+/// `params`. [`AuthMessageForm::SubParams`] is [`auth_message`]'s bytes. The
+/// caller wipes the message.
+pub fn auth_message_candidate(
+    form: AuthMessageForm,
+    sub: SubCommand,
+    params: Option<&Value>,
+) -> Vec<u8> {
+    let encoded = params.map(|p| Zeroizing::new(cbor::encode(p)));
+    let encoded = encoded.as_deref().map(|p| p.as_slice());
+    let params = encoded.unwrap_or(&[]);
+    let mut out = Vec::with_capacity(34 + params.len());
+    match form {
+        AuthMessageForm::SubParams => {
+            out.push(sub as u8);
+            out.extend_from_slice(params);
+        }
+        AuthMessageForm::SubOnly => out.push(sub as u8),
+        AuthMessageForm::ParamsOnly => out.extend_from_slice(params),
+        AuthMessageForm::CommandSubParams => {
+            out.extend_from_slice(&[CMD_OTP, sub as u8]);
+            out.extend_from_slice(params);
+        }
+        AuthMessageForm::ConfigStyle => {
+            out.extend_from_slice(&[0xFF; 32]);
+            out.extend_from_slice(&[CMD_OTP, sub as u8]);
+            out.extend_from_slice(params);
+        }
+        AuthMessageForm::RequestMap => {
+            // Same bytes as the request after its command byte, without
+            // key 4 (and its map header counts one entry fewer).
+            let map = request_map(sub, encoded, None);
+            out.extend_from_slice(&map);
+        }
+        AuthMessageForm::ZerosSubParams => {
+            out.extend_from_slice(&[0x00; 32]);
+            out.push(sub as u8);
+            out.extend_from_slice(params);
+        }
+    }
+    out
+}
+
 /// The full `0xBF` request: command byte, then `{3: 1, 1: sub, 2: params,
 /// 4: pinUvAuthParam}` in that order. `params: None` leaves key 2 out, as
 /// the captured sub 6 does. The caller wipes the request: an add's carries
@@ -382,21 +505,39 @@ pub fn otp_request(sub: SubCommand, params: Option<&Value>, pin_uv_auth_param: &
     // Encoded piece by piece (not as one `Value::Map`) so the params, and
     // the seed in them, are not cloned into a copy that drops unwiped.
     let params = params.map(|p| Zeroizing::new(cbor::encode(p)));
-    let auth = cbor::encode(&Value::Bytes(pin_uv_auth_param.to_vec()));
-    let entries: u8 = if params.is_some() { 4 } else { 3 };
-    let mut out = Vec::with_capacity(16 + params.as_ref().map_or(0, |p| p.len()) + auth.len());
+    let map = request_map(
+        sub,
+        params.as_deref().map(|p| p.as_slice()),
+        Some(pin_uv_auth_param),
+    );
+    let mut out = Vec::with_capacity(1 + map.len());
     out.push(CMD_OTP);
+    out.extend_from_slice(&map);
+    out
+}
+
+/// The `0xBF` request map `{3: 1, 1: sub, 2: params, 4: auth}` in that key
+/// order, from the params' CBOR; `None` leaves key 2 or key 4 out. Returned
+/// in a wiping buffer: the params may carry a seed.
+fn request_map(sub: SubCommand, params: Option<&[u8]>, auth: Option<&[u8]>) -> Zeroizing<Vec<u8>> {
+    let auth = auth.map(|a| cbor::encode(&Value::Bytes(a.to_vec())));
+    let entries = 2 + u8::from(params.is_some()) + u8::from(auth.is_some());
+    let mut out = Zeroizing::new(Vec::with_capacity(
+        16 + params.map_or(0, <[u8]>::len) + auth.as_ref().map_or(0, Vec::len),
+    ));
     out.push(0xA0 | entries); // CBOR map header; fewer than 24 entries.
     out.extend_from_slice(&cbor::encode(&Value::UInt(KEY_PROTOCOL)));
     out.extend_from_slice(&cbor::encode(&Value::UInt(PIN_PROTOCOL_1)));
     out.extend_from_slice(&cbor::encode(&Value::UInt(KEY_SUB_COMMAND)));
     out.extend_from_slice(&cbor::encode(&Value::UInt(sub as u64)));
-    if let Some(p) = &params {
+    if let Some(p) = params {
         out.extend_from_slice(&cbor::encode(&Value::UInt(KEY_PARAMS)));
         out.extend_from_slice(p);
     }
-    out.extend_from_slice(&cbor::encode(&Value::UInt(KEY_AUTH_PARAM)));
-    out.extend_from_slice(&auth);
+    if let Some(a) = &auth {
+        out.extend_from_slice(&cbor::encode(&Value::UInt(KEY_AUTH_PARAM)));
+        out.extend_from_slice(a);
+    }
     out
 }
 
@@ -811,6 +952,64 @@ mod tests {
             h("07a20b010c20")
         );
         assert_eq!(AUTH_MESSAGE_FORM, "sub||cbor(params)");
+    }
+
+    #[test]
+    fn auth_message_candidates_are_byte_exact() {
+        use AuthMessageForm as F;
+        let list = |form| auth_message_candidate(form, SubCommand::ListBegin, Some(&list_params()));
+        let ff = "ff".repeat(32);
+        let zeros = "00".repeat(32);
+        assert_eq!(list(F::SubParams), h("01a0"));
+        assert_eq!(list(F::SubOnly), h("01"));
+        assert_eq!(list(F::ParamsOnly), h("a0"));
+        assert_eq!(list(F::CommandSubParams), h("bf01a0"));
+        assert_eq!(list(F::ConfigStyle), h(&format!("{ff}bf01a0")));
+        assert_eq!(list(F::RequestMap), h("a30301010102a0"));
+        assert_eq!(list(F::ZerosSubParams), h(&format!("{zeros}01a0")));
+
+        // With real params, and with none (sub 6).
+        let del = |form| auth_message_candidate(form, SubCommand::Delete, Some(&delete_params(0)));
+        assert_eq!(del(F::ParamsOnly), h("a10100"));
+        assert_eq!(del(F::RequestMap), h("a30301010302a10100"));
+        let touch = |form| auth_message_candidate(form, SubCommand::GetTouch, None);
+        assert_eq!(touch(F::SubParams), h("06"));
+        assert_eq!(touch(F::ParamsOnly), Vec::<u8>::new());
+        assert_eq!(touch(F::CommandSubParams), h("bf06"));
+        assert_eq!(touch(F::RequestMap), h("a203010106"));
+
+        // The request map is the sent request's map minus key 4.
+        assert_eq!(
+            list(F::RequestMap)[1..],
+            h(LIST_BEGIN)[2..h(LIST_BEGIN).len() - 18]
+        );
+        // Form a is what `auth_message` sends today.
+        for (sub, params) in [
+            (SubCommand::ListBegin, Some(list_params())),
+            (SubCommand::Delete, Some(delete_params(3))),
+            (SubCommand::GetTouch, None),
+            (SubCommand::SetTouch, Some(set_touch_params(None))),
+        ] {
+            assert_eq!(
+                auth_message_candidate(F::SubParams, sub, params.as_ref()),
+                auth_message(sub, params.as_ref())
+            );
+        }
+    }
+
+    #[test]
+    fn auth_message_forms_are_listed_in_probe_order() {
+        let letters: String = AuthMessageForm::ALL.iter().map(|f| f.letter()).collect();
+        assert_eq!(letters, "abcdefg");
+        assert_eq!(AuthMessageForm::SubParams.label(), AUTH_MESSAGE_FORM);
+        let mut labels: Vec<_> = AuthMessageForm::ALL.iter().map(|f| f.label()).collect();
+        labels.sort();
+        labels.dedup();
+        assert_eq!(
+            labels.len(),
+            AuthMessageForm::ALL.len(),
+            "labels are distinct"
+        );
     }
 
     #[test]

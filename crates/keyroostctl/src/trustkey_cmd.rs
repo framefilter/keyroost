@@ -17,7 +17,9 @@ use keyroost_import::plan::{
     limits, trustkey_account, trustkey_checked_name, trustkey_name, trustkey_refusal, Skip, Store,
 };
 use keyroost_resolve::{Caps, Device, Need};
-use keyroost_transport::{TrustKeyError, TrustKeyListing, TrustKeySession};
+use keyroost_transport::{
+    ProbeOutcome, ProbeStep, TrustKeyError, TrustKeyListing, TrustKeySession,
+};
 use zeroize::Zeroizing;
 
 use crate::output::{emit_json, json_output};
@@ -163,6 +165,16 @@ pub(crate) enum TrustKeyCmd {
     Button {
         #[command(subcommand)]
         cmd: TrustKeyButtonCmd,
+    },
+    /// Find the signature input the key accepts: a credential management
+    /// control, then a read-only account list signed each candidate way.
+    ///
+    /// Each step gets a fresh PIN token. Prints accepted or refused per
+    /// step, never the key's answers. Nothing is written.
+    #[command(hide = true)]
+    Probe {
+        #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true, help = PIN_HELP)]
+        pin: Option<SecretSource>,
     },
 }
 
@@ -475,8 +487,49 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
             session.set_short_touch(None)?;
             outln!("Touch HOTP cleared.");
         }
+        TrustKeyCmd::Probe { pin } => {
+            let (dev, pin) = select_with_pin(path, pin.as_ref())?;
+            let mut session = open_on(&dev)?;
+            let accepted = session.probe_auth_forms(&pin, |step| outln!("{}", probe_line(step)))?;
+            outln!("{}", probe_summary(&accepted));
+        }
     }
     Ok(())
+}
+
+/// One `trustkey probe` line: the step and what the key answered.
+fn probe_line(step: ProbeStep) -> String {
+    let status = |s: u8| {
+        keyroost_ctap::cmd::ctap_status_name(s)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("status 0x{s:02X}"))
+    };
+    let outcome = |o: ProbeOutcome| match o {
+        ProbeOutcome::Accepted => "accepted".to_owned(),
+        ProbeOutcome::Refused(s) => format!("refused ({})", status(s)),
+        ProbeOutcome::Stopped(s) => format!(
+            "answered {} (0x{s:02X}), not a signature refusal; stopped here",
+            status(s)
+        ),
+    };
+    match step {
+        ProbeStep::Control(o) => format!(
+            "control (credential management, standard signature): {}",
+            outcome(o)
+        ),
+        ProbeStep::Candidate(form, o) => {
+            format!("{}. {}: {}", form.letter(), form.describe(), outcome(o))
+        }
+    }
+}
+
+/// `trustkey probe`'s last line: the accepted forms by letter.
+fn probe_summary(accepted: &[tk::AuthMessageForm]) -> String {
+    if accepted.is_empty() {
+        return "none accepted".to_owned();
+    }
+    let letters: Vec<String> = accepted.iter().map(|f| f.letter().to_string()).collect();
+    format!("accepted: {}", letters.join(", "))
 }
 
 /// The B210H the command is for: `--path`, `-d`, or the one plugged in. A
@@ -1012,6 +1065,49 @@ mod tests {
         assert!(e.contains("CTAP2_ERR_PIN_AUTH_INVALID"), "{e}");
         let other = with_hint(TrustKeyError::NoPin.into()).to_string();
         assert_eq!(other, TrustKeyError::NoPin.to_string());
+    }
+
+    #[test]
+    fn probe_lines_say_accepted_or_refused_only() {
+        use tk::AuthMessageForm as F;
+        assert_eq!(
+            probe_line(ProbeStep::Control(ProbeOutcome::Accepted)),
+            "control (credential management, standard signature): accepted"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Control(ProbeOutcome::Refused(0x33))),
+            "control (credential management, standard signature): refused \
+             (CTAP2_ERR_PIN_AUTH_INVALID)"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Candidate(
+                F::SubParams,
+                ProbeOutcome::Refused(0x33)
+            )),
+            "a. subcommand, then the params' CBOR (keyroost's today): refused \
+             (CTAP2_ERR_PIN_AUTH_INVALID)"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Candidate(F::RequestMap, ProbeOutcome::Accepted)),
+            "f. the request's CBOR map without key 4, as sent: accepted"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Candidate(
+                F::SubOnly,
+                ProbeOutcome::Stopped(0x34)
+            )),
+            "b. subcommand only: answered CTAP2_ERR_PIN_AUTH_BLOCKED (0x34), not a signature \
+             refusal; stopped here"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Control(ProbeOutcome::Refused(0x7F))),
+            "control (credential management, standard signature): refused (status 0x7F)"
+        );
+        assert_eq!(probe_summary(&[]), "none accepted");
+        assert_eq!(
+            probe_summary(&[F::SubOnly, F::RequestMap]),
+            "accepted: b, f"
+        );
     }
 
     #[test]

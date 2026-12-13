@@ -10,16 +10,20 @@
 //! The input to that pinUvAuthParam is not confirmed on a key yet
 //! ([`keyroost_ctap::trustkey::auth_message`]). A key that rejects it answers
 //! `CTAP2_ERR_PIN_AUTH_INVALID`, which is [`TrustKeyError::AuthRejected`];
-//! nothing is retried with another form.
+//! nothing is retried with another form. Only the hidden diagnostic
+//! [`TrustKeySession::probe_auth_forms`] tries others, on the read-only
+//! list-begin alone.
 
 use std::path::Path;
 
 use keyroost_ctap::cbor::Value;
 use keyroost_ctap::client_pin::{self, PinUvAuthToken};
+use keyroost_ctap::cred_mgmt::CredentialManager;
 use keyroost_ctap::hid::{CtapHidDevice, CTAPHID_CBOR};
 use keyroost_ctap::transport::CtapTransport;
 use keyroost_ctap::trustkey::{
-    self as tk, Account, InfoField, NewAccount, SubCommand, TouchAssignments, AUTH_MESSAGE_FORM,
+    self as tk, Account, AuthMessageForm, InfoField, NewAccount, SubCommand, TouchAssignments,
+    AUTH_MESSAGE_FORM,
 };
 use keyroost_ctap::{AuthenticatorInfo, CtapError};
 use keyroost_proto::trace::{format_line, Dir};
@@ -109,6 +113,28 @@ pub struct TrustKeyListing {
     pub capacity: Option<u64>,
 }
 
+/// What the key answered one request of
+/// [`TrustKeySession::probe_auth_forms`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// Status `0x00`.
+    Accepted,
+    /// Any other status: for a candidate always `0x33`
+    /// (`CTAP2_ERR_PIN_AUTH_INVALID`); the control reports any status here.
+    Refused(u8),
+    /// A candidate answered neither `0x00` nor `0x33`: the probe stops there.
+    Stopped(u8),
+}
+
+/// One line of [`TrustKeySession::probe_auth_forms`]'s report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeStep {
+    /// The control: standard credential management getCredsMetadata.
+    Control(ProbeOutcome),
+    /// A list-begin signed with one candidate form.
+    Candidate(AuthMessageForm, ProbeOutcome),
+}
+
 /// An open TrustKey OTP session on one B210H.
 pub struct TrustKeySession<T: CtapTransport = CtapHidDevice> {
     dev: T,
@@ -174,6 +200,93 @@ impl<T: CtapTransport> TrustKeySession<T> {
         }
         self.token = Some(client_pin::get_pin_token(&mut self.dev, pin)?);
         Ok(())
+    }
+
+    /// The hidden signature probe (`keyroostctl trustkey probe`): which
+    /// pinUvAuthParam input does this key accept?
+    ///
+    /// First a control: a fresh PIN token signs the key's own credential
+    /// management getCredsMetadata (the preview `0x41` on a B210H), whose
+    /// signature is the standard one; its answer is only told apart as
+    /// accepted or refused, never read (it holds a passkey count). Then, for
+    /// each [`AuthMessageForm`] in order, a fresh PIN token signs one `0xBF`
+    /// list-begin (read-only, the request [`Self::list`] sends) with that
+    /// form. Every step goes to `report` as it is answered. A candidate
+    /// answered neither `0x00` nor `0x33` is [`ProbeOutcome::Stopped`] and
+    /// nothing more is sent. Returns the accepted forms.
+    ///
+    /// A PIN the key refuses stops the probe at that getPinToken, with its
+    /// error. No other subcommand is sent, and no write. Each token is
+    /// wiped when its step is done.
+    pub fn probe_auth_forms(
+        &mut self,
+        pin: &str,
+        report: impl FnMut(ProbeStep),
+    ) -> Result<Vec<AuthMessageForm>, TrustKeyError> {
+        self.probe_with(|dev| client_pin::get_pin_token(dev, pin), report)
+    }
+
+    /// [`Self::probe_auth_forms`] with the token source given.
+    fn probe_with(
+        &mut self,
+        mut fresh_token: impl FnMut(&mut T) -> Result<PinUvAuthToken, CtapError>,
+        mut report: impl FnMut(ProbeStep),
+    ) -> Result<Vec<AuthMessageForm>, TrustKeyError> {
+        if self.info.option("clientPin") != Some(true) {
+            return Err(TrustKeyError::NoPin);
+        }
+        let token = fresh_token(&mut self.dev)?;
+        let control = match CredentialManager::new(&mut self.dev, token, &self.info)?.metadata() {
+            // Dropped unread: it holds the passkey count.
+            Ok(_) => ProbeOutcome::Accepted,
+            Err(CtapError::StatusCode(status)) => ProbeOutcome::Refused(status),
+            Err(e) => return Err(e.into()),
+        };
+        report(ProbeStep::Control(control));
+
+        let mut accepted = Vec::new();
+        let params = tk::list_params();
+        let sub = SubCommand::ListBegin;
+        for form in AuthMessageForm::ALL {
+            let token = fresh_token(&mut self.dev)?;
+            let message = Zeroizing::new(tk::auth_message_candidate(form, sub, Some(&params)));
+            let mac = Zeroizing::new(token.authenticate(&message));
+            drop(token);
+            let request = Zeroizing::new(tk::otp_request(sub, Some(&params), &mac));
+            // The answer names the first account: wiped, never read.
+            let sent = self
+                .dev
+                .transact(CTAPHID_CBOR, &request)
+                .map(Zeroizing::new);
+            let resp = match sent {
+                Ok(resp) => resp,
+                Err(e) => {
+                    keyroost_ctap::hid::trace_line(|| {
+                        otp_trace_note_without_status(sub, form.label(), &e.to_string())
+                    });
+                    return Err(e.into());
+                }
+            };
+            let Some(&status) = resp.first() else {
+                keyroost_ctap::hid::trace_line(|| {
+                    otp_trace_note_without_status(sub, form.label(), "empty answer")
+                });
+                return Err(CtapError::EmptyResponse.into());
+            };
+            keyroost_ctap::hid::trace_line(|| otp_trace_note(sub, form.label(), status));
+            let outcome = match status {
+                0x00 => ProbeOutcome::Accepted,
+                PIN_AUTH_INVALID => ProbeOutcome::Refused(status),
+                other => ProbeOutcome::Stopped(other),
+            };
+            report(ProbeStep::Candidate(form, outcome));
+            match outcome {
+                ProbeOutcome::Accepted => accepted.push(form),
+                ProbeOutcome::Refused(_) => {}
+                ProbeOutcome::Stopped(_) => break,
+            }
+        }
+        Ok(accepted)
     }
 
     /// Use `token` as the session's PIN token (this crate's tests).
@@ -270,20 +383,20 @@ impl<T: CtapTransport> TrustKeySession<T> {
             Err(TrustKeyError::Locked) => return Err(TrustKeyError::Locked),
             Err(e) => {
                 keyroost_ctap::hid::trace_line(|| {
-                    otp_trace_note_without_status(sub, &e.to_string())
+                    otp_trace_note_without_status(sub, AUTH_MESSAGE_FORM, &e.to_string())
                 });
                 return Err(e);
             }
         };
         match resp.first() {
             Some(&status) => {
-                keyroost_ctap::hid::trace_line(|| otp_trace_note(sub, status));
+                keyroost_ctap::hid::trace_line(|| otp_trace_note(sub, AUTH_MESSAGE_FORM, status));
                 if status == PIN_AUTH_INVALID {
                     return Err(TrustKeyError::AuthRejected);
                 }
             }
             None => keyroost_ctap::hid::trace_line(|| {
-                otp_trace_note_without_status(sub, "empty answer")
+                otp_trace_note_without_status(sub, AUTH_MESSAGE_FORM, "empty answer")
             }),
         }
         Ok(resp)
@@ -303,30 +416,23 @@ impl<T: CtapTransport> TrustKeySession<T> {
 }
 
 /// The trace line for one `0xBF` exchange: the subcommand, the MAC-input
-/// form and the status byte. Nothing the key holds.
-pub(crate) fn otp_trace_note(sub: SubCommand, status: u8) -> String {
+/// form (`form`, a [`AuthMessageForm::label`]) and the status byte. Nothing
+/// the key holds.
+pub(crate) fn otp_trace_note(sub: SubCommand, form: &str, status: u8) -> String {
     format_line(
         Dir::Note,
         "trustkey",
-        &format!(
-            "otp {} auth {} -> status 0x{status:02x}",
-            sub.label(),
-            AUTH_MESSAGE_FORM
-        ),
+        &format!("otp {} auth {form} -> status 0x{status:02x}", sub.label()),
     )
 }
 
 /// [`otp_trace_note`] for an exchange that returned no status byte: an
 /// empty answer, or a transport error (`why`).
-pub(crate) fn otp_trace_note_without_status(sub: SubCommand, why: &str) -> String {
+pub(crate) fn otp_trace_note_without_status(sub: SubCommand, form: &str, why: &str) -> String {
     format_line(
         Dir::Note,
         "trustkey",
-        &format!(
-            "otp {} auth {} -> no status ({why})",
-            sub.label(),
-            AUTH_MESSAGE_FORM
-        ),
+        &format!("otp {} auth {form} -> no status ({why})", sub.label()),
     )
 }
 
@@ -608,7 +714,7 @@ mod tests {
 
     #[test]
     fn the_trace_note_names_the_subcommand_form_and_status_only() {
-        let line = otp_trace_note(SubCommand::Add, 0x33);
+        let line = otp_trace_note(SubCommand::Add, AUTH_MESSAGE_FORM, 0x33);
         assert!(
             line.contains("otp add") && line.contains("sub||cbor(params)") && line.contains("0x33"),
             "{line}"
@@ -683,6 +789,130 @@ mod tests {
         let lines = keyroost_proto::trace::take().unwrap_or_default();
         assert!(matches!(r, Err(TrustKeyError::Locked)), "{r:?}");
         assert!(!lines.iter().any(|l| l.contains(" otp ")), "{lines:?}");
+    }
+
+    /// Run the probe on a session opened on `GET_INFO`, each token
+    /// [`token`] (nothing sent for it), against `answers`; return its
+    /// result, its report and every request sent.
+    #[allow(clippy::type_complexity)]
+    fn probed(
+        answers: &[&str],
+    ) -> (
+        Result<Vec<AuthMessageForm>, TrustKeyError>,
+        Vec<ProbeStep>,
+        Vec<Vec<u8>>,
+    ) {
+        let mut all = vec![h(GET_INFO)];
+        all.extend(answers.iter().map(|a| h(a)));
+        let mut steps = Vec::new();
+        let (r, sent) = run(all, |d| {
+            let mut s = TrustKeySession::with_transport(d).expect("a B210H");
+            s.probe_with(|_| Ok(token()), |step| steps.push(step))
+        });
+        (r, steps, sent)
+    }
+
+    #[test]
+    fn probe_tries_every_form_on_list_begin_after_the_control() {
+        use AuthMessageForm as F;
+        let mut answers = vec!["00a201000205"];
+        answers.extend(["33", "33", "33", BEGIN_TWO, "33", "33", "33"]);
+        let (r, steps, sent) = probed(&answers);
+        assert_eq!(r.expect("probed"), [F::CommandSubParams]);
+        let mut want = vec![ProbeStep::Control(ProbeOutcome::Accepted)];
+        for form in F::ALL {
+            let outcome = if form == F::CommandSubParams {
+                ProbeOutcome::Accepted
+            } else {
+                ProbeOutcome::Refused(0x33)
+            };
+            want.push(ProbeStep::Candidate(form, outcome));
+        }
+        assert_eq!(steps, want);
+        assert_eq!(sent.len(), 2 + F::ALL.len());
+        // The control: preview credential management getCredsMetadata,
+        // standard signature over the subcommand byte.
+        let mut control = h("41a3010103010450");
+        control.extend(token().authenticate(&[0x01]));
+        assert_eq!(sent[1], control);
+        // Each candidate: list-begin as `list` sends it, MAC over its form.
+        for (form, req) in F::ALL.iter().zip(&sent[2..]) {
+            let msg =
+                tk::auth_message_candidate(*form, SubCommand::ListBegin, Some(&tk::list_params()));
+            let mut want = h(LIST_BEGIN)[..10].to_vec();
+            want.extend(token().authenticate(&msg));
+            assert_eq!(*req, want, "form {}", form.letter());
+        }
+    }
+
+    #[test]
+    fn probe_stops_at_a_status_that_is_not_a_signature_refusal() {
+        let (r, steps, sent) = probed(&["33", "33", "34"]);
+        assert_eq!(r.expect("probed"), []);
+        assert_eq!(
+            steps,
+            [
+                ProbeStep::Control(ProbeOutcome::Refused(0x33)),
+                ProbeStep::Candidate(AuthMessageForm::SubParams, ProbeOutcome::Refused(0x33)),
+                ProbeStep::Candidate(AuthMessageForm::SubOnly, ProbeOutcome::Stopped(0x34)),
+            ]
+        );
+        assert_eq!(sent.len(), 4, "getInfo, control, a and b only");
+    }
+
+    #[test]
+    fn probe_stops_when_a_token_is_refused() {
+        let mut calls = 0;
+        let (r, sent) = run(vec![h(GET_INFO), h("00")], |d| {
+            let mut s = TrustKeySession::with_transport(d).expect("a B210H");
+            s.probe_with(
+                |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        Ok(token())
+                    } else {
+                        Err(CtapError::StatusCode(0x31))
+                    }
+                },
+                |_| {},
+            )
+        });
+        assert!(
+            matches!(r, Err(TrustKeyError::Ctap(CtapError::StatusCode(0x31)))),
+            "{r:?}"
+        );
+        assert_eq!(sent.len(), 2, "getInfo and the control only");
+    }
+
+    #[test]
+    fn probe_on_a_key_without_a_pin_sends_nothing() {
+        let mut no_pin = h(GET_INFO);
+        no_pin[107] = 0xf4;
+        let (r, sent) = run(vec![no_pin], |d| {
+            let mut s = TrustKeySession::with_transport(d).expect("a B210H");
+            s.probe_with(
+                |_| -> Result<PinUvAuthToken, CtapError> { panic!("a token") },
+                |_| {},
+            )
+        });
+        assert!(matches!(r, Err(TrustKeyError::NoPin)), "{r:?}");
+        assert_eq!(sent, vec![vec![0x04]]);
+    }
+
+    #[test]
+    fn probe_notes_name_each_form() {
+        keyroost_proto::trace::begin();
+        let (r, _, _) = probed(&["00", "33", "33", "33", "33", "33", "33", "00a20200031832"]);
+        let lines = keyroost_proto::trace::take().unwrap_or_default();
+        assert_eq!(r.expect("probed"), [AuthMessageForm::ZerosSubParams]);
+        let notes: Vec<_> = lines.iter().filter(|l| l.contains(" otp ")).collect();
+        assert_eq!(notes.len(), AuthMessageForm::ALL.len(), "{notes:?}");
+        for (form, note) in AuthMessageForm::ALL.iter().zip(&notes) {
+            assert!(
+                note.contains(&format!("otp list-begin auth {} -> status", form.label())),
+                "{note}"
+            );
+        }
     }
 
     #[test]
