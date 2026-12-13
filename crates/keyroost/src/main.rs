@@ -20381,17 +20381,11 @@ impl eframe::App for App {
         // Auto-refresh on-device TOTP codes when their time window rolls over.
         // The device returns codes only at read time, so once the window flips
         // the shown codes are stale; reload them (like clicking Refresh). Keyed
-        // on the shortest period among the visible TOTP rows so a 30s entry
-        // refreshes on its boundary even if a 60s entry is also present.
+        // on the shortest period among the listed TOTP rows (those the list
+        // filter hides included) so a 30s entry refreshes on its boundary
+        // even if a 60s entry is also present.
         if matches!(self.cap_tab, CapTab::Otp) && self.otp.loaded {
-            let min_period = self
-                .otp
-                .rows
-                .iter()
-                .filter(|r| r.is_totp() && r.code.is_some())
-                .map(otp_pane::OtpRow::period_secs)
-                .min();
-            if let Some(period) = min_period {
+            if let Some(period) = self.otp_refresh_period() {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -20419,18 +20413,7 @@ impl eframe::App for App {
         // them. A refresh that can't start yet (a job is running) is retried
         // on a later frame rather than skipped for the whole window. Codes
         // the idle lock took are gone, so nothing re-reads them unasked.
-        let oath_period = (matches!(self.cap_tab, CapTab::Oath | CapTab::Overview)
-            && self.oath.loaded)
-            .then(|| {
-                self.oath
-                    .creds
-                    .iter()
-                    .filter(|r| !r.hotp && r.code.is_some())
-                    .map(|r| u64::from(r.period.max(1)))
-                    .min()
-            })
-            .flatten();
-        match oath_period {
+        match self.oath_refresh_period() {
             Some(period) => {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -21047,6 +21030,34 @@ mod sidebar_fit_tests {
 
 // --- Device-centric rendering ------------------------------------------------
 impl App {
+    /// The shortest period among TOTP rows showing a code, on a tab that
+    /// shows Authenticator codes once loaded; what `ui` refreshes on. It
+    /// reads every row: a row the list filter hides still has its code
+    /// re-read when its window ends.
+    fn oath_refresh_period(&self) -> Option<u64> {
+        (matches!(self.cap_tab, CapTab::Oath | CapTab::Overview) && self.oath.loaded)
+            .then(|| {
+                self.oath
+                    .creds
+                    .iter()
+                    .filter(|r| !r.hotp && r.code.is_some())
+                    .map(|r| u64::from(r.period.max(1)))
+                    .min()
+            })
+            .flatten()
+    }
+
+    /// The shortest period among On-device OTP TOTP rows with a code. Every
+    /// row counts, hidden by the list filter or not.
+    fn otp_refresh_period(&self) -> Option<u64> {
+        self.otp
+            .rows
+            .iter()
+            .filter(|r| r.is_totp() && r.code.is_some())
+            .map(otp_pane::OtpRow::period_secs)
+            .min()
+    }
+
     /// A red-bordered danger card: `title` in red with the `help` dot, the
     /// red `button` flush right (or under the title when the row runs
     /// short), and `line` saying what it does. True when the button was
@@ -29337,9 +29348,34 @@ impl App {
         let mut read: Option<String> = None;
         let mut wait_help: Option<egui::Response> = None;
         let wait_help_open = self.help_open == Some(CODE_WAIT_HELP);
+        // The filter only picks which rows draw: every click below names the
+        // row it was drawn for, and the codes' refresh and expiry keep
+        // reading all of `creds`.
+        let needle = list_filter::Needle::new(&self.list_filters.oath);
+        let visible: Vec<&OathRow> = self
+            .oath
+            .creds
+            .iter()
+            .filter(|row| {
+                let (issuer, account, _) = oath_display_name(&row.name, row.hotp);
+                needle.matches(&[&issuer, &account])
+            })
+            .collect();
+        list_filter::filter_bar(
+            ui,
+            p,
+            &mut self.list_filters.oath,
+            "oath",
+            "Filter credentials\u{2026}",
+            visible.len(),
+            self.oath.creds.len(),
+        );
         theme::card_frame(p).show(ui, |ui| {
-            let n = self.oath.creds.len();
-            for (i, row) in self.oath.creds.iter().enumerate() {
+            if visible.is_empty() {
+                list_filter::no_matches(ui, p);
+            }
+            let n = visible.len();
+            for (i, row) in visible.iter().enumerate() {
                 let is_copied = self.copied.as_ref().is_some_and(|(nm, _)| nm == &row.name);
                 let clicks = oath_row(
                     ui,
@@ -46018,8 +46054,9 @@ mod key_usage_tests {
 #[cfg(test)]
 mod list_filter_tests {
     use super::*;
-    use crate::list_filter::test_support::{click_at, settle};
+    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
     use crate::list_filter::Needle;
+    use crate::list_filter::NO_MATCHES;
     use crate::tests::{test_token, unlocked_session};
     use keyroost_ctap::cred_mgmt::CredentialUser;
 
@@ -46303,6 +46340,109 @@ mod list_filter_tests {
         app.list_filters.molto = "zzz".into();
         let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
         assert!(texts.iter().any(|(t, _)| t == "No matches."), "{texts:?}");
+        assert!(!app.busy());
+    }
+
+    /// The Authenticator tab of a key listing `rows`, already read.
+    fn oath_app(rows: Vec<OathRow>) -> (App, DeviceId) {
+        let dev: DeviceId = "serial:AAA".into();
+        let mut app = App {
+            selected_device: Some(dev.clone()),
+            oath_tried: true,
+            cap_tab: CapTab::Oath,
+            ..Default::default()
+        };
+        app.oath.loaded = true;
+        app.oath.creds = rows;
+        (app, dev)
+    }
+
+    fn oath(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
+        let p = palette();
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.cap_oath(ui, &p));
+        }
+    }
+
+    fn totp(name: &str, code: &str) -> OathRow {
+        OathRow::new(name.into(), Some(code.into()), false)
+    }
+
+    /// A touch TOTP row holding `code` for `window`.
+    fn touch_row(name: &str, code: &str, window: CodeWindow) -> OathRow {
+        let mut r = OathRow::new(name.into(), Some(code.into()), false);
+        r.touch = true;
+        r.window = Some(window);
+        r
+    }
+
+    fn secs_now() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn delete_on_a_filtered_authenticator_list_asks_for_that_credential() {
+        let names = [
+            "GitHub:alice",
+            "Example:bob",
+            "Mail:dan",
+            "Shop:erin",
+            "Cloud:frank",
+            "Bank:carol",
+            "Chat:gina",
+            "News:hank",
+            "Forum:ivan",
+            "Games:judy",
+        ];
+        let rows = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| totp(n, &format!("{}", 111_111 * (i as u32 % 9 + 1))))
+            .collect();
+        let ctx = ctx();
+        let (mut app, dev) = oath_app(rows);
+        app.list_filters.oath = "bank".into();
+        let (texts, shapes) = settle(&ctx, PAGE, oath(&mut app));
+        assert!(texts.iter().any(|(t, _)| t == "1 of 10"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "GitHub"), "{texts:?}");
+        let x = x_icon_beside(&texts, &shapes, "Bank");
+        click_at(&ctx, PAGE, x, oath(&mut app));
+        assert_eq!(app.oath.confirm_delete, Some((dev, "Bank:carol".into())));
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn hidden_authenticator_rows_keep_their_refresh_and_touch_codes() {
+        let now = secs_now();
+        let rows = vec![
+            totp("60/GitHub:alice", "111111"),
+            totp("60/Example:bob", "222222"),
+            totp("Bank:carol", "333333"),
+            touch_row("Mail:dan", "424242", CodeWindow::for_time(now, 30)),
+            touch_row("Old:erin", "999999", CodeWindow::for_time(0, 30)),
+        ];
+        let ctx = ctx();
+        let (mut app, _) = oath_app(rows);
+        assert_eq!(app.oath_refresh_period(), Some(30));
+        app.list_filters.oath = "zzz".into();
+        assert_eq!(
+            app.oath_refresh_period(),
+            Some(30),
+            "hidden rows still set the refresh"
+        );
+        let (texts, _) = settle(&ctx, PAGE, oath(&mut app));
+        assert!(texts.iter().any(|(t, _)| t == NO_MATCHES), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "424242"), "{texts:?}");
+
+        app.list_filters.oath.clear();
+        let (texts, _) = settle(&ctx, PAGE, oath(&mut app));
+        assert!(texts.iter().any(|(t, _)| t == "424242"), "{texts:?}");
+        // A touch code whose window ended while hidden is gone on return.
+        assert!(!texts.iter().any(|(t, _)| t == "999999"), "{texts:?}");
+        assert_eq!(count(&texts, "Read code"), 1, "{texts:?}");
         assert!(!app.busy());
     }
 }
