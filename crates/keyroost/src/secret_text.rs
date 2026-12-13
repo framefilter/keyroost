@@ -131,6 +131,17 @@ fn mark_drawn(ctx: &egui::Context, id: egui::Id, scope: SecretScope) {
     });
 }
 
+/// The scope a secret box was last drawn with, while it is recorded.
+#[cfg(test)]
+pub(crate) fn drawn_scope(ctx: &egui::Context, id: egui::Id) -> Option<SecretScope> {
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<Drawn>(drawn_key())
+            .0
+            .get(&id)
+            .map(|&(_, scope)| scope)
+    })
+}
+
 /// Clear the history of every secret box that wasn't drawn in the frame
 /// before: its dialog closed, its pane left, its key unplugged, whether or
 /// not the person left the box first. Run once per frame, before anything

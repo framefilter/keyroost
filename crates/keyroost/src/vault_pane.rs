@@ -9767,6 +9767,56 @@ mod tests {
         }
     }
 
+    /// Every box the Vault tab draws is recorded in the vault's scope, so
+    /// a vault lock (which clears that scope alone) reaches each of them.
+    #[test]
+    fn every_vault_box_is_in_the_vault_scope() {
+        use crate::secret_text::drawn_scope;
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut key = FakeKey::new();
+        key.add_vault("Personal", &key_vault());
+        let mut app = app();
+        let mut kb = crate::tests::Keyboard::new();
+        let vault_scope = |kb: &crate::tests::Keyboard, id: egui::Id| {
+            assert_eq!(drawn_scope(&kb.ctx, id), Some(SecretScope::Vault), "{id:?}");
+        };
+        kb.frame(Vec::new(), unlock_card_ui(&mut app, &palette));
+        vault_scope(&kb, crate::secret_id("vault-unlock-pin"));
+
+        unlock_into(&mut app, &mut key);
+        app.vault_add_entry();
+        assert!(app.vault.form.is_some());
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        for name in [
+            "vault-entry-title",
+            "vault-entry-username",
+            "vault-entry-password",
+            "vault-entry-url",
+            "vault-entry-notes",
+        ] {
+            vault_scope(&kb, crate::secret_id(name));
+        }
+        app.vault_cancel_form();
+
+        let vault = app.vault_session().unwrap().unlocked.vaults[0]
+            .vault_ref
+            .clone();
+        app.vault.export = Some(ExportDialog {
+            vault,
+            path: "personal.t2vault".into(),
+            passphrase: String::new(),
+            repeat: String::new(),
+        });
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        vault_scope(&kb, crate::secret_id("vault-backup-passphrase"));
+        vault_scope(&kb, crate::secret_id("vault-backup-repeat"));
+        app.vault.export = None;
+
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        vault_scope(&kb, egui::Id::unique(IMPORT_PASSPHRASE_ID));
+    }
+
     /// The OATH tab's unlock box beside the vault's unlock card.
     fn oath_and_vault_ui<'a>(app: &'a mut App, p: &'a Palette) -> impl FnMut(&mut egui::Ui) + 'a {
         move |ui| {
@@ -9963,8 +10013,14 @@ mod tests {
                 app.secret_field_upkeep(&kb.ctx);
                 kb.frame(Vec::new(), unlock_card_ui(&mut app, &palette));
             }
-            // The keyboard back in the box (a click, or it never left).
-            if kb.ctx.memory(|m| m.focused()).is_none() {
+            // Each of these tears the vault's boxes down: the box lets go.
+            assert_eq!(
+                kb.ctx.memory(|m| m.focused()),
+                None,
+                "{teardown}: takes the keyboard"
+            );
+            // The keyboard back in the box (a click).
+            {
                 kb.frame(
                     vec![crate::tests::key_event(
                         egui::Key::Tab,
