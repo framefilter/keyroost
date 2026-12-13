@@ -1512,8 +1512,8 @@ impl App {
     /// and a username or password copied from it that the clipboard still
     /// holds is cleared. The touch prompt cell stays for a job still
     /// running, and the generator's settings stay. `why` is shown. The next
-    /// frame clears egui's undo history of every secret box
-    /// ([`App::secret_field_upkeep`]), so what was typed into the forms
+    /// frame clears egui's undo history of the Vault tab's secret boxes
+    /// ([`App::secret_field_upkeep`]), so what was typed into its forms
     /// can't come back with Ctrl+Z.
     pub(crate) fn vault_lock(&mut self, why: Option<String>) {
         self.scrub_vault_secrets = true;
@@ -3207,19 +3207,26 @@ impl App {
                     ),
                 );
             };
-            fn line<'a>(text: &'a mut String, hint: &'static str) -> egui::TextEdit<'a> {
-                egui::TextEdit::singleline(text)
-                    .margin(theme::TEXT_EDIT_MARGIN)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(hint)
-            }
+            // Shown as typed, but secret all the same: the form's every
+            // field is (`EntryForm::secrets_mut`).
+            let line = |ui: &mut egui::Ui, text: &mut String, id: &'static str, hint: &str| {
+                let _ = SecretEdit::singleline(text, crate::secret_id(id))
+                    .scope(SecretScope::Vault)
+                    .masked(false)
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(hint)
+                    })
+                    .show(ui);
+            };
             ui.horizontal(|ui| {
                 label(ui, "Title");
-                ui.add(line(&mut form.title, ""));
+                line(ui, &mut form.title, "vault-entry-title", "");
             });
             ui.horizontal(|ui| {
                 label(ui, "Username");
-                ui.add(line(&mut form.username, ""));
+                line(ui, &mut form.username, "vault-entry-username", "");
             });
             ui.horizontal(|ui| {
                 label(ui, "Password");
@@ -3272,7 +3279,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 label(ui, "URL");
-                ui.add(line(&mut form.url, "optional"));
+                line(ui, &mut form.url, "vault-entry-url", "optional");
             });
             ui.horizontal_top(|ui| {
                 label(ui, "Notes");
@@ -4736,6 +4743,7 @@ struct NewVaultClicks {
 
 /// The New vault row: the name box, Create vault (Enter too) and, when
 /// there is a list to go back to, Cancel; under it, the touches it takes.
+/// Never a secret: draw one with [`SecretEdit`].
 fn new_vault_row(
     ui: &mut egui::Ui,
     p: &Palette,

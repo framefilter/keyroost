@@ -398,6 +398,43 @@ mod tests {
         assert_eq!(reopened_after_undo(secret_box, false), "");
     }
 
+    /// A box closed by a job and reopened with text in it already (so the
+    /// empty-box rule doesn't apply), holding the keyboard from its first
+    /// frame (so its guard doesn't): only the sweep clears what the closed
+    /// box left, and Ctrl+Z brings nothing back.
+    #[test]
+    fn the_sweep_clears_a_closed_box_reopened_with_text() {
+        let reopened = |sweep: bool| {
+            let id = secret_id("test-box");
+            let mut kb = Keyboard::new();
+            let mut buf = String::new();
+            kb.frame(Vec::new(), |ui| {
+                secret_box(ui, &mut buf, id, true);
+            });
+            kb.type_text("1234-pin", |ui| {
+                secret_box(ui, &mut buf, id, false);
+            });
+            for _ in 0..2 {
+                if sweep {
+                    sweep_undrawn(&kb.ctx);
+                }
+                kb.frame(Vec::new(), |_| {});
+            }
+            let mut buf = String::from("kept");
+            kb.ctx.memory_mut(|m| m.request_focus(id));
+            kb.frame(Vec::new(), |ui| {
+                secret_box(ui, &mut buf, id, false);
+            });
+            assert_eq!(kb.ctx.memory(|m| m.focused()), Some(id));
+            kb.frame(vec![undo_event()], |ui| {
+                secret_box(ui, &mut buf, id, false);
+            });
+            buf
+        };
+        assert_eq!(reopened(false), "1234-pin", "without the sweep it leaks");
+        assert_eq!(reopened(true), "kept");
+    }
+
     /// Wiped while still drawn and holding the keyboard (another key with
     /// the same layout selected, a lock that keeps the form): Ctrl+Z
     /// brings nothing back.
@@ -574,7 +611,6 @@ mod tests {
         ("otp_pane.rs", "render_keyboard_confirm", "&mut t.typed", "typed \"change interface\" confirmation"),
         ("ui/date.rs", "expiry_row", "&mut input.text", "an expiry date"),
         ("vault_pane.rs", "render_vault_list", "&mut filter", "vault entry filter"),
-        ("vault_pane.rs", "line", "text", "vault entry title, username, URL"),
         ("vault_pane.rs", "render_vault_import_dialog", "&mut d.new_name", "new vault's name"),
         ("vault_pane.rs", "new_vault_row", "name", "new vault's name"),
     ];
@@ -623,8 +659,10 @@ mod tests {
         let mut i = 0;
         while i < lines.len() {
             let next = lines.get(i + 1).copied().unwrap_or("");
+            // Only an inline module: `mod foo;` has no body to skip.
             if lines[i] == "#[cfg(test)]"
                 && (next.starts_with("mod ") || next.starts_with("pub(crate) mod "))
+                && next.trim_end().ends_with('{')
             {
                 // A top-level module ends at the first `}` in column 0.
                 i += 2;
@@ -710,7 +748,12 @@ mod tests {
                     }
                     rest = after;
                 }
-                for word in [".password(", "text_edit_singleline", "text_edit_multiline"] {
+                for word in [
+                    ".password(",
+                    "text_edit_singleline",
+                    "text_edit_multiline",
+                    "code_editor(",
+                ] {
                     if line.contains(word) {
                         forbidden.push(format!("{file}:{n}: {}", line.trim()));
                     }
@@ -783,5 +826,8 @@ mod tests {
         let line = lines[1].1;
         let at = line.find("singleline(").unwrap() + "singleline(".len();
         assert_eq!(argument(&line[at..]), "&mut self.a.b(c)");
+        // An out-of-line test module has no body: nothing after it skipped.
+        let text = "#[cfg(test)]\nmod fixtures;\nfn app() {\n    x\n}\n";
+        assert_eq!(app_lines(text).len(), 5);
     }
 }

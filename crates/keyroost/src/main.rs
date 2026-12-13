@@ -13992,6 +13992,7 @@ impl App {
 /// when the user confirmed; the *caller* fires the action and closes the
 /// modal only if the action was actually queued — a busy worker must not
 /// swallow a confirmed destructive click.
+/// Never a secret: draw one with [`SecretEdit`].
 fn typed_reset_modal(
     ctx: &egui::Context,
     p: &Palette,
@@ -18857,6 +18858,7 @@ fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
 
 /// A themed single-line text input with a fixed-width label — the non-password
 /// sibling of [`pin_field`], for cardholder name / URL / file path.
+/// Never a secret: draw one with [`SecretEdit`].
 fn text_field(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18891,6 +18893,7 @@ fn text_field(
 /// the buttons leave, never less than `w`. When the row runs short the
 /// buttons wrap to the next line, left-aligned, in the same order. Returns
 /// whether the text changed and which button, if any, was clicked.
+/// Never a secret: draw one with [`SecretEdit`].
 #[allow(clippy::too_many_arguments)]
 fn field_with_buttons(
     ui: &mut egui::Ui,
