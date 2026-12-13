@@ -6480,6 +6480,10 @@ struct App {
     /// Set by the idle lock: the next frame drops keyboard focus, so a
     /// secret box left focused gets its undo history scrubbed too.
     drop_text_focus: bool,
+    /// Set when typed secrets are torn down without input (the vault
+    /// locked, another key selected): the next frame clears every secret
+    /// box's undo history ([`secret_text::scrub_all`]).
+    scrub_secret_fields: bool,
     /// True once the first automatic device scan has been kicked off.
     scanned: bool,
     /// Sidebar filter text (filters the visible device list by vendor/model).
@@ -8948,12 +8952,21 @@ impl App {
         out
     }
 
-    /// Once per frame, before anything is drawn: what the idle lock asked
-    /// for ([`Self::drop_text_focus`]).
+    /// Once per frame, before anything is drawn: egui's undo history of
+    /// the secret boxes ([`secret_text`]). A lock or another key's
+    /// selection clears every box's ([`Self::scrub_secret_fields`]; the
+    /// idle lock also takes the keyboard from any box,
+    /// [`Self::drop_text_focus`]), and a box no longer drawn loses its own
+    /// ([`secret_text::sweep_undrawn`]).
     pub(crate) fn secret_field_upkeep(&mut self, ctx: &egui::Context) {
-        if std::mem::take(&mut self.drop_text_focus) {
+        let drop_focus = std::mem::take(&mut self.drop_text_focus);
+        if std::mem::take(&mut self.scrub_secret_fields) || drop_focus {
+            secret_text::scrub_all(ctx);
+        }
+        if drop_focus {
             surrender_text_focus(ctx);
         }
+        secret_text::sweep_undrawn(ctx);
     }
 
     /// The inactivity check, run once per frame. `user_input` is whether this
@@ -9094,9 +9107,8 @@ impl App {
         for secret in self.typed_secrets_outside_vault() {
             wipe(secret);
         }
-        // A box that still has keyboard focus keeps egui's undo history,
-        // which holds the typed text; dropping the focus lets its guard
-        // (`SecretEdit`) scrub it on the next frame.
+        // egui's undo history still holds what was typed: the next frame
+        // clears every secret box's and drops the keyboard focus.
         self.drop_text_focus = true;
 
         let oath_codes = self.oath.creds.iter().any(|r| r.code.is_some());
@@ -14607,7 +14619,9 @@ impl App {
         // confirmation all belong to the key that was selected.
         self.ftotp = FtotpState::default();
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
-        // prompt of a vault job still running on the key left.
+        // prompt of a vault job still running on the key left. (That also
+        // clears every secret box's undo history on the next frame, the
+        // boxes just wiped included.)
         self.vault_lock(None);
         self.molto_reset_confirm = false;
         self.molto_delete_confirm = false;

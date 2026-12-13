@@ -1511,8 +1511,12 @@ impl App {
     /// secrets, the PIN box, and whatever later forms hold) drops and wipes,
     /// and a username or password copied from it that the clipboard still
     /// holds is cleared. The touch prompt cell stays for a job still
-    /// running, and the generator's settings stay. `why` is shown.
+    /// running, and the generator's settings stay. `why` is shown. The next
+    /// frame clears egui's undo history of every secret box
+    /// ([`App::secret_field_upkeep`]), so what was typed into the forms
+    /// can't come back with Ctrl+Z.
     pub(crate) fn vault_lock(&mut self, why: Option<String>) {
+        self.scrub_secret_fields = true;
         self.clear_vault_clipboard_now();
         let progress = std::mem::take(&mut self.vault.progress);
         let gen = std::mem::take(&mut self.vault.gen);
@@ -4368,6 +4372,8 @@ impl App {
                 // Not opened yet: the passphrase and Open backup.
                 ui.horizontal(|ui| {
                     crate::fixed_label(ui, [LABEL_W, 24.0], label("Passphrase"));
+                    // Takes the keyboard when the dialog opens, its history
+                    // (an earlier dialog's passphrase) cleared first.
                     let resp = SecretEdit::singleline(
                         &mut d.passphrase,
                         egui::Id::unique(IMPORT_PASSPHRASE_ID),
@@ -4376,10 +4382,8 @@ impl App {
                         e.margin(theme::TEXT_EDIT_MARGIN)
                             .desired_width(f32::INFINITY)
                     })
+                    .take_focus(std::mem::take(&mut d.focus_passphrase))
                     .show(ui);
-                    if std::mem::take(&mut d.focus_passphrase) {
-                        resp.request_focus();
-                    }
                     open = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
                 if let Some(n) = &d.notice {
@@ -9734,6 +9738,166 @@ mod tests {
         frame(&mut app);
         frame(&mut app);
         assert_eq!(ctx.memory(|m| m.focused()), None, "not taken again");
+    }
+
+    /// Draws the unlocked vault's list (or the dialog in its place).
+    fn vault_list_ui<'a>(app: &'a mut App, p: &'a Palette) -> impl FnMut(&mut egui::Ui) + 'a {
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.render_vault_list(ui, p));
+        }
+    }
+
+    /// Draws the locked Vault tab's unlock card.
+    fn unlock_card_ui<'a>(app: &'a mut App, p: &'a Palette) -> impl FnMut(&mut egui::Ui) + 'a {
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.vault_unlock_card(ui, p));
+        }
+    }
+
+    /// A backup passphrase typed into the import dialog, the dialog torn
+    /// down while the box still had the keyboard (a key unplugged, a vault
+    /// job that failed and locked: [`App::vault_lock`], no click, no Esc),
+    /// and the import opened again: the box takes the keyboard on its own,
+    /// and Ctrl+Z there must not bring the old passphrase back.
+    #[test]
+    fn a_reopened_import_passphrase_has_no_undo() {
+        let mut key = FakeKey::new();
+        key.add_vault("Personal", &key_vault());
+        let mut app = app();
+        unlock_into(&mut app, &mut key);
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut kb = crate::tests::Keyboard::new();
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        kb.type_text("backup-passphrase", vault_list_ui(&mut app, &palette));
+        assert_eq!(&*import_dialog(&mut app).passphrase, "backup-passphrase");
+
+        // Torn down without input; the app keeps drawing.
+        app.vault_lock(None);
+        for _ in 0..2 {
+            app.secret_field_upkeep(&kb.ctx);
+            kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        }
+        unlock_into(&mut app, &mut key);
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        assert_eq!(
+            kb.ctx.memory(|m| m.focused()),
+            Some(egui::Id::unique(IMPORT_PASSPHRASE_ID)),
+            "the reopened box has the keyboard"
+        );
+        kb.frame(
+            vec![crate::tests::undo_event()],
+            vault_list_ui(&mut app, &palette),
+        );
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        assert_eq!(
+            &*import_dialog(&mut app).passphrase,
+            "",
+            "Ctrl+Z brings nothing back"
+        );
+    }
+
+    /// The import dialog's passphrase box: its history goes when the box
+    /// opens (before it takes the keyboard), even with no frame drawn in
+    /// between, and when the dialog closes without input.
+    #[test]
+    fn the_import_passphrase_history_goes_on_open_and_close() {
+        let mut key = FakeKey::new();
+        key.add_vault("Personal", &key_vault());
+        let mut app = app();
+        unlock_into(&mut app, &mut key);
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut kb = crate::tests::Keyboard::new();
+        let id = egui::Id::unique(IMPORT_PASSPHRASE_ID);
+        let held = |ctx: &egui::Context| {
+            egui::TextEdit::load_state(ctx, id).is_some_and(|s| crate::edit_state_needs_scrub(&s))
+        };
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        kb.type_text("first", vault_list_ui(&mut app, &palette));
+        assert!(held(&kb.ctx), "typing leaves history");
+
+        // Closed by a job (no input): the next frames scrub it.
+        app.vault.import = None;
+        app.secret_field_upkeep(&kb.ctx);
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        app.secret_field_upkeep(&kb.ctx);
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        assert!(!held(&kb.ctx), "the closed box keeps no history");
+
+        // Opened again straight after typing, no frame between: the first
+        // frame clears before the box takes the keyboard.
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        kb.type_text("second", vault_list_ui(&mut app, &palette));
+        app.vault.import = None;
+        import_dialog_for(&mut app, Path::new("personal.t2vault"));
+        kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
+        assert!(!held(&kb.ctx), "opening clears it");
+    }
+
+    /// The locked Vault tab's PIN box, typed into and left with the
+    /// keyboard, then each teardown that wipes it without input: another
+    /// key selected, this one unplugged, the idle lock, and the vault
+    /// locked by a job. The box is
+    /// drawn again in the same place; Ctrl+Z there brings nothing back.
+    #[test]
+    fn the_vault_pin_box_has_no_undo_after_any_teardown() {
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        for teardown in ["key switch", "unplug", "idle lock", "vault lock"] {
+            let mut app = app();
+            let mut kb = crate::tests::Keyboard::new();
+            kb.frame(Vec::new(), unlock_card_ui(&mut app, &palette));
+            // Tab takes the keyboard to the first box: the PIN.
+            kb.frame(
+                vec![crate::tests::key_event(
+                    egui::Key::Tab,
+                    egui::Modifiers::NONE,
+                )],
+                unlock_card_ui(&mut app, &palette),
+            );
+            kb.type_text("123456", unlock_card_ui(&mut app, &palette));
+            assert_eq!(&*app.vault.pin_input, "123456", "{teardown}");
+            match teardown {
+                "key switch" => {
+                    let prev = app.selected_device.clone();
+                    app.selected_device = Some("serial:BBB".into());
+                    app.on_device_selected(prev);
+                }
+                "unplug" => {
+                    // A scan without the key: nothing selected.
+                    let prev = app.selected_device.take();
+                    app.on_device_selected(prev);
+                }
+                "idle lock" => app.idle_lock(true),
+                _ => app.vault_lock(None),
+            }
+            assert_eq!(&*app.vault.pin_input, "", "{teardown}: wiped");
+            for _ in 0..2 {
+                app.secret_field_upkeep(&kb.ctx);
+                kb.frame(Vec::new(), unlock_card_ui(&mut app, &palette));
+            }
+            // The keyboard back in the box (a click, or it never left).
+            if kb.ctx.memory(|m| m.focused()).is_none() {
+                kb.frame(
+                    vec![crate::tests::key_event(
+                        egui::Key::Tab,
+                        egui::Modifiers::NONE,
+                    )],
+                    unlock_card_ui(&mut app, &palette),
+                );
+            }
+            kb.frame(
+                vec![crate::tests::undo_event()],
+                unlock_card_ui(&mut app, &palette),
+            );
+            kb.frame(Vec::new(), unlock_card_ui(&mut app, &palette));
+            assert_eq!(
+                &*app.vault.pin_input, "",
+                "{teardown}: Ctrl+Z brings nothing back"
+            );
+        }
     }
 
     #[test]
