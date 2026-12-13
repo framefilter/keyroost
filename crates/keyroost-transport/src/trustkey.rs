@@ -816,7 +816,7 @@ mod tests {
     fn probe_tries_every_form_on_list_begin_after_the_control() {
         use AuthMessageForm as F;
         let mut answers = vec!["00a201000205"];
-        answers.extend(["33", "33", "33", BEGIN_TWO, "33", "33", "33"]);
+        answers.extend(["33", "33", "33", BEGIN_TWO, "33", "33", "33", "33"]);
         let (r, steps, sent) = probed(&answers);
         assert_eq!(r.expect("probed"), [F::CommandSubParams]);
         let mut want = vec![ProbeStep::Control(ProbeOutcome::Accepted)];
@@ -902,9 +902,19 @@ mod tests {
     #[test]
     fn probe_notes_name_each_form() {
         keyroost_proto::trace::begin();
-        let (r, _, _) = probed(&["00", "33", "33", "33", "33", "33", "33", "00a20200031832"]);
+        let (r, _, _) = probed(&[
+            "00",
+            "33",
+            "33",
+            "33",
+            "33",
+            "33",
+            "33",
+            "33",
+            "00a20200031832",
+        ]);
         let lines = keyroost_proto::trace::take().unwrap_or_default();
-        assert_eq!(r.expect("probed"), [AuthMessageForm::ZerosSubParams]);
+        assert_eq!(r.expect("probed"), [AuthMessageForm::CommandRequestMap]);
         let notes: Vec<_> = lines.iter().filter(|l| l.contains(" otp ")).collect();
         assert_eq!(notes.len(), AuthMessageForm::ALL.len(), "{notes:?}");
         for (form, note) in AuthMessageForm::ALL.iter().zip(&notes) {

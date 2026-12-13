@@ -1103,6 +1103,14 @@ mod tests {
             probe_line(ProbeStep::Control(ProbeOutcome::Refused(0x7F))),
             "control (credential management, standard signature): refused (status 0x7F)"
         );
+        assert_eq!(
+            probe_line(ProbeStep::Candidate(
+                F::CommandRequestMap,
+                ProbeOutcome::Refused(0x33)
+            )),
+            "h. 0xBF, then the request's CBOR map without key 4, as sent: refused \
+             (CTAP2_ERR_PIN_AUTH_INVALID)"
+        );
         assert_eq!(probe_summary(&[]), "none accepted");
         assert_eq!(
             probe_summary(&[F::SubOnly, F::RequestMap]),

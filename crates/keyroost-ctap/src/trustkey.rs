@@ -397,11 +397,14 @@ pub enum AuthMessageForm {
     RequestMap,
     /// g. `0x00 × 32 || sub || CBOR(params)`.
     ZerosSubParams,
+    /// h. `0xBF ||` [`AuthMessageForm::RequestMap`]: the request as sent,
+    /// command byte included, without key 4.
+    CommandRequestMap,
 }
 
 impl AuthMessageForm {
     /// Every form, in the order the probe tries them.
-    pub const ALL: [AuthMessageForm; 7] = [
+    pub const ALL: [AuthMessageForm; 8] = [
         AuthMessageForm::SubParams,
         AuthMessageForm::SubOnly,
         AuthMessageForm::ParamsOnly,
@@ -409,9 +412,10 @@ impl AuthMessageForm {
         AuthMessageForm::ConfigStyle,
         AuthMessageForm::RequestMap,
         AuthMessageForm::ZerosSubParams,
+        AuthMessageForm::CommandRequestMap,
     ];
 
-    /// The form's letter in the probe's output, `a` to `g`.
+    /// The form's letter in the probe's output, `a` to `h`.
     pub fn letter(self) -> char {
         match self {
             AuthMessageForm::SubParams => 'a',
@@ -421,6 +425,7 @@ impl AuthMessageForm {
             AuthMessageForm::ConfigStyle => 'e',
             AuthMessageForm::RequestMap => 'f',
             AuthMessageForm::ZerosSubParams => 'g',
+            AuthMessageForm::CommandRequestMap => 'h',
         }
     }
 
@@ -434,6 +439,7 @@ impl AuthMessageForm {
             AuthMessageForm::ConfigStyle => "ff*32||bf||sub||cbor(params)",
             AuthMessageForm::RequestMap => "cbor(request without key 4)",
             AuthMessageForm::ZerosSubParams => "00*32||sub||cbor(params)",
+            AuthMessageForm::CommandRequestMap => "bf||cbor(request without key 4)",
         }
     }
 
@@ -450,6 +456,9 @@ impl AuthMessageForm {
             }
             AuthMessageForm::RequestMap => "the request's CBOR map without key 4, as sent",
             AuthMessageForm::ZerosSubParams => "32 zero bytes, subcommand, then the params' CBOR",
+            AuthMessageForm::CommandRequestMap => {
+                "0xBF, then the request's CBOR map without key 4, as sent"
+            }
         }
     }
 }
@@ -487,6 +496,10 @@ pub fn auth_message_candidate(
             // key 4 (and its map header counts one entry fewer).
             let map = request_map(sub, encoded, None);
             out.extend_from_slice(&map);
+        }
+        AuthMessageForm::CommandRequestMap => {
+            out.push(CMD_OTP);
+            out.extend_from_slice(&request_map(sub, encoded, None));
         }
         AuthMessageForm::ZerosSubParams => {
             out.extend_from_slice(&[0x00; 32]);
@@ -967,6 +980,7 @@ mod tests {
         assert_eq!(list(F::ConfigStyle), h(&format!("{ff}bf01a0")));
         assert_eq!(list(F::RequestMap), h("a30301010102a0"));
         assert_eq!(list(F::ZerosSubParams), h(&format!("{zeros}01a0")));
+        assert_eq!(list(F::CommandRequestMap), h("bfa30301010102a0"));
 
         // With real params, and with none (sub 6).
         let del = |form| auth_message_candidate(form, SubCommand::Delete, Some(&delete_params(0)));
@@ -977,6 +991,12 @@ mod tests {
         assert_eq!(touch(F::ParamsOnly), Vec::<u8>::new());
         assert_eq!(touch(F::CommandSubParams), h("bf06"));
         assert_eq!(touch(F::RequestMap), h("a203010106"));
+        assert_eq!(del(F::CommandRequestMap), h("bfa30301010302a10100"));
+        assert_eq!(touch(F::CommandRequestMap), h("bfa203010106"));
+        // Form h is the sent request minus key 4 (map header one entry fewer).
+        let sent = h(LIST_BEGIN);
+        assert_eq!(list(F::CommandRequestMap)[0], sent[0]);
+        assert_eq!(list(F::CommandRequestMap)[2..], sent[2..sent.len() - 18]);
 
         // The request map is the sent request's map minus key 4.
         assert_eq!(
@@ -1000,7 +1020,7 @@ mod tests {
     #[test]
     fn auth_message_forms_are_listed_in_probe_order() {
         let letters: String = AuthMessageForm::ALL.iter().map(|f| f.letter()).collect();
-        assert_eq!(letters, "abcdefg");
+        assert_eq!(letters, "abcdefgh");
         assert_eq!(AuthMessageForm::SubParams.label(), AUTH_MESSAGE_FORM);
         let mut labels: Vec<_> = AuthMessageForm::ALL.iter().map(|f| f.label()).collect();
         labels.sort();
