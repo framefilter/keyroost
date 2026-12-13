@@ -3029,7 +3029,9 @@ mod tests {
             pair("Bank", "carol"),
             OtpTouchCode {
                 code: "424242".into(),
-                window: Some(CodeWindow::for_time(now, 30)),
+                // Read ahead: the next window's code, good for 30 s past
+                // any window boundary this test could cross.
+                window: Some(CodeWindow::for_time(now + 30, 30)),
             },
         );
         app.list_filters.otp = "zzz".into();
@@ -3047,6 +3049,11 @@ mod tests {
         app.list_filters.otp.clear();
         let (texts, _) = settle(&ctx, PAGE, otp(&mut app));
         assert!(has(&texts, "424242"), "{texts:?}");
+        // Its countdown runs to its own window, hidden or not.
+        assert!(
+            texts.iter().any(|(t, _)| t.starts_with("wait ")),
+            "{texts:?}"
+        );
         assert!(!has(&texts, "999999"), "{texts:?}");
         assert!(!app.busy());
     }

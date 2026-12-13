@@ -46421,7 +46421,9 @@ mod list_filter_tests {
             totp("60/GitHub:alice", "111111"),
             totp("60/Example:bob", "222222"),
             totp("Bank:carol", "333333"),
-            touch_row("Mail:dan", "424242", CodeWindow::for_time(now, 30)),
+            // Read ahead: the next window's code, good for 30 s past any
+            // window boundary this test could cross.
+            touch_row("Mail:dan", "424242", CodeWindow::for_time(now + 30, 30)),
             touch_row("Old:erin", "999999", CodeWindow::for_time(0, 30)),
         ];
         let ctx = ctx();
@@ -46440,6 +46442,11 @@ mod list_filter_tests {
         app.list_filters.oath.clear();
         let (texts, _) = settle(&ctx, PAGE, oath(&mut app));
         assert!(texts.iter().any(|(t, _)| t == "424242"), "{texts:?}");
+        // Its countdown runs to its own window, hidden or not.
+        assert!(
+            texts.iter().any(|(t, _)| t.starts_with("wait ")),
+            "{texts:?}"
+        );
         // A touch code whose window ended while hidden is gone on return.
         assert!(!texts.iter().any(|(t, _)| t == "999999"), "{texts:?}");
         assert_eq!(count(&texts, "Read code"), 1, "{texts:?}");
