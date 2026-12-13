@@ -18,8 +18,9 @@
 //!   ([`SecretEdit::take_focus`]);
 //! - records that the box was drawn, so [`sweep_undrawn`] clears the history
 //!   of a box that stopped being drawn without the person leaving it (its
-//!   dialog closed by a job, its key unplugged), and [`scrub_all`] clears
-//!   every one at once (a lock, another key selected).
+//!   dialog closed by a job, its key unplugged), and [`scrub_scopes`]
+//!   clears every box of what a lock or another key's selection tears down
+//!   ([`SecretScope`]), and only those.
 //!
 //! A test (`secret_boxes_go_through_secret_edit`) fails if a masked box, or
 //! a text box not on its list of non-secret boxes, is added anywhere else.
@@ -98,20 +99,35 @@ pub(crate) fn row_id(ui: &egui::Ui, kind: &'static str, label: &str, buf: &Strin
         .with((kind, label, std::ptr::from_ref::<String>(buf) as usize))
 }
 
-/// The secret boxes drawn lately: id → the frame it was last drawn in.
+/// What a secret box belongs to, so a teardown clears its own boxes and
+/// never takes the keyboard from a box it left in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretScope {
+    /// The selected key's panes and dialogs (the default): torn down when
+    /// another key is selected or this one is unplugged.
+    Key,
+    /// The Vault tab: torn down when the vault locks, and with the key.
+    Vault,
+    /// The file-import dialog, which outlives a key's selection (it has its
+    /// own destination key and clears its boxes itself when that changes).
+    Import,
+}
+
+/// The secret boxes drawn lately: id → the frame it was last drawn in,
+/// and its scope.
 #[derive(Clone, Default)]
-struct Drawn(HashMap<egui::Id, u64>);
+struct Drawn(HashMap<egui::Id, (u64, SecretScope)>);
 
 fn drawn_key() -> egui::Id {
     egui::Id::unique("keyroost-secret-boxes-drawn")
 }
 
-fn mark_drawn(ctx: &egui::Context, id: egui::Id) {
+fn mark_drawn(ctx: &egui::Context, id: egui::Id, scope: SecretScope) {
     let now = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Drawn>(drawn_key())
             .0
-            .insert(id, now);
+            .insert(id, (now, scope));
     });
 }
 
@@ -125,7 +141,7 @@ pub(crate) fn sweep_undrawn(ctx: &egui::Context) {
         let drawn = &mut d.get_temp_mut_or_default::<Drawn>(drawn_key()).0;
         let gone: Vec<egui::Id> = drawn
             .iter()
-            .filter(|&(_, &frame)| frame + 1 < now)
+            .filter(|&(_, &(frame, _))| frame + 1 < now)
             .map(|(&id, _)| id)
             .collect();
         for id in &gone {
@@ -142,16 +158,18 @@ pub(crate) fn sweep_undrawn(ctx: &egui::Context) {
     }
 }
 
-/// Clear the history of every secret box drawn lately, and take the
-/// keyboard from one of them that has it: what a lock or another key's
-/// selection asks for, since the box may be drawn again in the same place
-/// for what comes next.
-pub(crate) fn scrub_all(ctx: &egui::Context) {
+/// Clear the history of every secret box in `scopes` drawn lately, and
+/// take the keyboard from one of them that has it: what a lock or another
+/// key's selection asks for, since the box may be drawn again in the same
+/// place for what comes next. A box of another scope keeps its history and
+/// the keyboard.
+pub(crate) fn scrub_scopes(ctx: &egui::Context, scopes: &[SecretScope]) {
     let ids: Vec<egui::Id> = ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<Drawn>(drawn_key())
             .0
-            .keys()
-            .copied()
+            .iter()
+            .filter(|(_, (_, scope))| scopes.contains(scope))
+            .map(|(&id, _)| id)
             .collect()
     });
     let focused = ctx.memory(|m| m.focused());
@@ -176,6 +194,7 @@ pub(crate) struct SecretEdit<'t> {
     enabled: bool,
     size: Option<egui::Vec2>,
     take_focus: bool,
+    scope: SecretScope,
 }
 
 impl<'t> SecretEdit<'t> {
@@ -201,6 +220,7 @@ impl<'t> SecretEdit<'t> {
             enabled: true,
             size: None,
             take_focus: false,
+            scope: SecretScope::Key,
         }
     }
 
@@ -238,6 +258,12 @@ impl<'t> SecretEdit<'t> {
         self
     }
 
+    /// What the box belongs to ([`SecretScope::Key`] unless set).
+    pub(crate) fn scope(mut self, scope: SecretScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
     /// Draw the box; returns its response.
     pub(crate) fn show(self, ui: &mut egui::Ui) -> egui::Response {
         let Self {
@@ -248,6 +274,7 @@ impl<'t> SecretEdit<'t> {
             enabled,
             size,
             take_focus,
+            scope,
         } = self;
         let ctx = ui.ctx().clone();
         // An empty box (just opened, or wiped under the person's hands)
@@ -269,7 +296,7 @@ impl<'t> SecretEdit<'t> {
             resp.request_focus();
         }
         guard(&ctx, &resp);
-        mark_drawn(&ctx, id);
+        mark_drawn(&ctx, id, scope);
         resp
     }
 }
@@ -434,10 +461,11 @@ mod tests {
         assert_eq!(buf, "kept");
     }
 
-    /// [`scrub_all`]: every box drawn lately loses its history, and one
-    /// holding the keyboard lets go of it, even with text in it.
+    /// [`scrub_scopes`]: every box of the scope drawn lately loses its
+    /// history, and one holding the keyboard lets go of it, even with text
+    /// in it.
     #[test]
-    fn scrub_all_clears_every_box_and_takes_the_keyboard() {
+    fn scrub_scopes_clears_its_boxes_and_takes_the_keyboard() {
         let (a, b) = (secret_id("test-a"), secret_id("test-b"));
         let mut kb = Keyboard::new();
         let (mut buf_a, mut buf_b) = (String::new(), String::new());
@@ -453,9 +481,40 @@ mod tests {
             edit_state_needs_scrub(&egui::TextEdit::load_state(&kb.ctx, id).unwrap())
         };
         assert!(held(&kb, a));
-        scrub_all(&kb.ctx);
+        scrub_scopes(&kb.ctx, &[SecretScope::Key]);
         assert!(!held(&kb, a));
         assert_eq!(kb.ctx.memory(|m| m.focused()), None);
+    }
+
+    /// A teardown of one scope leaves another scope's box alone: still
+    /// holding the keyboard, its text and its history intact.
+    #[test]
+    fn scrub_scopes_leaves_other_scopes_focused() {
+        let (key, vault) = (secret_id("test-key"), secret_id("test-vault"));
+        let mut kb = Keyboard::new();
+        let (mut buf_key, mut buf_vault) = (String::new(), String::new());
+        let mut draw = |ui: &mut egui::Ui, focus: bool| {
+            let resp = SecretEdit::singleline(&mut buf_key, key).show(ui);
+            if focus {
+                resp.request_focus();
+            }
+            SecretEdit::singleline(&mut buf_vault, vault)
+                .scope(SecretScope::Vault)
+                .show(ui);
+        };
+        kb.frame(Vec::new(), |ui| draw(ui, true));
+        kb.type_text("oath-pass", |ui| draw(ui, false));
+        scrub_scopes(&kb.ctx, &[SecretScope::Vault, SecretScope::Import]);
+        kb.frame(Vec::new(), |ui| draw(ui, false));
+        assert_eq!(
+            kb.ctx.memory(|m| m.focused()),
+            Some(key),
+            "keeps the keyboard"
+        );
+        let held = egui::TextEdit::load_state(&kb.ctx, key).unwrap();
+        assert!(edit_state_needs_scrub(&held), "and its own undo history");
+        kb.frame(vec![egui::Event::Text("!".into())], |ui| draw(ui, false));
+        assert_eq!(buf_key, "oath-pass!", "typing goes on");
     }
 
     /// A box that takes the keyboard on its own clears its history first.

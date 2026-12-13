@@ -30,7 +30,7 @@ use crate::ui::device::{CapTab, DeviceId};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
     completion_still_valid, fido_unread_line, now_secs_f64, open_fido, sanitize_title, wipe, App,
-    FidoTarget, FileTarget, SecretEdit, Severity, TypedSecrets,
+    FidoTarget, FileTarget, SecretEdit, SecretScope, Severity, TypedSecrets,
 };
 
 /// Where problems are reported: the CLI help's URL.
@@ -1516,7 +1516,7 @@ impl App {
     /// ([`App::secret_field_upkeep`]), so what was typed into the forms
     /// can't come back with Ctrl+Z.
     pub(crate) fn vault_lock(&mut self, why: Option<String>) {
-        self.scrub_secret_fields = true;
+        self.scrub_vault_secrets = true;
         self.clear_vault_clipboard_now();
         let progress = std::mem::take(&mut self.vault.progress);
         let gen = std::mem::take(&mut self.vault.gen);
@@ -2107,6 +2107,7 @@ impl App {
                         &mut self.vault.pin_input,
                         crate::secret_id("vault-unlock-pin"),
                     )
+                    .scope(SecretScope::Vault)
                     .style(|e| {
                         e.margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
@@ -3232,6 +3233,7 @@ impl App {
                         &mut form.password,
                         crate::secret_id("vault-entry-password"),
                     )
+                    .scope(SecretScope::Vault)
                     .masked(!form.show_password)
                     .style(|e| {
                         e.margin(theme::TEXT_EDIT_MARGIN)
@@ -3276,6 +3278,7 @@ impl App {
                 label(ui, "Notes");
                 let _ =
                     SecretEdit::multiline(&mut form.notes, crate::secret_id("vault-entry-notes"))
+                        .scope(SecretScope::Vault)
                         .style(|e| {
                             e.margin(theme::TEXT_EDIT_MARGIN)
                                 .desired_rows(3)
@@ -3652,6 +3655,7 @@ impl App {
                         ),
                     );
                     let _ = SecretEdit::singleline(text, id)
+                        .scope(SecretScope::Vault)
                         .style(|e| {
                             e.margin(theme::TEXT_EDIT_MARGIN)
                                 .desired_width(f32::INFINITY)
@@ -4378,6 +4382,7 @@ impl App {
                         &mut d.passphrase,
                         egui::Id::unique(IMPORT_PASSPHRASE_ID),
                     )
+                    .scope(SecretScope::Vault)
                     .style(|e| {
                         e.margin(theme::TEXT_EDIT_MARGIN)
                             .desired_width(f32::INFINITY)
@@ -9752,6 +9757,78 @@ mod tests {
         move |ui| {
             egui::CentralPanel::default().show(ui, |ui| app.vault_unlock_card(ui, p));
         }
+    }
+
+    /// The OATH tab's unlock box beside the vault's unlock card.
+    fn oath_and_vault_ui<'a>(app: &'a mut App, p: &'a Palette) -> impl FnMut(&mut egui::Ui) + 'a {
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app.cap_oath(ui, p);
+                app.vault_unlock_card(ui, p);
+            });
+        }
+    }
+
+    /// A vault job that ends in a lock tears down the vault's boxes only:
+    /// an OATH password being typed elsewhere keeps the keyboard, its text
+    /// and its own undo history.
+    #[test]
+    fn a_vault_lock_leaves_another_tabs_secret_box_focused() {
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut key = FakeKey::new();
+        key.add_vault("Personal", &key_vault());
+        let mut app = app();
+        unlock_into(&mut app, &mut key);
+        app.vault_lock(None);
+        // A locked OATH applet, already read: its password box shows.
+        app.oath.locked = true;
+        app.oath_tried = true;
+        let oath_box = crate::secret_id("oath-unlock-password");
+        let mut kb = crate::tests::Keyboard::new();
+        kb.frame(Vec::new(), oath_and_vault_ui(&mut app, &palette));
+        app.secret_field_upkeep(&kb.ctx);
+        kb.ctx.memory_mut(|m| m.request_focus(oath_box));
+        kb.frame(Vec::new(), oath_and_vault_ui(&mut app, &palette));
+        kb.type_text("oath-pass", oath_and_vault_ui(&mut app, &palette));
+        assert_eq!(app.oath.password_input, "oath-pass");
+
+        // A vault job's apply locks the vault meanwhile.
+        app.vault_lock(Some("The vault is gone.".into()));
+        for _ in 0..2 {
+            app.secret_field_upkeep(&kb.ctx);
+            kb.frame(Vec::new(), oath_and_vault_ui(&mut app, &palette));
+        }
+        assert_eq!(
+            kb.ctx.memory(|m| m.focused()),
+            Some(oath_box),
+            "keeps the keyboard"
+        );
+        assert_eq!(app.oath.password_input, "oath-pass", "its text intact");
+        let state = egui::TextEdit::load_state(&kb.ctx, oath_box).unwrap();
+        assert!(
+            crate::edit_state_needs_scrub(&state),
+            "and its undo history"
+        );
+        kb.frame(
+            vec![egui::Event::Text("!".into())],
+            oath_and_vault_ui(&mut app, &palette),
+        );
+        assert_eq!(app.oath.password_input, "oath-pass!", "typing goes on");
+
+        // Another key selected tears the OATH box down: it lets go.
+        let prev = app.selected_device.clone();
+        app.selected_device = Some("serial:BBB".into());
+        app.on_device_selected(prev);
+        app.oath.locked = true;
+        app.oath_tried = true;
+        app.secret_field_upkeep(&kb.ctx);
+        kb.frame(Vec::new(), oath_and_vault_ui(&mut app, &palette));
+        assert_eq!(
+            kb.ctx.memory(|m| m.focused()),
+            None,
+            "a key switch takes it"
+        );
+        assert_eq!(app.oath.password_input, "");
     }
 
     /// A backup passphrase typed into the import dialog, the dialog torn

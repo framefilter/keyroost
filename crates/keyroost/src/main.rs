@@ -26,7 +26,7 @@ use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use otp_pane::OtpState;
 #[cfg(test)]
 use secret_text::edit_state_needs_scrub;
-use secret_text::{clear_edit_undo, secret_id, surrender_text_focus, SecretEdit};
+use secret_text::{clear_edit_undo, secret_id, surrender_text_focus, SecretEdit, SecretScope};
 use settings::{Settings, SidebarSetting};
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use ui::theme::{self, BtnKind, Mode, Palette};
@@ -6480,10 +6480,14 @@ struct App {
     /// Set by the idle lock: the next frame drops keyboard focus, so a
     /// secret box left focused gets its undo history scrubbed too.
     drop_text_focus: bool,
-    /// Set when typed secrets are torn down without input (the vault
-    /// locked, another key selected): the next frame clears every secret
-    /// box's undo history ([`secret_text::scrub_all`]).
-    scrub_secret_fields: bool,
+    /// Set when another key is selected (or the selected one unplugged):
+    /// the next frame clears the undo history of the left key's secret
+    /// boxes ([`SecretScope::Key`]) and takes the keyboard from one.
+    scrub_key_secrets: bool,
+    /// Set when the vault locks: the same for the Vault tab's boxes
+    /// ([`SecretScope::Vault`]) only, so a vault job that ends in a lock
+    /// never takes the keyboard from a box elsewhere.
+    scrub_vault_secrets: bool,
     /// True once the first automatic device scan has been kicked off.
     scanned: bool,
     /// Sidebar filter text (filters the visible device list by vendor/model).
@@ -8953,15 +8957,29 @@ impl App {
     }
 
     /// Once per frame, before anything is drawn: egui's undo history of
-    /// the secret boxes ([`secret_text`]). A lock or another key's
-    /// selection clears every box's ([`Self::scrub_secret_fields`]; the
-    /// idle lock also takes the keyboard from any box,
-    /// [`Self::drop_text_focus`]), and a box no longer drawn loses its own
+    /// the secret boxes ([`secret_text`]). Another key's selection clears
+    /// its boxes' and the vault's ([`Self::scrub_key_secrets`]), a vault
+    /// lock the vault's alone ([`Self::scrub_vault_secrets`]), the idle
+    /// lock every box's (and takes the keyboard from any box,
+    /// [`Self::drop_text_focus`]); a box no longer drawn loses its own
     /// ([`secret_text::sweep_undrawn`]).
     pub(crate) fn secret_field_upkeep(&mut self, ctx: &egui::Context) {
         let drop_focus = std::mem::take(&mut self.drop_text_focus);
-        if std::mem::take(&mut self.scrub_secret_fields) || drop_focus {
-            secret_text::scrub_all(ctx);
+        let key = std::mem::take(&mut self.scrub_key_secrets);
+        let vault = std::mem::take(&mut self.scrub_vault_secrets);
+        let mut scopes = Vec::new();
+        if drop_focus {
+            scopes.extend([SecretScope::Key, SecretScope::Vault, SecretScope::Import]);
+        } else {
+            if key {
+                scopes.push(SecretScope::Key);
+            }
+            if key || vault {
+                scopes.push(SecretScope::Vault);
+            }
+        }
+        if !scopes.is_empty() {
+            secret_text::scrub_scopes(ctx, &scopes);
         }
         if drop_focus {
             surrender_text_focus(ctx);
@@ -14619,10 +14637,12 @@ impl App {
         // confirmation all belong to the key that was selected.
         self.ftotp = FtotpState::default();
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
-        // prompt of a vault job still running on the key left. (That also
-        // clears every secret box's undo history on the next frame, the
-        // boxes just wiped included.)
+        // prompt of a vault job still running on the key left.
         self.vault_lock(None);
+        // The next frame clears the undo history of the left key's secret
+        // boxes (the ones just wiped) and takes the keyboard from one. The
+        // file-import dialog, which outlives the selection, keeps its own.
+        self.scrub_key_secrets = true;
         self.molto_reset_confirm = false;
         self.molto_delete_confirm = false;
         self.close_rename();
@@ -18388,7 +18408,7 @@ fn pin_field_response(
                         .color(p.txt2),
                 ),
             );
-            field_secret_edit(ui, p, buf, "", 200.0, id)
+            field_secret_edit(ui, p, buf, "", 200.0, id, SecretScope::Key)
         })
         .inner;
     ui.add_space(4.0);
@@ -18398,7 +18418,8 @@ fn pin_field_response(
 /// [`inline_secret_edit`] whose eye state belongs to the field `id`, the
 /// way [`pin_field`]'s does: kept in egui's temp memory with the frame it
 /// was last drawn in, so a field that was not drawn the frame before (its
-/// dialog was closed) starts hidden again.
+/// dialog was closed) starts hidden again. `scope` is what the box belongs
+/// to ([`SecretScope`]).
 pub(crate) fn field_secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18406,10 +18427,11 @@ pub(crate) fn field_secret_edit(
     hint: &str,
     width: f32,
     id: egui::Id,
+    scope: SecretScope,
 ) -> egui::Response {
     let now = ui.ctx().cumulative_frame_nr();
     let mut revealed = pin_field_revealed(ui.ctx(), id, now);
-    let resp = inline_secret_edit(ui, p, buf, &mut revealed, hint, width, id);
+    let resp = inline_secret_edit(ui, p, buf, &mut revealed, hint, width, id, scope);
     ui.ctx()
         .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
     resp
@@ -18445,7 +18467,7 @@ fn secret_field(
                     .color(p.txt2),
             ),
         );
-        field_secret_edit(ui, p, buf, hint, w, id);
+        field_secret_edit(ui, p, buf, hint, w, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -18460,7 +18482,9 @@ fn secret_field(
 /// the eye is clicked. The dialogs' secret fields use it: the PIV and
 /// factory-reset rows (see [`piv_pin_field`]/[`piv_secret_field`]), which
 /// keep `revealed` themselves, and [`field_secret_edit`], which keeps it
-/// per field. `id` is the box's own (see [`SecretEdit`]).
+/// per field. `id` is the box's own, `scope` what it belongs to (see
+/// [`SecretEdit`]).
+#[allow(clippy::too_many_arguments)]
 fn inline_secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18469,9 +18493,11 @@ fn inline_secret_edit(
     hint: &str,
     width: f32,
     id: egui::Id,
+    scope: SecretScope,
 ) -> egui::Response {
     let resp = SecretEdit::singleline(buf, id)
         .masked(!*revealed)
+        .scope(scope)
         .style(|edit| {
             let edit = edit.desired_width(width).margin(egui::Margin {
                 left: 4,
@@ -18539,7 +18565,7 @@ fn piv_pin_field(
                     .color(p.txt2),
             ),
         );
-        inline_secret_edit(ui, p, buf, revealed, "", 200.0, id);
+        inline_secret_edit(ui, p, buf, revealed, "", 200.0, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -18568,7 +18594,7 @@ fn piv_secret_field(
                     .color(p.txt2),
             ),
         );
-        inline_secret_edit(ui, p, buf, revealed, hint, w, id);
+        inline_secret_edit(ui, p, buf, revealed, hint, w, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -26016,7 +26042,7 @@ impl App {
                 ui.label("Device PIN");
                 if let Some(d) = self.security_keys.advanced.as_mut() {
                     let id = egui::Id::unique("fido_advanced_device_pin");
-                    field_secret_edit(ui, p, &mut d.pin_input, "", 160.0, id);
+                    field_secret_edit(ui, p, &mut d.pin_input, "", 160.0, id, SecretScope::Key);
                 }
             });
             ui.add_space(16.0);

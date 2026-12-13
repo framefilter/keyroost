@@ -1704,6 +1704,7 @@ impl App {
                             "",
                             300.0,
                             egui::Id::unique(FILE_PASSWORD_ID),
+                            crate::SecretScope::Import,
                         );
                         let enter =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1845,6 +1846,7 @@ impl App {
                                 "",
                                 260.0,
                                 egui::Id::unique(DEST_SECRET_ID),
+                                crate::SecretScope::Import,
                             );
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
