@@ -24255,15 +24255,18 @@ impl App {
                     let visible = visible_passkeys(&rps, &needle);
                     let total = rps.iter().map(|(_, c)| c.len()).sum();
                     let shown = visible.iter().map(|(_, c)| c.len()).sum();
-                    list_filter::filter_bar(
-                        ui,
-                        p,
-                        &mut self.list_filters.passkeys,
-                        "passkeys",
-                        "Filter passkeys\u{2026}",
-                        shown,
-                        total,
-                    );
+                    // An empty list gets no box, as every other list.
+                    if !rps.is_empty() {
+                        list_filter::filter_bar(
+                            ui,
+                            p,
+                            &mut self.list_filters.passkeys,
+                            "passkeys",
+                            "Filter passkeys\u{2026}",
+                            shown,
+                            total,
+                        );
+                    }
                     if rps.is_empty() {
                         ui.label(
                             egui::RichText::new("No passkeys stored on this key yet.")
@@ -24422,8 +24425,13 @@ impl App {
                                 // Open while filtering, drawn without the
                                 // collapsing header, so the person's own
                                 // open/shut choice stays stored and comes
-                                // back when the box is cleared.
-                                ui.label(header);
+                                // back when the box is cleared. The text
+                                // starts where a collapsing header's does.
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 0.0;
+                                    ui.add_space(ui.spacing().indent);
+                                    ui.label(header);
+                                });
                                 ui.indent(("passkey-site", rp.id.as_str()), body);
                             }
                         }
@@ -46054,24 +46062,13 @@ mod key_usage_tests {
 #[cfg(test)]
 mod list_filter_tests {
     use super::*;
-    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
     use crate::list_filter::Needle;
     use crate::list_filter::NO_MATCHES;
     use crate::tests::{test_token, unlocked_session};
     use keyroost_ctap::cred_mgmt::CredentialUser;
-
-    /// Tall enough that a long list never scrolls out of the frame.
-    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
-
-    fn ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        ctx
-    }
-
-    fn palette() -> Palette {
-        Palette::new(Mode::Dark, Palette::ACCENTS[0], false)
-    }
 
     fn count(texts: &[(String, egui::Rect)], text: &str) -> usize {
         texts.iter().filter(|(t, _)| t == text).count()
@@ -46229,6 +46226,48 @@ mod list_filter_tests {
         assert_eq!(ask.credential_id, b"bank-carol");
         assert_eq!(ask.label, "bank.test (carol)");
         assert!(!app.busy());
+    }
+
+    /// No passkeys: no box over the empty list, even with a query held.
+    #[test]
+    fn an_empty_passkey_list_draws_no_box() {
+        let ctx = ctx();
+        let mut app = passkeys_app(Vec::new());
+        app.list_filters.passkeys = "x".into();
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert!(
+            has(&texts, "No passkeys stored on this key yet."),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, "x"), "{texts:?}");
+        assert!(!has(&texts, "Filter passkeys\u{2026}"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t.contains(" of ")), "{texts:?}");
+        assert!(!has(&texts, NO_MATCHES), "{texts:?}");
+    }
+
+    /// A site header drawn open while filtering starts its text where the
+    /// collapsing header's text starts.
+    #[test]
+    fn filtered_site_headers_keep_their_text_x() {
+        let ctx = ctx();
+        let mut app = passkeys_app(nine_passkeys());
+        let left = |texts: &[(String, egui::Rect)]| {
+            texts
+                .iter()
+                .find(|(t, _)| t == "github.com")
+                .map(|(_, r)| r.left())
+                .unwrap_or_else(|| panic!("github.com is drawn: {texts:?}"))
+        };
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        let collapsed = left(&texts);
+        app.list_filters.passkeys = "git".into();
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert_eq!(count(&texts, "Remove"), 2, "drawn open: {texts:?}");
+        let filtered = left(&texts);
+        assert!(
+            (collapsed - filtered).abs() < 0.5,
+            "collapsed {collapsed}, filtered {filtered}"
+        );
     }
 
     #[test]

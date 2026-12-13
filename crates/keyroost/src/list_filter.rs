@@ -73,7 +73,8 @@ pub(crate) fn box_id(salt: &str) -> egui::Id {
 /// Draws nothing unless [`filter_shown`]. Else one full-width line: the
 /// box (hint `hint`), then, while `query` is non-empty, the [`count_text`]
 /// (only when the trimmed query is non-empty) and a × that clears it.
-/// Ctrl/Cmd+F focuses the box when no dialog shows; Esc in it clears it.
+/// Ctrl/Cmd+F focuses the box when no dialog shows, scrolls it into view
+/// and selects its query; Esc in it clears it when no dialog shows.
 pub(crate) fn filter_bar(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -115,8 +116,22 @@ pub(crate) fn filter_bar(
             );
             if focus {
                 resp.request_focus();
+                // The page may be scrolled past the box: bring it into view.
+                resp.scroll_to_me(None);
+                // As a browser's find box: the query held is selected, so
+                // typing replaces it.
+                let mut state = egui::TextEdit::load_state(ui.ctx(), resp.id).unwrap_or_default();
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::select_all_str(query)));
+                state.store(ui.ctx(), resp.id);
             }
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
+            // While a dialog shows, Esc is the dialog's: it closes the dialog
+            // and leaves the query alone.
+            if resp.lost_focus()
+                && !crate::App::modal_showing(ui.ctx())
+                && ui.input(|i| i.key_pressed(Key::Escape))
+            {
                 query.clear();
             }
         });
@@ -125,7 +140,9 @@ pub(crate) fn filter_bar(
 }
 
 /// The one line drawn in a list's place when the needle matches nothing.
+/// It fills the width, so the card it sits in is as wide as a card of rows.
 pub(crate) fn no_matches(ui: &mut egui::Ui, p: &Palette) {
+    ui.set_min_width(ui.available_width());
     ui.label(
         egui::RichText::new(NO_MATCHES)
             .font(theme::f_reg(13.0))
@@ -149,7 +166,28 @@ pub(crate) struct ListFilters {
 #[cfg(test)]
 pub(crate) mod test_support {
     use crate::key_usage_tests::{chrome_frame_sized, click_events};
+    use crate::ui::theme::{self, Mode, Palette};
     use eframe::egui;
+
+    /// Tall enough that a long list never scrolls out of the frame.
+    pub(crate) const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
+
+    /// A headless context with the app's fonts.
+    pub(crate) fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx
+    }
+
+    /// The dark palette with the first accent.
+    pub(crate) fn palette() -> Palette {
+        Palette::new(Mode::Dark, Palette::ACCENTS[0], false)
+    }
+
+    /// Whether some drawn text is exactly `text`.
+    pub(crate) fn has(texts: &[(String, egui::Rect)], text: &str) -> bool {
+        texts.iter().any(|(t, _)| t == text)
+    }
 
     /// Two headless frames of `draw` at `size` on `ctx`; the second's
     /// texts and shapes.
@@ -207,19 +245,16 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{click_at, settle, x_icon_beside};
+    use super::test_support::{click_at, ctx, has, palette, settle, x_icon_beside};
     use super::*;
     use crate::key_usage_tests::chrome_frame_sized;
-    use crate::ui::theme::{Mode, Palette};
     use eframe::egui::{self, Event, Key, KeyboardShortcut, Modifiers};
 
     const SIZE: egui::Vec2 = egui::vec2(400.0, 120.0);
     const HINT: &str = "Filter entries\u{2026}";
 
     fn ctx_and_palette() -> (egui::Context, Palette) {
-        let ctx = egui::Context::default();
-        crate::ui::theme::install_fonts(&ctx);
-        (ctx, Palette::new(Mode::Dark, Palette::ACCENTS[0], false))
+        (ctx(), palette())
     }
 
     fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -349,5 +384,86 @@ mod tests {
         let (ctx, p) = ctx_and_palette();
         let (texts, _) = settle(&ctx, SIZE, |ui| no_matches(ui, &p));
         assert!(texts.iter().any(|(t, _)| t == NO_MATCHES), "{texts:?}");
+    }
+
+    /// The card holding "No matches." is as wide as a card of rows, not
+    /// as wide as its text.
+    #[test]
+    fn no_matches_fills_its_card() {
+        let (ctx, p) = ctx_and_palette();
+        let (mut room, mut card) = (0.0, 0.0);
+        settle(&ctx, SIZE, |ui| {
+            room = ui.available_width();
+            card = theme::card_frame(&p)
+                .show(ui, |ui| no_matches(ui, &p))
+                .response
+                .rect
+                .width();
+        });
+        assert!(room > 300.0, "{room}");
+        assert!((room - card).abs() < 0.5, "card {card} in {room}");
+    }
+
+    /// Ctrl/Cmd+F on a page scrolled past the box brings the box into
+    /// view, and selects the query held so typing replaces it.
+    #[test]
+    fn ctrl_f_scrolls_the_box_into_view_and_selects_the_query() {
+        let (ctx, p) = ctx_and_palette();
+        ctx.global_style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+        let mut q = String::from("git");
+        let frame = |q: &mut String, offset: Option<f32>, events: Vec<Event>| {
+            chrome_frame_sized(&ctx, SIZE, events, |ui| {
+                let mut area = egui::ScrollArea::vertical();
+                if let Some(y) = offset {
+                    area = area.vertical_scroll_offset(y);
+                }
+                egui::CentralPanel::default().show(ui, |ui| {
+                    area.show(ui, |ui| {
+                        filter_bar(ui, &p, q, "t", HINT, 9, 9);
+                        ui.add_space(2000.0);
+                        ui.label("end");
+                    });
+                });
+            })
+            .0
+        };
+        let in_view = |texts: &[(String, egui::Rect)]| {
+            texts
+                .iter()
+                .any(|(t, r)| t == "git" && r.min.y >= 0.0 && r.max.y <= SIZE.y)
+        };
+        // Scrolled past the end: the area settles on its last row.
+        frame(&mut q, Some(5000.0), Vec::new());
+        frame(&mut q, None, Vec::new());
+        let texts = frame(&mut q, None, Vec::new());
+        assert!(has(&texts, "end"), "scrolled to the end: {texts:?}");
+        assert!(!in_view(&texts), "{texts:?}");
+
+        frame(&mut q, None, vec![key(Key::F, Modifiers::COMMAND)]);
+        assert!(ctx.memory(|m| m.has_focus(box_id("t"))));
+        // The area moves to its target over the next two frames.
+        frame(&mut q, None, Vec::new());
+        let texts = frame(&mut q, None, Vec::new());
+        assert!(in_view(&texts), "the box scrolled into view: {texts:?}");
+        frame(&mut q, None, vec![Event::Text("bank".into())]);
+        assert_eq!(q, "bank", "typing replaced the held query");
+    }
+
+    /// Esc while a dialog shows is the dialog's: the query stays.
+    #[test]
+    fn esc_while_a_dialog_shows_keeps_the_query() {
+        let (ctx, p) = ctx_and_palette();
+        let mut q = String::from("git");
+        settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 9, 9));
+        chrome_frame_sized(&ctx, SIZE, vec![key(Key::F, Modifiers::COMMAND)], |ui| {
+            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+        });
+        assert!(ctx.memory(|m| m.has_focus(box_id("t"))));
+        // A dialog opened on its own while the box kept focus.
+        chrome_frame_sized(&ctx, SIZE, vec![key(Key::Escape, Modifiers::NONE)], |ui| {
+            crate::App::register_modal(ui.ctx(), egui::Id::unique("dialog"));
+            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+        });
+        assert_eq!(q, "git");
     }
 }

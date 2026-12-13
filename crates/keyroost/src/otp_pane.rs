@@ -2099,11 +2099,13 @@ impl App {
         // row it was drawn for, and the touch codes' expiry (above) and the
         // end-of-window reload keep reading every row.
         let needle = crate::list_filter::Needle::new(&self.list_filters.otp);
+        // It matches the label as drawn, `Issuer:account`, so typing what is
+        // on screen (`bank:c`) finds the row.
         let visible: Vec<&OtpRow> = self
             .otp
             .rows
             .iter()
-            .filter(|row| needle.matches(&[&row.app_name, &row.account_name]))
+            .filter(|row| needle.matches(&[&row.label()]))
             .collect();
         // An errored empty list gets no box, as an empty one does above.
         if !self.otp.rows.is_empty() {
@@ -2695,7 +2697,9 @@ fn otp_algo_str(a: keyroost_token2otp::Algorithm) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
     use std::path::{Path, PathBuf};
 
     /// The start of a 30 s window, for the fake clock below.
@@ -2933,9 +2937,6 @@ mod tests {
         );
     }
 
-    /// Tall enough that the list never scrolls out of the frame.
-    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
-
     fn row(app_name: &str, account: &str, code: Option<&str>, touch: bool, period: u16) -> OtpRow {
         OtpRow {
             app_name: app_name.into(),
@@ -2960,21 +2961,11 @@ mod tests {
         app
     }
 
-    fn otp_ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        ctx
-    }
-
     fn otp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
-        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let p = palette();
         move |ui| {
             egui::CentralPanel::default().show(ui, |ui| app.cap_otp(ui, &p));
         }
-    }
-
-    fn has(texts: &[(String, egui::Rect)], text: &str) -> bool {
-        texts.iter().any(|(t, _)| t == text)
     }
 
     #[test]
@@ -2995,8 +2986,13 @@ mod tests {
             .iter()
             .map(|(a, b)| row(a, b, Some("111111"), false, 30))
             .collect();
-        let ctx = otp_ctx();
+        let ctx = ctx();
         let mut app = otp_app(rows);
+        // What the row shows, `Issuer:account`, finds it.
+        app.list_filters.otp = "bank:c".into();
+        let (texts, _) = settle(&ctx, PAGE, otp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(has(&texts, "Bank:carol"), "{texts:?}");
         app.list_filters.otp = "carol".into();
         let (texts, shapes) = settle(&ctx, PAGE, otp(&mut app));
         assert!(has(&texts, "1 of 10"), "{texts:?}");
@@ -3013,7 +3009,7 @@ mod tests {
     #[test]
     fn hidden_otp_rows_still_expire_and_refresh() {
         let now = unix_now();
-        let ctx = otp_ctx();
+        let ctx = ctx();
         let mut app = otp_app(vec![
             row("GitHub", "alice", Some("111111"), false, 30),
             row("Example", "bob", Some("222222"), false, 60),

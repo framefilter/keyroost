@@ -889,11 +889,13 @@ impl App {
         // row it was drawn for, and the codes' expiry (above) keeps reading
         // every row.
         let needle = crate::list_filter::Needle::new(&self.list_filters.ftotp);
+        // It matches the label as drawn, `Issuer:account`, so typing what is
+        // on screen (`bank:c`) finds the row.
         let visible: Vec<&FtotpRow> = self
             .ftotp
             .rows
             .iter()
-            .filter(|row| needle.matches(&[row.issuer.as_deref().unwrap_or(""), &row.account]))
+            .filter(|row| needle.matches(&[&row.label()]))
             .collect();
         crate::list_filter::filter_bar(
             ui,
@@ -1265,7 +1267,9 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
 
     fn cred(name: &str, oath_type: fotp::OathType, algorithm: fotp::Algorithm) -> fotp::Credential {
         fotp::Credential {
@@ -1584,9 +1588,6 @@ mod tests {
         assert!(app.ftotp.loaded, "the error shows, not a stuck read");
     }
 
-    /// Tall enough that the list never scrolls out of the frame.
-    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
-
     /// A TOTP row stored as `30:issuer_#_account`.
     fn ft_row(issuer: &str, account: &str) -> FtotpRow {
         FtotpRow::from_credential(&cred(
@@ -1608,21 +1609,11 @@ mod tests {
         app
     }
 
-    fn ftotp_ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        ctx
-    }
-
     fn ftotp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
-        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let p = palette();
         move |ui| {
             egui::CentralPanel::default().show(ui, |ui| app.cap_ftotp(ui, &p));
         }
-    }
-
-    fn has(texts: &[(String, egui::Rect)], text: &str) -> bool {
-        texts.iter().any(|(t, _)| t == text)
     }
 
     /// A delete clicked on a filtered list asks about the account it was
@@ -1643,8 +1634,13 @@ mod tests {
         ];
         let mut rows: Vec<FtotpRow> = pairs.iter().map(|(i, a)| ft_row(i, a)).collect();
         rows[6].slot = fotp::Slot::Keyboard1;
-        let ctx = ftotp_ctx();
+        let ctx = ctx();
         let mut app = ftotp_app(rows);
+        // What the row shows, `Issuer:account`, finds it.
+        app.list_filters.ftotp = "bank:c".into();
+        let (texts, _) = settle(&ctx, PAGE, ftotp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(has(&texts, "Bank:carol"), "{texts:?}");
         app.list_filters.ftotp = "carol".into();
         let (texts, shapes) = settle(&ctx, PAGE, ftotp(&mut app));
         assert!(has(&texts, "1 of 10"), "{texts:?}");
@@ -1663,7 +1659,7 @@ mod tests {
     #[test]
     fn hidden_feitian_codes_still_expire() {
         let now = unix_now();
-        let ctx = ftotp_ctx();
+        let ctx = ctx();
         let mut ended = ft_row("Mail", "dan");
         ended.code = Some("999999".into());
         ended.window = Some(CodeWindow::for_time(0, 30));

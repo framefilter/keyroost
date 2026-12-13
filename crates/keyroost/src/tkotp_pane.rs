@@ -1353,11 +1353,13 @@ impl App {
         // row it was drawn for, and the codes' expiry and the due reads
         // (above) keep reading every row.
         let needle = crate::list_filter::Needle::new(&self.list_filters.tkotp);
+        // It matches the label as drawn, `Issuer:account`, so typing what is
+        // on screen (`bank:c`) finds the row.
         let visible: Vec<&TkotpRow> = self
             .tkotp
             .rows
             .iter()
-            .filter(|row| needle.matches(&[&row.app, &row.account]))
+            .filter(|row| needle.matches(&[&row.label()]))
             .collect();
         crate::list_filter::filter_bar(
             ui,
@@ -1795,7 +1797,9 @@ fn tkotp_copy_key(slot: u8, stored: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
 
     /// The HOTP buttons say what keyroost asks for, with no claim about the
     /// key's counter; the touch texts name the vendor's feature plainly.
@@ -2276,9 +2280,6 @@ mod tests {
         assert_eq!(app.tkotp.error.as_deref(), Some("no key selected"));
     }
 
-    /// Tall enough that the list never scrolls out of the frame.
-    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
-
     /// The TrustKey OTP tab of a key listing `rows`, unlocked and read, with
     /// no key selected: a due code read stops at "no key selected" and
     /// starts no job.
@@ -2294,21 +2295,11 @@ mod tests {
         app
     }
 
-    fn tkotp_ctx() -> egui::Context {
-        let ctx = egui::Context::default();
-        theme::install_fonts(&ctx);
-        ctx
-    }
-
     fn tkotp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
-        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let p = palette();
         move |ui| {
             egui::CentralPanel::default().show(ui, |ui| app.cap_tkotp(ui, &p));
         }
-    }
-
-    fn has(texts: &[(String, egui::Rect)], text: &str) -> bool {
-        texts.iter().any(|(t, _)| t == text)
     }
 
     /// A delete clicked on a filtered list asks about the account it was
@@ -2332,8 +2323,13 @@ mod tests {
             .zip(0u8..)
             .map(|(n, slot)| row(slot, n, OtpKind::Totp))
             .collect();
-        let ctx = tkotp_ctx();
+        let ctx = ctx();
         let mut app = tkotp_app(rows);
+        // What the row shows, `Issuer:account`, finds it.
+        app.list_filters.tkotp = "bank:c".into();
+        let (texts, _) = settle(&ctx, PAGE, tkotp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(has(&texts, "Bank:carol"), "{texts:?}");
         app.list_filters.tkotp = "carol".into();
         let (texts, shapes) = settle(&ctx, PAGE, tkotp(&mut app));
         assert!(has(&texts, "1 of 10"), "{texts:?}");
@@ -2350,7 +2346,7 @@ mod tests {
     #[test]
     fn hidden_trustkey_rows_stay_due_and_expire() {
         let now = unix_now();
-        let ctx = tkotp_ctx();
+        let ctx = ctx();
         let mut ended = row(1, "Mail:dan", OtpKind::Totp);
         ended.code = Some("999999".into());
         ended.window = Some(CodeWindow::for_time(0, 30));
