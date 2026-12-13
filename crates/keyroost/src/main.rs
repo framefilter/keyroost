@@ -14708,8 +14708,9 @@ impl App {
         self.ftotp = FtotpState::default();
         // So is the TrustKey OTP tab's, its PIN included.
         self.tkotp = TkotpState::default();
-        // A list's filter query belongs to the key it was typed for.
-        self.list_filters = list_filter::ListFilters::default();
+        // A list's filter query belongs to the key it was typed for, and so
+        // does its undo history: the new key's boxes take new IDs.
+        self.list_filters = self.list_filters.next();
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
         // prompt of a vault job still running on the key left.
         self.vault_lock(None);
@@ -24257,11 +24258,12 @@ impl App {
                     let shown = visible.iter().map(|(_, c)| c.len()).sum();
                     // An empty list gets no box, as every other list.
                     if !rps.is_empty() {
+                        let id = self.list_filters.box_id("passkeys");
                         list_filter::filter_bar(
                             ui,
                             p,
                             &mut self.list_filters.passkeys,
-                            "passkeys",
+                            id,
                             "Filter passkeys\u{2026}",
                             shown,
                             total,
@@ -29369,11 +29371,12 @@ impl App {
                 needle.matches(&[&issuer, &account])
             })
             .collect();
+        let id = self.list_filters.box_id("oath");
         list_filter::filter_bar(
             ui,
             p,
             &mut self.list_filters.oath,
-            "oath",
+            id,
             "Filter credentials\u{2026}",
             visible.len(),
             self.oath.creds.len(),
@@ -32001,7 +32004,8 @@ impl App {
                             let rows: Vec<u8> = (0..PROFILES)
                                 .filter(|s| needle.matches(&[&molto_slot_label(*s, title(*s))]))
                                 .collect();
-                            list_filter::filter_bar(ui, p, &mut self.list_filters.molto, "molto", "Filter slots\u{2026}", rows.len(), usize::from(PROFILES));
+                            let id = self.list_filters.box_id("molto");
+                            list_filter::filter_bar(ui, p, &mut self.list_filters.molto, id, "Filter slots\u{2026}", rows.len(), usize::from(PROFILES));
                             let min_h = MOLTO_SLOT_MIN_ROWS * (MOLTO_SLOT_ROW_H + ui.spacing().item_spacing.y);
                             let rail_h = if side_by_side {
                                 (view_h - (ui.cursor().top() - content_top) - 48.0).max(min_h)
@@ -46226,6 +46230,23 @@ mod list_filter_tests {
         assert_eq!(ask.credential_id, b"bank-carol");
         assert_eq!(ask.label, "bank.test (carol)");
         assert!(!app.busy());
+    }
+
+    /// Selecting another key gives every list's box a new ID (and so no
+    /// undo history) and empties every query.
+    #[test]
+    fn selecting_a_key_renews_every_filter_box() {
+        let mut app = App::default();
+        let lists = [
+            "passkeys", "oath", "otp", "ftotp", "tkotp", "molto", "vault",
+        ];
+        let before: Vec<egui::Id> = lists.iter().map(|l| app.list_filters.box_id(l)).collect();
+        app.list_filters.otp = "bank".into();
+        app.on_device_selected(None);
+        for (l, id) in lists.iter().zip(before) {
+            assert_ne!(app.list_filters.box_id(l), id, "{l}");
+        }
+        assert!(app.list_filters.otp.is_empty());
     }
 
     /// No passkeys: no box over the empty list, even with a query held.

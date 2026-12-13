@@ -1361,11 +1361,12 @@ impl App {
             .iter()
             .filter(|row| needle.matches(&[&row.label()]))
             .collect();
+        let id = self.list_filters.box_id("tkotp");
         crate::list_filter::filter_bar(
             ui,
             p,
             &mut self.list_filters.tkotp,
-            "tkotp",
+            id,
             "Filter accounts\u{2026}",
             visible.len(),
             self.tkotp.rows.len(),

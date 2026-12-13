@@ -65,13 +65,15 @@ pub(crate) fn count_text(shown: usize, total: usize) -> String {
     format!("{shown} of {total}")
 }
 
-/// The box's focus ID for list `salt` (tests check focus with it).
-pub(crate) fn box_id(salt: &str) -> egui::Id {
-    egui::Id::unique(("list_filter", salt))
+/// The box's ID for list `salt` while key selection `generation` lasts.
+/// egui keeps a box's undo history under its ID, so a new selection's
+/// boxes start with none: Ctrl+Z never brings back another key's query.
+pub(crate) fn box_id(salt: &str, generation: u64) -> egui::Id {
+    egui::Id::unique(("list_filter", salt, generation))
 }
 
 /// Draws nothing unless [`filter_shown`]. Else one full-width line: the
-/// box (hint `hint`), then, while `query` is non-empty, the [`count_text`]
+/// box (ID `id`, from [`ListFilters::box_id`]; hint `hint`), then, while `query` is non-empty, the [`count_text`]
 /// (only when the trimmed query is non-empty) and a × that clears it.
 /// Ctrl/Cmd+F focuses the box when no dialog shows, scrolls it into view
 /// and selects its query; Esc in it clears it when no dialog shows.
@@ -79,7 +81,7 @@ pub(crate) fn filter_bar(
     ui: &mut egui::Ui,
     p: &Palette,
     query: &mut String,
-    salt: &str,
+    id: egui::Id,
     hint: &str,
     shown: usize,
     total: usize,
@@ -109,7 +111,7 @@ pub(crate) fn filter_bar(
             }
             let resp = ui.add(
                 egui::TextEdit::singleline(query)
-                    .id(box_id(salt))
+                    .id(id)
                     .margin(theme::TEXT_EDIT_MARGIN)
                     .hint_text(hint)
                     .desired_width(f32::INFINITY),
@@ -150,8 +152,11 @@ pub(crate) fn no_matches(ui: &mut egui::Ui, p: &Palette) {
     );
 }
 
-/// The selected key's list queries, one per list; replaced whole when
-/// another key is selected. The vault keeps its own (`VaultState::filter`).
+/// The selected key's list queries, one per list; replaced by [`next`]
+/// when another key is selected. The vault keeps its own query
+/// (`VaultState::filter`) but takes its box ID from here too.
+///
+/// [`next`]: ListFilters::next
 #[derive(Default)]
 pub(crate) struct ListFilters {
     pub(crate) passkeys: String,
@@ -160,6 +165,23 @@ pub(crate) struct ListFilters {
     pub(crate) ftotp: String,
     pub(crate) tkotp: String,
     pub(crate) molto: String,
+    /// Counts key selections; part of every box's ID.
+    generation: u64,
+}
+
+impl ListFilters {
+    /// Empty queries for a newly selected key, under new box IDs.
+    pub(crate) fn next(&self) -> Self {
+        Self {
+            generation: self.generation.wrapping_add(1),
+            ..Self::default()
+        }
+    }
+
+    /// The ID of list `salt`'s box for this selection.
+    pub(crate) fn box_id(&self, salt: &str) -> egui::Id {
+        box_id(salt, self.generation)
+    }
 }
 
 /// Headless frames for the lists' filter tests.
@@ -253,6 +275,11 @@ mod tests {
     const SIZE: egui::Vec2 = egui::vec2(400.0, 120.0);
     const HINT: &str = "Filter entries\u{2026}";
 
+    /// The test box's ID.
+    fn t_id() -> egui::Id {
+        box_id("t", 0)
+    }
+
     fn ctx_and_palette() -> (egui::Context, Palette) {
         (ctx(), palette())
     }
@@ -297,15 +324,17 @@ mod tests {
     fn ctrl_f_focuses_the_box_and_esc_clears_it() {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::new();
-        let (texts, _) = settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 9, 9));
+        let (texts, _) = settle(&ctx, SIZE, |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
+        });
         assert!(texts.iter().any(|(t, _)| t == HINT), "{texts:?}");
         let frame = |q: &mut String, events: Vec<Event>| {
             chrome_frame_sized(&ctx, SIZE, events, |ui| {
-                filter_bar(ui, &p, q, "t", HINT, 9, 9)
+                filter_bar(ui, &p, q, t_id(), HINT, 9, 9)
             });
         };
         frame(&mut q, vec![key(Key::F, Modifiers::COMMAND)]);
-        assert!(ctx.memory(|m| m.has_focus(box_id("t"))));
+        assert!(ctx.memory(|m| m.has_focus(t_id())));
         frame(&mut q, vec![Event::Text("git".into())]);
         assert_eq!(q, "git");
         frame(&mut q, vec![key(Key::Escape, Modifiers::NONE)]);
@@ -316,9 +345,11 @@ mod tests {
     fn esc_elsewhere_and_hidden_box_leave_things_alone() {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::from("git");
-        settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 9, 9));
+        settle(&ctx, SIZE, |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
+        });
         chrome_frame_sized(&ctx, SIZE, vec![key(Key::Escape, Modifiers::NONE)], |ui| {
-            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
         });
         assert_eq!(q, "git", "Esc outside the box clears nothing");
 
@@ -328,28 +359,30 @@ mod tests {
         let ctrl_f = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
         let (texts, _) =
             chrome_frame_sized(&ctx, SIZE, vec![key(Key::F, Modifiers::COMMAND)], |ui| {
-                filter_bar(ui, &p, &mut q, "t", HINT, 3, 3)
+                filter_bar(ui, &p, &mut q, t_id(), HINT, 3, 3)
             });
         assert!(!texts.iter().any(|(t, _)| t == HINT), "{texts:?}");
         assert!(
             ctx.input_mut(|i| i.consume_shortcut(&ctrl_f)),
             "Ctrl+F consumed"
         );
-        assert!(!ctx.memory(|m| m.has_focus(box_id("t"))));
+        assert!(!ctx.memory(|m| m.has_focus(t_id())));
     }
 
     #[test]
     fn ctrl_f_waits_while_a_dialog_shows() {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::new();
-        settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 9, 9));
+        settle(&ctx, SIZE, |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
+        });
         let ctrl_f = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
         chrome_frame_sized(&ctx, SIZE, vec![key(Key::F, Modifiers::COMMAND)], |ui| {
             // A dialog drawn this frame, recorded as every dialog is.
             crate::App::register_modal(ui.ctx(), egui::Id::unique("dialog"));
-            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
         });
-        assert!(!ctx.memory(|m| m.has_focus(box_id("t"))));
+        assert!(!ctx.memory(|m| m.has_focus(t_id())));
         assert!(
             ctx.input_mut(|i| i.consume_shortcut(&ctrl_f)),
             "Ctrl+F consumed"
@@ -361,12 +394,12 @@ mod tests {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::from("git");
         let (texts, shapes) = settle(&ctx, SIZE, |ui| {
-            filter_bar(ui, &p, &mut q, "t", HINT, 2, 12)
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 2, 12)
         });
         assert!(texts.iter().any(|(t, _)| t == "2 of 12"), "{texts:?}");
         let x = x_icon_beside(&texts, &shapes, "2 of 12");
         click_at(&ctx, SIZE, x, |ui| {
-            filter_bar(ui, &p, &mut q, "t", HINT, 2, 12)
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 2, 12)
         });
         assert!(q.is_empty(), "{q:?}");
     }
@@ -375,7 +408,9 @@ mod tests {
     fn spaces_only_show_the_clear_button_but_no_count() {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::from("  ");
-        let (texts, _) = settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 3, 3));
+        let (texts, _) = settle(&ctx, SIZE, |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 3, 3)
+        });
         assert!(!texts.iter().any(|(t, _)| t.contains(" of ")), "{texts:?}");
     }
 
@@ -419,7 +454,7 @@ mod tests {
                 }
                 egui::CentralPanel::default().show(ui, |ui| {
                     area.show(ui, |ui| {
-                        filter_bar(ui, &p, q, "t", HINT, 9, 9);
+                        filter_bar(ui, &p, q, t_id(), HINT, 9, 9);
                         ui.add_space(2000.0);
                         ui.label("end");
                     });
@@ -440,7 +475,7 @@ mod tests {
         assert!(!in_view(&texts), "{texts:?}");
 
         frame(&mut q, None, vec![key(Key::F, Modifiers::COMMAND)]);
-        assert!(ctx.memory(|m| m.has_focus(box_id("t"))));
+        assert!(ctx.memory(|m| m.has_focus(t_id())));
         // The area moves to its target over the next two frames.
         frame(&mut q, None, Vec::new());
         let texts = frame(&mut q, None, Vec::new());
@@ -449,20 +484,61 @@ mod tests {
         assert_eq!(q, "bank", "typing replaced the held query");
     }
 
+    /// After another key is selected, Ctrl+Z in a box never brings back the
+    /// query typed for the key before.
+    #[test]
+    fn undo_never_brings_back_the_previous_keys_query() {
+        let ctrl_z = || vec![key(Key::Z, Modifiers::COMMAND)];
+        // Types "bank" for one key, lets egui's undo history take it, then
+        // selects another key with `select` and presses Ctrl+Z in its box.
+        let after_undo = |select: fn(&ListFilters) -> ListFilters| {
+            let (ctx, p) = ctx_and_palette();
+            let mut lf = ListFilters::default();
+            let frame = |lf: &mut ListFilters, events: Vec<Event>| {
+                chrome_frame_sized(&ctx, SIZE, events, |ui| {
+                    let id = lf.box_id("otp");
+                    filter_bar(ui, &p, &mut lf.otp, id, HINT, 9, 9)
+                });
+            };
+            frame(&mut lf, Vec::new());
+            frame(&mut lf, vec![key(Key::F, Modifiers::COMMAND)]);
+            frame(&mut lf, vec![Event::Text("bank".into())]);
+            // Two seconds of frames: the undo history settles on "bank".
+            for _ in 0..40 {
+                frame(&mut lf, Vec::new());
+            }
+            assert_eq!(lf.otp, "bank");
+            lf = select(&lf);
+            frame(&mut lf, Vec::new());
+            frame(&mut lf, vec![key(Key::F, Modifiers::COMMAND)]);
+            for _ in 0..40 {
+                frame(&mut lf, Vec::new());
+            }
+            frame(&mut lf, ctrl_z());
+            frame(&mut lf, Vec::new());
+            lf.otp
+        };
+        // The box under its old ID would bring it back: what this guards.
+        assert_eq!(after_undo(|_| ListFilters::default()), "bank");
+        assert_eq!(after_undo(ListFilters::next), "");
+    }
+
     /// Esc while a dialog shows is the dialog's: the query stays.
     #[test]
     fn esc_while_a_dialog_shows_keeps_the_query() {
         let (ctx, p) = ctx_and_palette();
         let mut q = String::from("git");
-        settle(&ctx, SIZE, |ui| filter_bar(ui, &p, &mut q, "t", HINT, 9, 9));
-        chrome_frame_sized(&ctx, SIZE, vec![key(Key::F, Modifiers::COMMAND)], |ui| {
-            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+        settle(&ctx, SIZE, |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
         });
-        assert!(ctx.memory(|m| m.has_focus(box_id("t"))));
+        chrome_frame_sized(&ctx, SIZE, vec![key(Key::F, Modifiers::COMMAND)], |ui| {
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
+        });
+        assert!(ctx.memory(|m| m.has_focus(t_id())));
         // A dialog opened on its own while the box kept focus.
         chrome_frame_sized(&ctx, SIZE, vec![key(Key::Escape, Modifiers::NONE)], |ui| {
             crate::App::register_modal(ui.ctx(), egui::Id::unique("dialog"));
-            filter_bar(ui, &p, &mut q, "t", HINT, 9, 9)
+            filter_bar(ui, &p, &mut q, t_id(), HINT, 9, 9)
         });
         assert_eq!(q, "git");
     }

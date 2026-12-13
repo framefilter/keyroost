@@ -2373,7 +2373,7 @@ impl App {
                         ui,
                         p,
                         &mut filter,
-                        "vault",
+                        self.list_filters.box_id("vault"),
                         "Filter entries\u{2026}",
                         rows.len(),
                         open.contents.entries.len(),

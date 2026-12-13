@@ -2109,11 +2109,12 @@ impl App {
             .collect();
         // An errored empty list gets no box, as an empty one does above.
         if !self.otp.rows.is_empty() {
+            let id = self.list_filters.box_id("otp");
             crate::list_filter::filter_bar(
                 ui,
                 p,
                 &mut self.list_filters.otp,
-                "otp",
+                id,
                 "Filter entries\u{2026}",
                 visible.len(),
                 self.otp.rows.len(),
