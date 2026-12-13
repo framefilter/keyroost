@@ -195,7 +195,7 @@ pub use piv::{
     random_chuid_guid, random_management_key, self_test_wanted_pin, CertCompression, CertImport,
     CertUnreadable, CurrentMgmtAuth, FactoryResetOutcome, FactoryResetPlan, PinProtectMaintenance,
     PivAppletIdentity, PivResetPreview, PivRetiredSlots, PivSession, PivSessionState,
-    PivSlotDetail, PivSlotStatus, PivStatus, PivStatusDetailed, SlotKeyPresence,
+    PivSignedObject, PivSlotDetail, PivSlotStatus, PivStatus, PivStatusDetailed, SlotKeyPresence,
 };
 
 /// Fuzzing-only entry points for the compressed-certificate reader. Not
@@ -578,6 +578,18 @@ pub enum TransportError {
         slot: keyroost_piv::Slot,
         slot_algorithm: keyroost_piv::KeyAlg,
         certificate_algorithm: keyroost_piv::KeyAlg,
+    },
+    /// `PivSession::self_signed_certificate` or `PivSession::generate_csr`
+    /// refused: the signature the card returned for `signed` is not a
+    /// signature of the block it was sent, under the public key this session
+    /// has for `slot` (GET METADATA, or this session's
+    /// generate/`remember_pubkey` cache — see `PivSession::slot_key`). Raised
+    /// before the certificate is stored or the request returned. Not raised
+    /// when the host could not run the check at all: an unknowable result
+    /// lets the operation through, as in `PivSession::import_certificate`.
+    PivSignatureNotVerified {
+        slot: keyroost_piv::Slot,
+        signed: PivSignedObject,
     },
     /// A PIV write failed after an earlier attempt at it failed at the reader
     /// (PC/SC layer) and was retried: that attempt may have been applied, so
@@ -1090,6 +1102,20 @@ impl fmt::Display for TransportError {
                 slot_algorithm.label(),
                 certificate_algorithm.label()
             ),
+            TransportError::PivSignatureNotVerified { slot, signed } => {
+                let (what, kept) = match signed {
+                    PivSignedObject::Certificate => ("certificate", "stored"),
+                    PivSignedObject::CertificateRequest => ("certificate request", "written"),
+                };
+                write!(
+                    f,
+                    "{what} not created: the signature the card returned does not \
+                     verify against the public key of slot {}; nothing was {kept}. The \
+                     key in the slot may not be the one given for it, or the card did \
+                     not sign the block it was sent.",
+                    slot.label()
+                )
+            }
             TransportError::PivWriteUnconfirmed(retry) => write!(
                 f,
                 "the write may or may not have gone through: the first attempt failed \

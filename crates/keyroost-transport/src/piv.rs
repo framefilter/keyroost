@@ -371,6 +371,18 @@ pub struct CertImport {
     pub auto_compressed: bool,
 }
 
+/// What a card was asked to sign: named by
+/// [`TransportError::PivSignatureNotVerified`] when the signature it returned
+/// does not verify.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PivSignedObject {
+    /// The self-signed certificate of [`PivSession::self_signed_certificate`].
+    Certificate,
+    /// The certificate request of [`PivSession::generate_csr`].
+    CertificateRequest,
+}
+
 /// Why a slot's certificate object holds a certificate that cannot be read.
 /// Both cases are a certificate flagged gzip-compressed (CertInfo `71 01 01`,
 /// as the tool that wrote the object may choose) whose compressed data won't
@@ -5703,6 +5715,12 @@ impl<'tx> PivSession<'tx> {
     /// *after* resolving the slot's key material ([`Self::slot_key`]) and
     /// *immediately* before the signing [`Self::sign`] call — see
     /// `slot_key`'s doc comment for why that ordering matters.
+    ///
+    /// The signature the card returns is checked on the host against the
+    /// slot's public key before the request is built: one that is not a
+    /// signature of the block the card was sent yields
+    /// [`TransportError::PivSignatureNotVerified`] and no request (see
+    /// `signed_and_checked` for the cases where the check cannot be run).
     pub fn generate_csr(
         &mut self,
         slot: Slot,
@@ -5715,10 +5733,17 @@ impl<'tx> PivSession<'tx> {
         let spki = piv::spki::subject_public_key_info(&key, alg)
             .map_err(|_| TransportError::MalformedResponse("slot key/algorithm mismatch"))?;
         let cri = piv::x509::csr_info(&subject, &spki, key_usage).map_err(TransportError::X509)?;
-        let prepared = prepared_block(alg, &cri)?;
-        self.verify_pin(pin)?;
-        let sig = self.sign(slot, alg, &prepared)?;
-        let der = piv::x509::assemble(&cri, alg, &sig).map_err(TransportError::X509)?;
+        let der = signed_and_checked(
+            slot,
+            alg,
+            &key,
+            &cri,
+            PivSignedObject::CertificateRequest,
+            |prepared| {
+                self.verify_pin(pin)?;
+                self.sign(slot, alg, prepared)
+            },
+        )?;
         Ok(piv::x509::pem_csr(&der))
     }
 
@@ -5730,6 +5755,13 @@ impl<'tx> PivSession<'tx> {
     /// slot's key material ([`Self::slot_key`]) and *immediately* before the
     /// signing [`Self::sign`] call — see `slot_key`'s doc comment for why
     /// that ordering matters.
+    ///
+    /// The signature the card returns is checked on the host against the
+    /// slot's public key before the certificate is built: one that is not a
+    /// signature of the block the card was sent yields
+    /// [`TransportError::PivSignatureNotVerified`], and nothing is sent to
+    /// [`Self::import_certificate`] (see `signed_and_checked` for the cases
+    /// where the check cannot be run).
     #[allow(clippy::too_many_arguments)]
     pub fn self_signed_certificate(
         &mut self,
@@ -5753,10 +5785,17 @@ impl<'tx> PivSession<'tx> {
             &serial, alg, &subject, not_before, not_after, &spki, key_usage,
         )
         .map_err(TransportError::X509)?;
-        let prepared = prepared_block(alg, &tbs)?;
-        self.verify_pin(pin)?;
-        let sig = self.sign(slot, alg, &prepared)?;
-        let der = piv::x509::assemble(&tbs, alg, &sig).map_err(TransportError::X509)?;
+        let der = signed_and_checked(
+            slot,
+            alg,
+            &key,
+            &tbs,
+            PivSignedObject::Certificate,
+            |prepared| {
+                self.verify_pin(pin)?;
+                self.sign(slot, alg, prepared)
+            },
+        )?;
         let stored = self.import_certificate(slot, &der, compression)?;
         Ok((der, stored))
     }
@@ -7363,6 +7402,45 @@ fn prepared_block(alg: KeyAlg, tbs: &[u8]) -> Result<Vec<u8>, TransportError> {
         SigHash::Sha512 => Ok(keyroost_proto::sha512::sha512(tbs).to_vec()),
         SigHash::None => Ok(tbs.to_vec()),
     }
+}
+
+/// Behind [`PivSession::generate_csr`] and
+/// [`PivSession::self_signed_certificate`]: have the card sign `tbs`, and
+/// assemble the request or certificate only when the signature it returns is
+/// one of the block it was sent, under `key`, the public key this session has
+/// for `slot` ([`keyroost_pivtest::verify_signature`]). Otherwise
+/// [`TransportError::PivSignatureNotVerified`], and nothing is assembled:
+/// what would be returned or stored would not verify.
+///
+/// `sign` is the card's part: it gets the prepared block, verifies the PIN
+/// and sends the signing GENERAL AUTHENTICATE, in that order with nothing in
+/// between (see [`PivSession::slot_key`]); an error from it is returned as it
+/// is. The check itself sends nothing. Split out as a card-free function
+/// (same seam style as `certificate_key_mismatches`) so the rule is
+/// unit-tested with closures in place of a card.
+///
+/// When the host cannot run the check at all (a public key its verifier
+/// does not accept, or a key type it has no verifier for), that is not a
+/// refusal: as in [`PivSession::import_certificate`], absence of information
+/// is not evidence of a mismatch.
+fn signed_and_checked(
+    slot: Slot,
+    alg: KeyAlg,
+    key: &PublicKey,
+    tbs: &[u8],
+    signed: PivSignedObject,
+    sign: impl FnOnce(&[u8]) -> Result<Vec<u8>, TransportError>,
+) -> Result<Vec<u8>, TransportError> {
+    use keyroost_pivtest::TestError;
+    let prepared = prepared_block(alg, tbs)?;
+    let signature = sign(&prepared)?;
+    match keyroost_pivtest::verify_signature(alg, key, &prepared, &signature) {
+        Ok(()) | Err(TestError::BadPublicKey(_) | TestError::Unsupported(..)) => {}
+        Err(TestError::Mismatch(_) | TestError::CardReply(_)) => {
+            return Err(TransportError::PivSignatureNotVerified { slot, signed });
+        }
+    }
+    piv::x509::assemble(tbs, alg, &signature).map_err(TransportError::X509)
 }
 
 /// `(algorithm, raw public key)` from a GET METADATA response, only when it
@@ -9755,6 +9833,230 @@ mod tests {
             KeyAlg::EccP384,
             &point
         ));
+    }
+
+    // --- signed_and_checked: the card-free rule behind
+    // `PivSession::generate_csr` and `PivSession::self_signed_certificate`.
+    // The closure stands in for the card (VERIFY, then the signing GENERAL
+    // AUTHENTICATE).
+
+    /// RFC 8032 section 7.1, test 1: an Ed25519 public key and its signature
+    /// of the empty message. An Ed25519 card is sent the message itself, so
+    /// the vector is a card's correct answer with no signing key in this
+    /// crate.
+    fn rfc_8032_test_1() -> (PublicKey, Vec<u8>) {
+        let unhex = |s: &str| -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        (
+            PublicKey::Ecc {
+                point: unhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+            },
+            unhex(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+                 5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+            ),
+        )
+    }
+
+    /// An RSA-2048 public key the verifier accepts (any odd modulus is one);
+    /// no signature in these tests is made with it.
+    fn some_rsa_2048_key() -> PublicKey {
+        PublicKey::Rsa {
+            modulus: vec![0xFF; 256],
+            exponent: vec![0x01, 0x00, 0x01],
+        }
+    }
+
+    #[test]
+    fn signed_and_checked_assembles_what_the_card_signed_correctly() {
+        let (key, signature) = rfc_8032_test_1();
+        let mut asked = 0;
+        let der = signed_and_checked(
+            Slot::Authentication,
+            KeyAlg::Ed25519,
+            &key,
+            b"",
+            PivSignedObject::Certificate,
+            |prepared| {
+                asked += 1;
+                assert_eq!(prepared, b"", "Ed25519 is sent the message itself");
+                Ok(signature.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(asked, 1);
+        assert_eq!(
+            der,
+            piv::x509::assemble(b"", KeyAlg::Ed25519, &signature).unwrap()
+        );
+    }
+
+    #[test]
+    fn signed_and_checked_refuses_a_signature_that_does_not_verify() {
+        let (key, signature) = rfc_8032_test_1();
+
+        // The same signature, for a message other than the one it signs.
+        let err = signed_and_checked(
+            Slot::Signature,
+            KeyAlg::Ed25519,
+            &key,
+            b"another message",
+            PivSignedObject::Certificate,
+            |_| Ok(signature.clone()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            TransportError::PivSignatureNotVerified {
+                slot: Slot::Signature,
+                signed: PivSignedObject::Certificate,
+            }
+        ));
+        let text = err.to_string();
+        assert!(text.starts_with("certificate not created: "), "{text}");
+        assert!(text.contains("slot signature (9C)"), "{text}");
+        assert!(text.contains("nothing was stored"), "{text}");
+
+        // One changed byte, and a reply that is no signature at all.
+        let mut changed = signature.clone();
+        changed[0] ^= 0x01;
+        for reply in [changed, signature[..63].to_vec(), Vec::new()] {
+            assert!(matches!(
+                signed_and_checked(
+                    Slot::Signature,
+                    KeyAlg::Ed25519,
+                    &key,
+                    b"",
+                    PivSignedObject::Certificate,
+                    |_| Ok(reply),
+                ),
+                Err(TransportError::PivSignatureNotVerified { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn signed_and_checked_refuses_an_rsa_reply_that_is_not_the_block_signed() {
+        let key = some_rsa_2048_key();
+        let tbs = b"to be signed";
+        let mut sent = Vec::new();
+        let err = signed_and_checked(
+            Slot::KeyManagement,
+            KeyAlg::Rsa2048,
+            &key,
+            tbs,
+            PivSignedObject::CertificateRequest,
+            |prepared| {
+                sent = prepared.to_vec();
+                // As long as the modulus and below it, but not the
+                // private-key operation on `prepared`.
+                Ok(vec![0x01; 256])
+            },
+        )
+        .unwrap_err();
+        // The card got the block `prepared_block` makes, and that is the
+        // block the reply was held against.
+        assert_eq!(sent, prepared_block(KeyAlg::Rsa2048, tbs).unwrap());
+        assert!(matches!(
+            err,
+            TransportError::PivSignatureNotVerified {
+                slot: Slot::KeyManagement,
+                signed: PivSignedObject::CertificateRequest,
+            }
+        ));
+        let text = err.to_string();
+        assert!(
+            text.starts_with("certificate request not created: "),
+            "{text}"
+        );
+        assert!(text.contains("slot key management (9D)"), "{text}");
+        assert!(text.contains("nothing was written"), "{text}");
+
+        // A reply of another length than the modulus is refused as well.
+        assert!(matches!(
+            signed_and_checked(
+                Slot::KeyManagement,
+                KeyAlg::Rsa2048,
+                &key,
+                tbs,
+                PivSignedObject::CertificateRequest,
+                |_| Ok(vec![0x01; 20]),
+            ),
+            Err(TransportError::PivSignatureNotVerified { .. })
+        ));
+    }
+
+    #[test]
+    fn signed_and_checked_returns_the_cards_own_error_unchanged() {
+        let (key, _) = rfc_8032_test_1();
+        let refused = || TransportError::Apdu {
+            label: "piv sign",
+            sw1: 0x6A,
+            sw2: 0x82,
+        };
+        let err = signed_and_checked(
+            Slot::Authentication,
+            KeyAlg::Ed25519,
+            &key,
+            b"",
+            PivSignedObject::Certificate,
+            |_| Err(refused()),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), refused().to_string());
+        assert!(matches!(
+            err,
+            TransportError::Apdu {
+                label: "piv sign",
+                sw1: 0x6A,
+                sw2: 0x82,
+            }
+        ));
+    }
+
+    #[test]
+    fn signed_and_checked_asks_the_card_nothing_for_a_key_that_cannot_sign() {
+        let (key, _) = rfc_8032_test_1();
+        assert!(matches!(
+            signed_and_checked(
+                Slot::Authentication,
+                KeyAlg::X25519,
+                &key,
+                b"",
+                PivSignedObject::Certificate,
+                |_| panic!("the card must not be asked"),
+            ),
+            Err(TransportError::X509(_))
+        ));
+    }
+
+    /// A check the host cannot run is not a refusal (see
+    /// `signed_and_checked`'s doc): here the verifier does not accept the
+    /// public key, an even modulus.
+    #[test]
+    fn signed_and_checked_lets_through_what_the_host_cannot_check() {
+        let key = PublicKey::Rsa {
+            modulus: vec![0xFE; 256],
+            exponent: vec![0x01, 0x00, 0x01],
+        };
+        let reply = vec![0x01; 256];
+        let der = signed_and_checked(
+            Slot::Authentication,
+            KeyAlg::Rsa2048,
+            &key,
+            b"to be signed",
+            PivSignedObject::Certificate,
+            |_| Ok(reply.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            der,
+            piv::x509::assemble(b"to be signed", KeyAlg::Rsa2048, &reply).unwrap()
+        );
     }
 
     // --- algorithm_only_mismatch: the pure comparison behind
