@@ -21,6 +21,9 @@
 //!   dialog closed by a job, its key unplugged), and [`scrub_all`] clears
 //!   every one at once (a lock, another key selected).
 //!
+//! A test (`secret_boxes_go_through_secret_edit`) fails if a masked box, or
+//! a text box not on its list of non-secret boxes, is added anywhere else.
+//!
 //! What this is not: memory scrubbing. egui's `clear_undoer` replaces the
 //! undoer, so the snapshot `String`s are freed, not zeroized (see
 //! [`clear_edit_undo`]).
@@ -475,5 +478,251 @@ mod tests {
         assert_eq!(kb.ctx.memory(|m| m.focused()), Some(id));
         let held = egui::TextEdit::load_state(&kb.ctx, id).unwrap();
         assert!(!edit_state_needs_scrub(&held));
+    }
+
+    /// Every text box outside this module that is not a secret: (file,
+    /// function drawing it, its buffer as written there, what it holds).
+    /// A box added anywhere else fails
+    /// `secret_boxes_go_through_secret_edit` until it is listed here, or
+    /// drawn through [`SecretEdit`].
+    #[rustfmt::skip]
+    const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
+        ("ftotp_pane.rs", "render_ftotp_add_form", "&mut self.ftotp.add.issuer", "Feitian OTP add: issuer"),
+        ("ftotp_pane.rs", "render_ftotp_add_form", "&mut self.ftotp.add.account", "Feitian OTP add: account name"),
+        ("main.rs", "render_compat_report_dialog", "&mut dialog.text.as_str()", "compatibility report, read-only"),
+        ("main.rs", "render_oath_add_modal", "&mut self.oath.add.name", "OATH add: account name"),
+        ("main.rs", "render_factory_reset_confirm", "&mut self.factory_reset_confirm_typed", "typed \"reset\" confirmation"),
+        ("main.rs", "render_reset_dialog", "&mut self.security_keys.reset.confirm_input", "typed \"reset\" confirmation"),
+        ("main.rs", "typed_reset_modal", "&mut buf", "typed \"reset\" confirmation"),
+        ("main.rs", "text_field", "buf", "OpenPGP keygen name and email, PIV certificate subject"),
+        ("main.rs", "field_with_buttons", "buf", "OpenPGP cardholder name, URL, key-file path"),
+        ("main.rs", "sidebar_list", "&mut self.filter", "sidebar filter"),
+        ("main.rs", "rename_field_row", "&mut self.rename_input", "a key's friendly name"),
+        ("main.rs", "cap_fido2", "buf", "a fingerprint's new name"),
+        ("main.rs", "cap_fido2", "&mut self.security_keys.fp_new_name", "a new fingerprint's name"),
+        ("main.rs", "render_large_blobs", "&mut self.security_keys.lb_new_text", "largeBlob note: not encrypted, visible to anyone holding the key (the app says so)"),
+        ("main.rs", "render_large_blobs", "&mut self.security_keys.lb_edit_text", "largeBlob note: not encrypted, visible to anyone holding the key (the app says so)"),
+        ("main.rs", "render_advanced_confirm", "&mut d.min_pin_input", "minimum PIN length (a number)"),
+        ("main.rs", "render_piv_cred_modal", "&mut self.piv.chuid_guid", "CHUID GUID"),
+        ("main.rs", "render_openpgp_backup_modal", "&mut f.public_path", "public-key file path"),
+        ("main.rs", "render_openpgp_backup_modal", "&mut f.backup_path", "backup file path"),
+        ("main.rs", "render_openpgp_backup_modal", "&mut f.save_path", "backup save path"),
+        ("main.rs", "render_openpgp_backup_modal", "&mut self.openpgp.restore_path", "backup file path to restore"),
+        ("main.rs", "cap_piv", "&mut pem.as_str()", "a public key's PEM, read-only"),
+        ("main.rs", "molto_view", "&mut self.draft.title", "Molto2 slot title"),
+        ("otp_pane.rs", "render_otp_add_form", "&mut self.otp.add.app_name", "OTP add: issuer"),
+        ("otp_pane.rs", "render_otp_add_form", "&mut self.otp.add.account_name", "OTP add: account name"),
+        ("otp_pane.rs", "render_keyboard_confirm", "&mut t.typed", "typed \"change interface\" confirmation"),
+        ("ui/date.rs", "expiry_row", "&mut input.text", "an expiry date"),
+        ("vault_pane.rs", "render_vault_list", "&mut filter", "vault entry filter"),
+        ("vault_pane.rs", "line", "text", "vault entry title, username, URL"),
+        ("vault_pane.rs", "render_vault_import_dialog", "&mut d.new_name", "new vault's name"),
+        ("vault_pane.rs", "new_vault_row", "name", "new vault's name"),
+    ];
+
+    /// One `TextEdit` built outside this module.
+    #[derive(Debug)]
+    struct Site {
+        file: String,
+        line: usize,
+        function: String,
+        buffer: String,
+    }
+
+    /// The source files of this crate, as (path under src/, text).
+    fn sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let name = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    out.push((name, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut out = Vec::new();
+        walk(&root, &root, &mut out);
+        out
+    }
+
+    /// `text`'s lines that build the app (numbered from 1): top-level
+    /// `#[cfg(test)] mod`s and comments left out.
+    fn app_lines(text: &str) -> Vec<(usize, &str)> {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let next = lines.get(i + 1).copied().unwrap_or("");
+            if lines[i] == "#[cfg(test)]"
+                && (next.starts_with("mod ") || next.starts_with("pub(crate) mod "))
+            {
+                // A top-level module ends at the first `}` in column 0.
+                i += 2;
+                while i < lines.len() && lines[i] != "}" {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+            if !lines[i].trim_start().starts_with("//") {
+                out.push((i + 1, lines[i]));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The name of the `fn` a line declares, if it declares one.
+    fn declared_fn(line: &str) -> Option<&str> {
+        let mut t = line.trim_start();
+        for prefix in [
+            "pub(crate) ",
+            "pub(super) ",
+            "pub ",
+            "const ",
+            "async ",
+            "unsafe ",
+        ] {
+            t = t.strip_prefix(prefix).unwrap_or(t);
+        }
+        let rest = t.strip_prefix("fn ")?;
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    /// The argument text after `open` (which ends in `(`), up to its
+    /// matching `)` on the same line, or the rest of the line.
+    fn argument(after: &str) -> String {
+        let mut depth = 0usize;
+        for (i, c) in after.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' if depth == 0 => return after[..i].trim().to_owned(),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        after.trim().to_owned()
+    }
+
+    /// Every `TextEdit` built outside this module, and every line outside
+    /// it that masks a box or builds one another way.
+    fn scan() -> (Vec<Site>, Vec<String>) {
+        let mut sites = Vec::new();
+        let mut forbidden = Vec::new();
+        for (file, text) in sources() {
+            if file == "secret_text.rs" {
+                continue;
+            }
+            let mut function = String::new();
+            for (n, line) in app_lines(&text) {
+                if let Some(name) = declared_fn(line) {
+                    function = name.to_owned();
+                }
+                let mut rest = line;
+                while let Some(at) = rest.find("TextEdit::") {
+                    let after = &rest[at + "TextEdit::".len()..];
+                    let ctor = ["singleline(", "multiline("]
+                        .into_iter()
+                        .find(|c| after.starts_with(c));
+                    match ctor {
+                        Some(c) => sites.push(Site {
+                            file: file.clone(),
+                            line: n,
+                            function: function.clone(),
+                            buffer: argument(&after[c.len()..]),
+                        }),
+                        None if after.starts_with("load_state(")
+                            || after.starts_with("store_state(") => {}
+                        None => forbidden.push(format!("{file}:{n}: {}", line.trim())),
+                    }
+                    rest = after;
+                }
+                for word in [".password(", "text_edit_singleline", "text_edit_multiline"] {
+                    if line.contains(word) {
+                        forbidden.push(format!("{file}:{n}: {}", line.trim()));
+                    }
+                }
+            }
+        }
+        (sites, forbidden)
+    }
+
+    /// No secret box bypasses [`SecretEdit`]: nothing outside this module
+    /// masks a box (`.password(`) or builds one other than with
+    /// `TextEdit::singleline` / `multiline`, and each of those is a box on
+    /// [`NOT_SECRET`]. Every entry there is still drawn somewhere, so the
+    /// list can't go stale.
+    #[test]
+    fn secret_boxes_go_through_secret_edit() {
+        let (sites, forbidden) = scan();
+        assert!(
+            forbidden.is_empty(),
+            "a masked or otherwise-built text box outside secret_text.rs; draw \
+             it with SecretEdit:\n{}",
+            forbidden.join("\n")
+        );
+        let unlisted: Vec<String> = sites
+            .iter()
+            .filter(|s| {
+                !NOT_SECRET
+                    .iter()
+                    .any(|&(f, func, buf, _)| s.file == f && s.function == func && s.buffer == buf)
+            })
+            .map(|s| {
+                format!(
+                    "(\"{}\", \"{}\", \"{}\", \"<holds>\"), // line {}",
+                    s.file,
+                    s.function,
+                    s.buffer.replace('"', "\\\""),
+                    s.line
+                )
+            })
+            .collect();
+        assert!(
+            unlisted.is_empty(),
+            "a text box outside secret_text.rs that isn't listed as non-secret; \
+             draw a secret with SecretEdit, or add a box that holds no secret \
+             to NOT_SECRET:\n{}",
+            unlisted.join("\n")
+        );
+        for &(f, func, buf, holds) in NOT_SECRET {
+            assert!(
+                sites
+                    .iter()
+                    .any(|s| s.file == f && s.function == func && s.buffer == buf),
+                "NOT_SECRET lists a box no longer drawn: {f} {func} {buf} ({holds})"
+            );
+        }
+    }
+
+    /// The scan sees what it should: a box in a test module or a comment
+    /// is not the app's, a box is found with its function and buffer.
+    #[test]
+    fn the_scan_reads_boxes_functions_and_test_modules() {
+        let text = "fn draw(ui: &mut egui::Ui) {\n    ui.add(egui::TextEdit::singleline(&mut self.a.b(c)).margin(m));\n    // egui::TextEdit::singleline(&mut no)\n}\n#[cfg(test)]\nmod tests {\n    fn t() { egui::TextEdit::singleline(&mut x).password(true); }\n}\n";
+        let lines = app_lines(text);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(declared_fn(lines[0].1), Some("draw"));
+        assert_eq!(
+            declared_fn("    pub(crate) fn secret_edit<'a>("),
+            Some("secret_edit")
+        );
+        let line = lines[1].1;
+        let at = line.find("singleline(").unwrap() + "singleline(".len();
+        assert_eq!(argument(&line[at..]), "&mut self.a.b(c)");
     }
 }
