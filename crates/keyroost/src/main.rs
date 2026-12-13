@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod ftotp_pane;
 mod hid_watch;
 mod import_flow;
+mod list_filter;
 mod otp_pane;
 #[cfg(unix)]
 mod private_tmp;
@@ -6496,6 +6497,9 @@ struct App {
     scanned: bool,
     /// Sidebar filter text (filters the visible device list by vendor/model).
     filter: String,
+    /// The selected key's list filters (passkeys, codes, Molto2 slots), in
+    /// memory only; cleared when another key is selected.
+    list_filters: list_filter::ListFilters,
     /// FIDO security-key view state (CTAP info, PIN session, errors).
     security_keys: SecurityKeysState,
     /// FIDO Metadata Service database (bundled, plus any refreshed download).
@@ -14677,6 +14681,8 @@ impl App {
         self.ftotp = FtotpState::default();
         // So is the TrustKey OTP tab's, its PIN included.
         self.tkotp = TkotpState::default();
+        // A list's filter query belongs to the key it was typed for.
+        self.list_filters = list_filter::ListFilters::default();
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
         // prompt of a vault job still running on the key left.
         self.vault_lock(None);
@@ -17772,15 +17778,10 @@ fn glyph_tile(
     }
 }
 
-/// Does the device match the sidebar filter text?
+/// Does the device match the sidebar filter text? Its vendor, model or
+/// title holds it, ignoring case (the lists' [`list_filter::Needle`]).
 fn matches_filter(d: &Device, q: &str) -> bool {
-    let q = q.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return true;
-    }
-    d.vendor.to_ascii_lowercase().contains(&q)
-        || d.model.to_ascii_lowercase().contains(&q)
-        || d.title().to_ascii_lowercase().contains(&q)
+    list_filter::Needle::new(q).matches(&[&d.vendor, &d.model, &d.title()])
 }
 
 /// The selected key, remembered when it is unplugged so it can be selected
@@ -39891,6 +39892,15 @@ mod tests {
             smart_card_unlisted: false,
             key_serial: None,
         }
+    }
+
+    /// The sidebar's key filter folds case beyond ASCII, like every list's.
+    #[test]
+    fn sidebar_filter_matches_non_ascii_names() {
+        let dev = test_key("k", "1", Some("Schlüssel"));
+        assert!(matches_filter(&dev, "SCHLÜ"));
+        assert!(matches_filter(&dev, "  yubi "));
+        assert!(!matches_filter(&dev, "bank"));
     }
 
     #[test]

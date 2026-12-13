@@ -26,6 +26,7 @@ use keyroost_vault::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::list_filter::{fold, Needle};
 use crate::ui::device::{CapTab, DeviceId};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
@@ -249,44 +250,27 @@ pub(crate) fn changed_ago(modified: i64, now: i64) -> Option<String> {
     keyroost_vault::changed_ago(modified, now).map(|w| format!("changed {w}"))
 }
 
-/// Whether `hay` holds `needle` (already lower-cased), ignoring case,
-/// without a lower-cased copy of `hay`: a username is private.
-fn contains_folded(hay: &str, needle: &[char]) -> bool {
-    needle.is_empty()
-        || hay.char_indices().any(|(i, _)| {
-            let mut h = fold(&hay[i..]);
-            needle.iter().all(|n| h.next() == Some(*n))
-        })
-}
-
 /// Whether entry `e` matches the filter: its title, username or URL holds
 /// `filter`, ignoring case. Never its notes or password, which the list
 /// doesn't show. An empty filter matches every entry.
 ///
-/// The list lower-cases the filter once ([`shown_rows`]); this one-entry
-/// form is for tests.
+/// The list folds the filter once ([`shown_rows`]); this one-entry form is
+/// for tests.
 #[cfg(test)]
 pub(crate) fn matches_filter(e: &Entry, filter: &str) -> bool {
-    matches_needle(e, &needle(filter))
+    matches_needle(e, &Needle::new(filter))
 }
 
-/// The filter lower-cased once, for [`matches_needle`].
-fn needle(filter: &str) -> Vec<char> {
-    fold(filter.trim()).collect()
-}
-
-/// Whether entry `e` matches the filter, already lower-cased ([`needle`]):
-/// its title, username or URL holds it. Never its notes or password.
-fn matches_needle(e: &Entry, needle: &[char]) -> bool {
-    [&e.title, &e.username, &e.url]
-        .iter()
-        .any(|f| contains_folded(f, needle))
+/// Whether entry `e` matches the filter, already folded ([`Needle`]): its
+/// title, username or URL holds it. Never its notes or password.
+fn matches_needle(e: &Entry, needle: &Needle) -> bool {
+    needle.matches(&[&e.title, &e.username, &e.url])
 }
 
 /// The entries of `v` the list shows for `filter`, as indices into
 /// `v.entries`: sorted by title, then username, ignoring case.
 pub(crate) fn shown_rows(v: &Vault, filter: &str) -> Vec<usize> {
-    let needle = needle(filter);
+    let needle = Needle::new(filter);
     let mut rows: Vec<usize> = (0..v.entries.len())
         .filter(|&i| matches_needle(&v.entries[i], &needle))
         .collect();
@@ -298,11 +282,6 @@ pub(crate) fn shown_rows(v: &Vault, filter: &str) -> Vec<usize> {
             .then_with(|| fold(&a.username).cmp(fold(&b.username)))
     });
     rows
-}
-
-/// `s` lower-cased, a character at a time.
-fn fold(s: &str) -> impl Iterator<Item = char> + '_ {
-    s.chars().flat_map(char::to_lowercase)
 }
 
 /// A URL's host: no scheme, no `user:password@`, no path, query or
