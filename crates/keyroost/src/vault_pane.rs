@@ -29,8 +29,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::ui::device::{CapTab, DeviceId};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
-    completion_still_valid, fido_unread_line, guard_secret_field, now_secs_f64, open_fido,
-    sanitize_title, wipe, App, FidoTarget, FileTarget, Severity, TypedSecrets,
+    completion_still_valid, fido_unread_line, now_secs_f64, open_fido, sanitize_title, wipe, App,
+    FidoTarget, FileTarget, SecretEdit, Severity, TypedSecrets,
 };
 
 /// Where problems are reported: the CLI help's URL.
@@ -2099,15 +2099,17 @@ impl App {
                     .clicked();
             } else {
                 ui.horizontal(|ui| {
-                    let resp = ui.add_sized(
-                        [220.0, 32.0],
-                        egui::TextEdit::singleline(&mut *self.vault.pin_input)
-                            .margin(theme::TEXT_EDIT_MARGIN)
+                    let resp = SecretEdit::singleline(
+                        &mut self.vault.pin_input,
+                        crate::secret_id("vault-unlock-pin"),
+                    )
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
-                            .password(true)
-                            .hint_text("FIDO2 PIN"),
-                    );
-                    guard_secret_field(ui.ctx(), &resp);
+                            .hint_text("FIDO2 PIN")
+                    })
+                    .sized([220.0, 32.0])
+                    .show(ui);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -3222,9 +3224,16 @@ impl App {
                     if theme::button(ui, p, BtnKind::Ghost, show).clicked() {
                         form.show_password = !form.show_password;
                     }
-                    let masked = !form.show_password;
-                    let resp = ui.add(line(&mut form.password, "").password(masked));
-                    guard_secret_field(ui.ctx(), &resp);
+                    let _ = SecretEdit::singleline(
+                        &mut form.password,
+                        crate::secret_id("vault-entry-password"),
+                    )
+                    .masked(!form.show_password)
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
+                            .desired_width(f32::INFINITY)
+                    })
+                    .show(ui);
                 });
             });
             ui.horizontal(|ui| {
@@ -3261,14 +3270,15 @@ impl App {
             });
             ui.horizontal_top(|ui| {
                 label(ui, "Notes");
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut form.notes)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("optional"),
-                );
-                guard_secret_field(ui.ctx(), &resp);
+                let _ =
+                    SecretEdit::multiline(&mut form.notes, crate::secret_id("vault-entry-notes"))
+                        .style(|e| {
+                            e.margin(theme::TEXT_EDIT_MARGIN)
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("optional")
+                        })
+                        .show(ui);
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -3626,7 +3636,7 @@ impl App {
                     .color(p.txt2),
             );
             ui.add_space(8.0);
-            let secret_row = |ui: &mut egui::Ui, label: &str, text: &mut String| {
+            let secret_row = |ui: &mut egui::Ui, label: &str, text: &mut String, id: egui::Id| {
                 ui.horizontal(|ui| {
                     crate::fixed_label(
                         ui,
@@ -3637,17 +3647,20 @@ impl App {
                                 .color(p.txt2),
                         ),
                     );
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(text)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .desired_width(f32::INFINITY)
-                            .password(true),
-                    );
-                    guard_secret_field(ui.ctx(), &resp);
+                    let _ = SecretEdit::singleline(text, id)
+                        .style(|e| {
+                            e.margin(theme::TEXT_EDIT_MARGIN)
+                                .desired_width(f32::INFINITY)
+                        })
+                        .show(ui);
                 });
             };
-            secret_row(ui, "Passphrase", &mut d.passphrase);
-            secret_row(ui, "Repeat", &mut d.repeat);
+            let (passphrase, repeat) = (
+                crate::secret_id("vault-backup-passphrase"),
+                crate::secret_id("vault-backup-repeat"),
+            );
+            secret_row(ui, "Passphrase", &mut d.passphrase, passphrase);
+            secret_row(ui, "Repeat", &mut d.repeat, repeat);
             ui.horizontal(|ui| {
                 ui.add_space(LABEL_W + ui.spacing().item_spacing.x);
                 ui.label(
@@ -4355,17 +4368,18 @@ impl App {
                 // Not opened yet: the passphrase and Open backup.
                 ui.horizontal(|ui| {
                     crate::fixed_label(ui, [LABEL_W, 24.0], label("Passphrase"));
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut d.passphrase)
-                            .id(egui::Id::unique(IMPORT_PASSPHRASE_ID))
-                            .margin(theme::TEXT_EDIT_MARGIN)
+                    let resp = SecretEdit::singleline(
+                        &mut d.passphrase,
+                        egui::Id::unique(IMPORT_PASSPHRASE_ID),
+                    )
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
                             .desired_width(f32::INFINITY)
-                            .password(true),
-                    );
+                    })
+                    .show(ui);
                     if std::mem::take(&mut d.focus_passphrase) {
                         resp.request_focus();
                     }
-                    guard_secret_field(ui.ctx(), &resp);
                     open = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
                 if let Some(n) = &d.notice {

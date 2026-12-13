@@ -1109,7 +1109,15 @@ impl App {
                         // Narrower in a narrow window (the eye button takes
                         // ~34 px), so the field stays inside the card.
                         let w = (ui.available_width() - 34.0).clamp(80.0, 260.0);
-                        crate::secret_edit(ui, p, &mut self.ftotp.add.secret, &mut rev, "", w);
+                        crate::secret_edit(
+                            ui,
+                            p,
+                            &mut self.ftotp.add.secret,
+                            &mut rev,
+                            "",
+                            w,
+                            crate::secret_id("ftotp-add-secret"),
+                        );
                         self.secret_reveal.insert("ftotp-add-secret", rev);
                     }
                     ui.end_row();
