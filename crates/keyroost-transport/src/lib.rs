@@ -580,16 +580,28 @@ pub enum TransportError {
         certificate_algorithm: keyroost_piv::KeyAlg,
     },
     /// `PivSession::self_signed_certificate` or `PivSession::generate_csr`
-    /// refused: the signature the card returned for `signed` is not a
-    /// signature of the block it was sent, under the public key this session
-    /// has for `slot` (GET METADATA, or this session's
-    /// generate/`remember_pubkey` cache — see `PivSession::slot_key`). Raised
-    /// before the certificate is stored or the request returned. Not raised
-    /// when the host could not run the check at all: an unknowable result
-    /// lets the operation through, as in `PivSession::import_certificate`.
+    /// refused: what the card returned for `signed` is not a signature of
+    /// the data it was sent, under the public key this session has for
+    /// `slot` (GET METADATA, a Feitian card's attestation of the slot, or
+    /// this session's generate/`remember_pubkey` cache — see
+    /// `PivSession::slot_key`). `malformed` tells the two ways apart: `None`
+    /// for a well-formed signature that does not verify, `Some(why)` for a
+    /// reply that is not a signature of the form the key type has (an RSA
+    /// reply not as long as the modulus or not below it, ECDSA that is not
+    /// DER, Ed25519 that is not 64 bytes), `why` being
+    /// `keyroost_pivtest::verify_signature`'s words for it.
+    ///
+    /// Raised before the certificate is stored or the request returned. Not
+    /// raised when the host could not run the check at all: an unknowable
+    /// result lets the operation through, as in
+    /// `PivSession::import_certificate`.
+    ///
+    /// The variant may gain fields: match it with `..`.
+    #[non_exhaustive]
     PivSignatureNotVerified {
         slot: keyroost_piv::Slot,
         signed: PivSignedObject,
+        malformed: Option<&'static str>,
     },
     /// A PIV write failed after an earlier attempt at it failed at the reader
     /// (PC/SC layer) and was retried: that attempt may have been applied, so
@@ -1102,19 +1114,35 @@ impl fmt::Display for TransportError {
                 slot_algorithm.label(),
                 certificate_algorithm.label()
             ),
-            TransportError::PivSignatureNotVerified { slot, signed } => {
-                let (what, kept) = match signed {
-                    PivSignedObject::Certificate => ("certificate", "stored"),
-                    PivSignedObject::CertificateRequest => ("certificate request", "written"),
+            TransportError::PivSignatureNotVerified {
+                slot,
+                signed,
+                malformed,
+            } => {
+                // True in every flow, also when the slot's key was replaced
+                // just before (`--generate-key`): only the certificate or
+                // the request is spoken of.
+                let (what, outcome) = match signed {
+                    PivSignedObject::Certificate => ("certificate", "no certificate was stored"),
+                    PivSignedObject::CertificateRequest => {
+                        ("certificate request", "no request was produced")
+                    }
                 };
-                write!(
-                    f,
-                    "{what} not created: the signature the card returned does not \
-                     verify against the public key of slot {}; nothing was {kept}. The \
-                     key in the slot may not be the one given for it, or the card did \
-                     not sign the block it was sent.",
-                    slot.label()
-                )
+                let slot = slot.label();
+                match malformed {
+                    Some(why) => write!(
+                        f,
+                        "{what} not created: the card's reply for slot {slot} is not a \
+                         well-formed signature ({why}); {outcome}."
+                    ),
+                    None => write!(
+                        f,
+                        "{what} not created: the signature the card returned does not \
+                         verify against the public key of slot {slot}; {outcome}. Either \
+                         that public key does not belong to the key in the slot, or the \
+                         card did not sign the data it was sent."
+                    ),
+                }
             }
             TransportError::PivWriteUnconfirmed(retry) => write!(
                 f,
