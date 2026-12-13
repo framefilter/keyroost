@@ -26,7 +26,7 @@ use keyroost_vault::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::list_filter::{fold, Needle};
+use crate::list_filter::{filter_bar, fold, no_matches, Needle};
 use crate::ui::device::{CapTab, DeviceId};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
@@ -2247,10 +2247,11 @@ impl App {
         }
     }
 
-    /// The unlocked vaults: a chip per vault, how full the key is, the
-    /// filter and Add entry, a row per entry with its copy buttons (the
-    /// opened one with its password behind Show, its URL and notes, and
-    /// Edit), then the Backup card. An open add / edit form takes the
+    /// The unlocked vaults: a chip per vault, how full the key is, Add
+    /// entry, the shared filter box (above 8 entries, or while it holds a
+    /// query), a row per entry with its copy buttons (the opened one with
+    /// its password behind Show, its URL and notes, and Edit), then the
+    /// Backup card. An open add / edit form takes the
     /// list's place.
     fn render_vault_list(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.vault_fix_selection();
@@ -2361,29 +2362,33 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         add = theme::button(ui, p, BtnKind::Primary, "Add entry").clicked();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut filter)
-                                .margin(theme::TEXT_EDIT_MARGIN)
-                                .hint_text("Filter entries\u{2026}")
-                                .desired_width(f32::INFINITY),
-                        );
                     });
                 });
                 ui.add_space(6.0);
                 let rows = shown_rows(&open.contents, &filter);
+                // An empty vault (Work, after a query typed in Personal)
+                // gets no box: it has nothing to filter.
+                if !open.contents.entries.is_empty() {
+                    filter_bar(
+                        ui,
+                        p,
+                        &mut filter,
+                        "vault",
+                        "Filter entries\u{2026}",
+                        rows.len(),
+                        open.contents.entries.len(),
+                    );
+                }
                 theme::card_frame(p).show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
-                    if rows.is_empty() {
-                        let text = if open.contents.entries.is_empty() {
-                            "(none)"
-                        } else {
-                            "No entries match the filter."
-                        };
+                    if open.contents.entries.is_empty() {
                         ui.label(
-                            egui::RichText::new(text)
+                            egui::RichText::new("(none)")
                                 .font(theme::f_reg(13.0))
                                 .color(p.txt3),
                         );
+                    } else if rows.is_empty() {
+                        no_matches(ui, p);
                     }
                     for (n, &i) in rows.iter().enumerate() {
                         let e = &open.contents.entries[i];
@@ -6784,7 +6789,7 @@ mod tests {
         assert!(text.contains("pw-a") && text.contains("Hide"), "{text}");
 
         app.vault.filter = "nothing like it".into();
-        assert!(list_text(&mut app).contains("No entries match the filter."));
+        assert!(list_text(&mut app).contains("No matches."));
 
         app.vault_select(damaged);
         let text = list_text(&mut app);
@@ -6793,6 +6798,128 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Copy password"));
+    }
+
+    /// A key whose one vault, Personal, holds an entry per title, each
+    /// with username `carol`.
+    fn vault_of(key: &mut FakeKey, titles: &[&str]) -> Vec<u8> {
+        let entries = titles
+            .iter()
+            .map(|t| {
+                let mut e = entry(t);
+                e.username = "carol".into();
+                e
+            })
+            .collect();
+        key.add_vault("Personal", &Vault { entries })
+    }
+
+    #[test]
+    fn vault_filter_box_shows_above_eight_and_stays_while_typed() {
+        const HINT: &str = "Filter entries\u{2026}";
+        let titles = ["A", "B", "C", "D", "E", "F", "G", "H", "I"];
+        let mut key = FakeKey::new();
+        vault_of(&mut key, &titles[..8]);
+        let mut a = app();
+        unlock_into(&mut a, &mut key);
+        assert!(!list_text(&mut a).contains(HINT), "8 entries: no box");
+
+        let mut key = FakeKey::new();
+        vault_of(&mut key, &titles);
+        let mut a = app();
+        unlock_into(&mut a, &mut key);
+        assert!(list_text(&mut a).contains(HINT), "9 entries: the box");
+
+        // Two entries, but a query held: the box (showing the query, not
+        // its hint) and its count stay.
+        let mut key = FakeKey::new();
+        two_vaults(&mut key);
+        let mut a = app();
+        unlock_into(&mut a, &mut key);
+        a.vault.filter = "git".into();
+        let text = list_text(&mut a);
+        assert!(text.lines().any(|l| l == "git"), "{text}");
+        assert!(text.contains("1 of 2"), "{text}");
+        assert!(!text.contains("Bank"), "{text}");
+
+        // The empty Work vault, the query still held: "(none)", no box.
+        let work = a
+            .vault_session()
+            .unwrap()
+            .unlocked
+            .vaults
+            .iter()
+            .find(|v| v.vault_ref.name.as_deref() == Some("Work"))
+            .unwrap()
+            .vault_ref
+            .credential_id
+            .clone();
+        a.vault_select(work);
+        let text = list_text(&mut a);
+        assert!(text.contains("(none)"), "{text}");
+        assert!(!text.lines().any(|l| l == "git" || l == HINT), "{text}");
+        assert!(!text.contains("No matches."), "{text}");
+        assert_eq!(a.vault.filter, "git", "the query waits for Personal");
+        assert!(!a.busy());
+    }
+
+    #[test]
+    fn opening_and_deleting_on_a_filtered_vault_hit_that_entry() {
+        use crate::list_filter::test_support::{click_at, settle};
+        const PAGE: egui::Vec2 = egui::vec2(1000.0, 2400.0);
+        let mut key = FakeKey::new();
+        // Bank sorts second; it is first once filtered.
+        vault_of(
+            &mut key,
+            &[
+                "Mail", "Bank", "Amazon", "Chess", "Docs", "Forum", "GitHub", "Health", "Ideas",
+                "Jobs",
+            ],
+        );
+        let mut app = app();
+        unlock_into(&mut app, &mut key);
+        let bank_id = session_entry(&app, "Bank").id.clone();
+        let open = app.selected_vault().unwrap().state.as_ref().unwrap();
+        assert_eq!(
+            open.contents.entries[shown_rows(&open.contents, "")[1]].id,
+            bank_id
+        );
+        app.vault.filter = "bank".into();
+
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let center = |texts: &[(String, egui::Rect)], text: &str| {
+            texts
+                .iter()
+                .find(|(t, _)| t == text)
+                .map(|(_, r)| r.center())
+                .unwrap_or_else(|| panic!("{text:?} is drawn: {texts:?}"))
+        };
+        let draw = |app: &mut App| {
+            let (texts, _) = settle(&ctx, PAGE, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.render_vault_list(ui, &palette));
+            });
+            texts
+        };
+
+        let texts = draw(&mut app);
+        let row = center(&texts, "Bank \u{00B7} carol");
+        click_at(&ctx, PAGE, row, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.render_vault_list(ui, &palette));
+        });
+        assert_eq!(app.vault.open_entry.as_deref(), Some(bank_id.as_str()));
+
+        let texts = draw(&mut app);
+        let delete = center(&texts, "Delete");
+        click_at(&ctx, PAGE, delete, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.render_vault_list(ui, &palette));
+        });
+        let Some(VaultConfirm::DeleteEntry { entry_id, .. }) = app.vault.confirm.as_ref() else {
+            panic!("a delete-entry question");
+        };
+        assert_eq!(entry_id, &bank_id);
+        assert!(!app.busy());
     }
 
     // ----- add and edit, the generator, saving -----
