@@ -36486,13 +36486,16 @@ mod tests {
 
     /// The app copies what the CLI's builder writes for the same key, the
     /// program named `keyroost`, and the key's name never in it.
+    // Linux only: building the report enumerates HID devices, which on
+    // Linux reads sysfs; elsewhere hidapi misbehaves in a test process.
+    #[cfg(target_os = "linux")]
     #[test]
     fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
         use keyroost_resolve::report::{
             header_text, key_section, known_serials, Budget, SharedReads,
         };
-        // No reader, no FIDO node, no capabilities: nothing is read from
-        // any key.
+        // No reader, no FIDO node, no capabilities: nothing is sent to any
+        // key, though the report still reads the system's HID device list.
         let dev = test_key("k", "1234567890", Some("Desk Key Alpha"));
         let other = test_key("o", "OTHERKEY0042", Some("Desk Key Beta"));
         let connected = [dev.clone(), other];
