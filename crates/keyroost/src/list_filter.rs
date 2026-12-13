@@ -7,10 +7,6 @@
 //! [`Needle`] rejects, so every action still takes its identity from the
 //! row it is drawn for.
 
-// The lists start using the box in the commits after this one; each one
-// that does turns its items live, and the last makes this expectation fail.
-#![expect(dead_code, reason = "the lists adopt the box one at a time (#323)")]
-
 use eframe::egui::{self, Key, KeyboardShortcut, Modifiers};
 
 use crate::ui::theme::{self, Palette};

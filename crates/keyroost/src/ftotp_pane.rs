@@ -885,9 +885,31 @@ impl App {
         let mut read: Option<(fotp::Slot, String)> = None;
         let mut wait_help: Option<egui::Response> = None;
         let wait_help_open = self.help_open == Some(crate::CODE_WAIT_HELP);
+        // The filter only picks which rows draw: every click below names the
+        // row it was drawn for, and the codes' expiry (above) keeps reading
+        // every row.
+        let needle = crate::list_filter::Needle::new(&self.list_filters.ftotp);
+        let visible: Vec<&FtotpRow> = self
+            .ftotp
+            .rows
+            .iter()
+            .filter(|row| needle.matches(&[row.issuer.as_deref().unwrap_or(""), &row.account]))
+            .collect();
+        crate::list_filter::filter_bar(
+            ui,
+            p,
+            &mut self.list_filters.ftotp,
+            "ftotp",
+            "Filter accounts\u{2026}",
+            visible.len(),
+            self.ftotp.rows.len(),
+        );
         theme::card_frame(p).show(ui, |ui| {
-            let n = self.ftotp.rows.len();
-            for (i, row) in self.ftotp.rows.iter().enumerate() {
+            if visible.is_empty() {
+                crate::list_filter::no_matches(ui, p);
+            }
+            let n = visible.len();
+            for (i, row) in visible.iter().enumerate() {
                 theme::split_row(
                     ui,
                     |ui| {
@@ -1243,6 +1265,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list_filter::test_support::{click_at, settle, x_icon_beside};
 
     fn cred(name: &str, oath_type: fotp::OathType, algorithm: fotp::Algorithm) -> fotp::Credential {
         fotp::Credential {
@@ -1559,5 +1582,112 @@ mod tests {
         app.load_ftotp_accounts();
         assert_eq!(app.ftotp.error.as_deref(), Some("no key selected"));
         assert!(app.ftotp.loaded, "the error shows, not a stuck read");
+    }
+
+    /// Tall enough that the list never scrolls out of the frame.
+    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
+
+    /// A TOTP row stored as `30:issuer_#_account`.
+    fn ft_row(issuer: &str, account: &str) -> FtotpRow {
+        FtotpRow::from_credential(&cred(
+            &format!("30:{issuer}_#_{account}"),
+            fotp::OathType::Totp,
+            fotp::Algorithm::Sha1,
+        ))
+    }
+
+    /// The Feitian OTP tab of a key listing `rows`, already read.
+    fn ftotp_app(rows: Vec<FtotpRow>) -> App {
+        let mut app = App {
+            ftotp_tried: true,
+            cap_tab: crate::ui::device::CapTab::Ftotp,
+            ..Default::default()
+        };
+        app.ftotp.loaded = true;
+        app.ftotp.rows = rows;
+        app
+    }
+
+    fn ftotp_ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx
+    }
+
+    fn ftotp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.cap_ftotp(ui, &p));
+        }
+    }
+
+    fn has(texts: &[(String, egui::Rect)], text: &str) -> bool {
+        texts.iter().any(|(t, _)| t == text)
+    }
+
+    /// A delete clicked on a filtered list asks about the account it was
+    /// drawn beside, slot and stored name, not the list's first.
+    #[test]
+    fn delete_on_a_filtered_feitian_list_asks_for_that_account() {
+        let pairs = [
+            ("GitHub", "alice"),
+            ("Example", "bob"),
+            ("Mail", "dan"),
+            ("Shop", "erin"),
+            ("Cloud", "frank"),
+            ("Chat", "gina"),
+            ("Bank", "carol"),
+            ("News", "hank"),
+            ("Forum", "ivan"),
+            ("Games", "judy"),
+        ];
+        let mut rows: Vec<FtotpRow> = pairs.iter().map(|(i, a)| ft_row(i, a)).collect();
+        rows[6].slot = fotp::Slot::Keyboard1;
+        let ctx = ftotp_ctx();
+        let mut app = ftotp_app(rows);
+        app.list_filters.ftotp = "carol".into();
+        let (texts, shapes) = settle(&ctx, PAGE, ftotp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(!has(&texts, "GitHub:alice"), "{texts:?}");
+        let x = x_icon_beside(&texts, &shapes, "Bank:carol");
+        click_at(&ctx, PAGE, x, ftotp(&mut app));
+        assert_eq!(
+            app.ftotp.confirm_delete,
+            Some((fotp::Slot::Keyboard1, "30:Bank_#_carol".into()))
+        );
+        assert!(!app.busy());
+    }
+
+    /// A code on a row the filter hides still runs out with its window,
+    /// and a live one is there, counting down, when the filter clears.
+    #[test]
+    fn hidden_feitian_codes_still_expire() {
+        let now = unix_now();
+        let ctx = ftotp_ctx();
+        let mut ended = ft_row("Mail", "dan");
+        ended.code = Some("999999".into());
+        ended.window = Some(CodeWindow::for_time(0, 30));
+        let mut live = ft_row("Bank", "carol");
+        live.code = Some("424242".into());
+        // Read ahead two windows: its window begins at least 31 s from now,
+        // so it is drawn, waiting, however the test is timed.
+        live.window = Some(CodeWindow::for_time(now + 60, 30));
+        let mut app = ftotp_app(vec![ft_row("GitHub", "alice"), ended, live]);
+        app.list_filters.ftotp = "zzz".into();
+        let (texts, _) = settle(&ctx, PAGE, ftotp(&mut app));
+        assert!(has(&texts, crate::list_filter::NO_MATCHES), "{texts:?}");
+        assert!(!has(&texts, "424242"), "{texts:?}");
+        assert_eq!(app.ftotp.rows[1].code, None, "hidden, and still expired");
+        assert_eq!(app.ftotp.rows[2].code.as_deref(), Some("424242"));
+
+        app.list_filters.ftotp.clear();
+        let (texts, _) = settle(&ctx, PAGE, ftotp(&mut app));
+        assert!(has(&texts, "424242"), "{texts:?}");
+        assert!(
+            texts.iter().any(|(t, _)| t.starts_with("wait ")),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, "999999"), "{texts:?}");
+        assert!(!app.busy());
     }
 }
