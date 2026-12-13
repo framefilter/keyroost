@@ -389,7 +389,9 @@ Beyond the maintainers, keyroost is grateful for community contributions:
   for the Windows docs build
   ([#298](https://github.com/framefilter/keyroost/pull/298)); and the vault's
   listing on keys that report CTAP 2.3
-  ([#299](https://github.com/framefilter/keyroost/pull/299)).
+  ([#299](https://github.com/framefilter/keyroost/pull/299)); and the check
+  of a PIV certificate or request the card signed, before it is stored or
+  returned ([#330](https://github.com/framefilter/keyroost/pull/330)).
 - **[@dlacko](https://github.com/dlacko)** — `openpgp info` cardholder name
   and public-key URL: the CLI prints the `005B` name and `5F50` URL
   (`cardholder_name` and `url` in `--json`), and the app's Card details
