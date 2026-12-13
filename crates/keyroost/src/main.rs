@@ -6871,6 +6871,33 @@ fn passkey_label(rp_id: &str, user: &keyroost_ctap::cred_mgmt::CredentialUser) -
     }
 }
 
+/// The passkeys the list draws for `needle`: a site whose RP ID or name
+/// matches keeps all its passkeys; otherwise only those whose user name or
+/// display name matches; sites left with none are dropped. Order kept.
+fn visible_passkeys<'a>(
+    rps: &'a [(RelyingParty, Vec<Credential>)],
+    needle: &list_filter::Needle,
+) -> Vec<(&'a RelyingParty, Vec<&'a Credential>)> {
+    rps.iter()
+        .filter_map(|(rp, creds)| {
+            let site = [rp.id.as_str(), rp.name.as_deref().unwrap_or_default()];
+            if needle.matches(&site) {
+                return Some((rp, creds.iter().collect()));
+            }
+            let creds: Vec<&Credential> = creds
+                .iter()
+                .filter(|c| {
+                    needle.matches(&[
+                        c.user.name.as_deref().unwrap_or_default(),
+                        c.user.display_name.as_deref().unwrap_or_default(),
+                    ])
+                })
+                .collect();
+            (!creds.is_empty()).then_some((rp, creds))
+        })
+        .collect()
+}
+
 /// The question before something on the key is deleted for good: the
 /// Authenticator tab's words, shared by the FIDO2 tab's passkeys.
 fn permanent_delete_question(name: &str) -> String {
@@ -24210,25 +24237,43 @@ impl App {
                         .color(p.txt2),
                     );
                     ui.add_space(6.0);
+                    // The box counts passkeys, not sites. The needle is taken
+                    // before the box draws, so this frame's rows and the
+                    // expand rule below agree.
+                    let needle = list_filter::Needle::new(&self.list_filters.passkeys);
+                    let visible = visible_passkeys(&rps, &needle);
+                    let total = rps.iter().map(|(_, c)| c.len()).sum();
+                    let shown = visible.iter().map(|(_, c)| c.len()).sum();
+                    list_filter::filter_bar(
+                        ui,
+                        p,
+                        &mut self.list_filters.passkeys,
+                        "passkeys",
+                        "Filter passkeys\u{2026}",
+                        shown,
+                        total,
+                    );
                     if rps.is_empty() {
                         ui.label(
                             egui::RichText::new("No passkeys stored on this key yet.")
                                 .font(theme::f_reg(13.0))
                                 .color(p.txt3),
                         );
+                    } else if visible.is_empty() {
+                        list_filter::no_matches(ui, p);
                     }
                     // No inner scroller: the shared capability-pane scroller in
                     // `central` handles overflow, so a long passkey list flows
                     // down the page instead of trapping the wheel in a box.
                     ui.vertical(|ui| {
-                        for (rp, creds) in rps.iter() {
+                        for (rp, creds) in visible.iter() {
                             let header =
                                 if let Some(name) = rp.name.as_ref().filter(|s| !s.is_empty()) {
                                     format!("{}  ({})", rp.id, name)
                                 } else {
                                     rp.id.clone()
                                 };
-                            ui.collapsing(header, |ui| {
+                            let body = |ui: &mut egui::Ui| {
                                 if creds.is_empty() {
                                     ui.label("(no credentials)");
                                 }
@@ -24359,7 +24404,17 @@ impl App {
                                     );
                                     ui.separator();
                                 }
-                            });
+                            };
+                            if needle.is_empty() {
+                                ui.collapsing(header, body);
+                            } else {
+                                // Open while filtering, drawn without the
+                                // collapsing header, so the person's own
+                                // open/shut choice stays stored and comes
+                                // back when the box is cleared.
+                                ui.label(header);
+                                ui.indent(("passkey-site", rp.id.as_str()), body);
+                            }
                         }
                     });
                 }
@@ -31894,6 +31949,15 @@ impl App {
                             // it. Above the editor it stays short. Either way it
                             // keeps about six rows in a short window: the page
                             // scrolls instead of the list shrinking.
+                            // The box sits above the list, so the list's
+                            // height below is measured from under it.
+                            let needle = list_filter::Needle::new(&self.list_filters.molto);
+                            let slot_meta = self.slot_meta.as_ref();
+                            let title = |s: u8| slot_meta.and_then(|m| m.get(s as usize)).and_then(|b| b.title.as_deref());
+                            let rows: Vec<u8> = (0..PROFILES)
+                                .filter(|s| needle.matches(&[&molto_slot_label(*s, title(*s))]))
+                                .collect();
+                            list_filter::filter_bar(ui, p, &mut self.list_filters.molto, "molto", "Filter slots\u{2026}", rows.len(), usize::from(PROFILES));
                             let min_h = MOLTO_SLOT_MIN_ROWS * (MOLTO_SLOT_ROW_H + ui.spacing().item_spacing.y);
                             let rail_h = if side_by_side {
                                 (view_h - (ui.cursor().top() - content_top) - 48.0).max(min_h)
@@ -31902,7 +31966,10 @@ impl App {
                             };
                             let mut pick = None;
                             egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(rail_h).min_scrolled_height(min_h).show(ui, |ui| {
-                                for s in 0..PROFILES {
+                                if rows.is_empty() {
+                                    list_filter::no_matches(ui, p);
+                                }
+                                for s in rows {
                                     let selected = s == self.slot;
                                     let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), MOLTO_SLOT_ROW_H), egui::Sense::click());
                                     let bg = if selected {
@@ -31923,10 +31990,7 @@ impl App {
                                         .slot_meta
                                         .as_ref()
                                         .and_then(|m| m.get(s as usize));
-                                    let label = match meta.and_then(|b| b.title.as_deref()) {
-                                        Some(t) => format!("Slot {s:02} \u{00B7} {}", sanitize_title(t)),
-                                        None => format!("Slot {s:02}"),
-                                    };
+                                    let label = molto_slot_label(s, meta.and_then(|b| b.title.as_deref()));
                                     // Clip to the row (short of the seed dot) so a
                                     // maximal title can never paint over the form
                                     // column beside the rail.
@@ -33029,6 +33093,14 @@ fn sanitize_title(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// A Molto2 slot row as the rail shows it: "Slot 07" or "Slot 07 · title".
+fn molto_slot_label(slot: u8, title: Option<&str>) -> String {
+    match title {
+        Some(t) => format!("Slot {slot:02} \u{00B7} {}", sanitize_title(t)),
+        None => format!("Slot {slot:02}"),
+    }
 }
 
 /// One labeled editor row in the Molto2 form: fixed-width label + a field.
@@ -41449,7 +41521,7 @@ mod tests {
         assert!(app.molto_session_device.is_none());
     }
 
-    fn test_token(id: &str, serial: &str, name: Option<&str>) -> Device {
+    pub(crate) fn test_token(id: &str, serial: &str, name: Option<&str>) -> Device {
         Device {
             vendor: "Token2".into(),
             model: "Molto2".into(),
@@ -41541,7 +41613,7 @@ mod tests {
         assert!(app.security_keys.error.is_some(), "the refusal is surfaced");
     }
 
-    fn unlocked_session(count: u64) -> UnlockedSession {
+    pub(crate) fn unlocked_session(count: u64) -> UnlockedSession {
         UnlockedSession {
             token: PinUvAuthToken {
                 protocol: 2,
@@ -45938,5 +46010,299 @@ mod key_usage_tests {
             texts.iter().any(|(t, _)| t == sentence),
             "not one label: {texts:?}"
         );
+    }
+}
+
+/// The filter box over each long list (#323): which rows it keeps, and
+/// that an action on a filtered row still acts on that row.
+#[cfg(test)]
+mod list_filter_tests {
+    use super::*;
+    use crate::list_filter::test_support::{click_at, settle};
+    use crate::list_filter::Needle;
+    use crate::tests::{test_token, unlocked_session};
+    use keyroost_ctap::cred_mgmt::CredentialUser;
+
+    /// Tall enough that a long list never scrolls out of the frame.
+    const PAGE: egui::Vec2 = egui::vec2(1400.0, 2400.0);
+
+    fn ctx() -> egui::Context {
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx);
+        ctx
+    }
+
+    fn palette() -> Palette {
+        Palette::new(Mode::Dark, Palette::ACCENTS[0], false)
+    }
+
+    fn count(texts: &[(String, egui::Rect)], text: &str) -> usize {
+        texts.iter().filter(|(t, _)| t == text).count()
+    }
+
+    fn center_of(texts: &[(String, egui::Rect)], text: &str) -> egui::Pos2 {
+        texts
+            .iter()
+            .find(|(t, _)| t == text)
+            .map(|(_, r)| r.center())
+            .unwrap_or_else(|| panic!("{text:?} is drawn: {texts:?}"))
+    }
+
+    fn rp(id: &str, name: Option<&str>) -> RelyingParty {
+        RelyingParty {
+            id: id.to_owned(),
+            name: name.map(str::to_owned),
+            rp_id_hash: None,
+        }
+    }
+
+    fn cred(id: &str, name: &str) -> Credential {
+        Credential {
+            credential_id: id.as_bytes().to_vec(),
+            user: CredentialUser {
+                id: vec![1],
+                name: Some(name.to_owned()),
+                display_name: None,
+            },
+            algorithm: None,
+            large_blob_key: None,
+        }
+    }
+
+    fn sites() -> Vec<(RelyingParty, Vec<Credential>)> {
+        vec![
+            (
+                rp("github.com", None),
+                vec![cred("gh-alice", "alice"), cred("gh-bob", "bob")],
+            ),
+            (
+                rp("example.org", Some("Example")),
+                vec![cred("ex-alice", "alice")],
+            ),
+            (rp("bank.test", None), vec![cred("bank-carol", "carol")]),
+        ]
+    }
+
+    /// [`sites`] and three more: nine passkeys, so the box shows.
+    fn nine_passkeys() -> Vec<(RelyingParty, Vec<Credential>)> {
+        let mut rps = sites();
+        rps.push((rp("a.test", None), vec![cred("a1", "u1"), cred("a2", "u2")]));
+        rps.push((rp("b.test", None), vec![cred("b1", "u3"), cred("b2", "u4")]));
+        rps.push((rp("c.test", None), vec![cred("c1", "u5")]));
+        rps
+    }
+
+    /// The FIDO2 tab's Passkeys of an unlocked key holding `rps`.
+    fn passkeys_app(rps: Vec<(RelyingParty, Vec<Credential>)>) -> App {
+        let id: DeviceId = "serial:AAA".into();
+        let mut app = App {
+            selected_device: Some(id.clone()),
+            ..Default::default()
+        };
+        app.security_keys.info = Some(AuthenticatorInfo {
+            options: vec![
+                ("clientPin".into(), true),
+                ("pinUvAuthToken".into(), true),
+                ("credMgmt".into(), true),
+            ],
+            ..Default::default()
+        });
+        let mut session = unlocked_session(rps.iter().map(|(_, c)| c.len() as u64).sum());
+        session.rps = std::sync::Arc::new(rps);
+        app.security_keys.session = Some(session);
+        app.security_keys.session_device = Some(id);
+        app.security_keys.subview = FidoSubview::Passkeys;
+        app
+    }
+
+    fn fido2(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
+        let p = palette();
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.cap_fido2(ui, &p));
+        }
+    }
+
+    #[test]
+    fn visible_passkeys_keeps_whole_matching_sites_and_matching_users() {
+        let rps = sites();
+        let shown = |q: &str| -> Vec<(String, Vec<String>)> {
+            visible_passkeys(&rps, &Needle::new(q))
+                .into_iter()
+                .map(|(rp, creds)| {
+                    let users = creds
+                        .iter()
+                        .map(|c| c.user.name.clone().unwrap_or_default())
+                        .collect();
+                    (rp.id.clone(), users)
+                })
+                .collect()
+        };
+        let site = |id: &str, users: &[&str]| {
+            (
+                id.to_owned(),
+                users.iter().map(|u| (*u).to_owned()).collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(shown("git"), [site("github.com", &["alice", "bob"])]);
+        assert_eq!(
+            shown("alice"),
+            [
+                site("github.com", &["alice"]),
+                site("example.org", &["alice"])
+            ]
+        );
+        assert_eq!(shown("EXAMPLE"), [site("example.org", &["alice"])]);
+        assert_eq!(shown("").len(), 3);
+        assert!(shown("nobody").is_empty());
+
+        // A site without passkeys shows only when the site itself matches.
+        let mut rps = sites();
+        rps.push((rp("empty.test", None), Vec::new()));
+        let ids = |q: &str| -> Vec<String> {
+            visible_passkeys(&rps, &Needle::new(q))
+                .into_iter()
+                .map(|(rp, _)| rp.id.clone())
+                .collect()
+        };
+        assert_eq!(ids("empty"), ["empty.test"]);
+        assert!(!ids("alice").contains(&"empty.test".to_owned()));
+        // A display name matches when the user name doesn't.
+        let mut rps = sites();
+        rps[2].1[0].user.display_name = Some("Carol Smith".into());
+        assert_eq!(visible_passkeys(&rps, &Needle::new("smith")).len(), 1);
+    }
+
+    #[test]
+    fn remove_on_a_filtered_passkey_list_asks_for_that_passkey() {
+        let ctx = ctx();
+        let mut app = passkeys_app(nine_passkeys());
+        app.list_filters.passkeys = "carol".into();
+        // bank.test is drawn expanded while the box holds text: no header
+        // click needed.
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert!(texts.iter().any(|(t, _)| t == "1 of 9"), "{texts:?}");
+        assert_eq!(count(&texts, "Remove"), 1, "{texts:?}");
+        let remove = center_of(&texts, "Remove");
+        click_at(&ctx, PAGE, remove, fido2(&mut app));
+        let ask = app
+            .security_keys
+            .passkey_confirm_delete
+            .as_ref()
+            .expect("Remove asks first");
+        assert_eq!(ask.credential_id, b"bank-carol");
+        assert_eq!(ask.label, "bank.test (carol)");
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn filtering_expands_matching_sites_and_keeps_the_persons_choice() {
+        let ctx = ctx();
+        let mut app = passkeys_app(nine_passkeys());
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert!(
+            texts.iter().any(|(t, _)| t == "Filter passkeys\u{2026}"),
+            "{texts:?}"
+        );
+        assert_eq!(count(&texts, "Remove"), 0, "every site starts collapsed");
+        // The person opens github.com.
+        let header = center_of(&texts, "github.com");
+        click_at(&ctx, PAGE, header, fido2(&mut app));
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert_eq!(count(&texts, "Remove"), 2, "github's two passkeys");
+
+        // Filtering draws every site with a match open, and only the
+        // matching passkeys in it.
+        app.list_filters.passkeys = "alice".into();
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert_eq!(count(&texts, "Remove"), 2, "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "example.org  (Example)"));
+        assert_eq!(count(&texts, "bob"), 0, "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "2 of 9"), "{texts:?}");
+
+        // Cleared: back to the person's own choice, github open and
+        // example.org shut.
+        app.list_filters.passkeys.clear();
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert_eq!(count(&texts, "Remove"), 2, "{texts:?}");
+        assert_eq!(count(&texts, "bob"), 1, "{texts:?}");
+        assert_eq!(count(&texts, "alice"), 1, "example.org shut: {texts:?}");
+
+        // Only spaces: as empty, nothing opens.
+        app.list_filters.passkeys = "   ".into();
+        let (texts, _) = settle(&ctx, PAGE, fido2(&mut app));
+        assert_eq!(count(&texts, "Remove"), 2, "{texts:?}");
+        assert_eq!(count(&texts, "alice"), 1, "{texts:?}");
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn molto_slot_rows_filter_by_number_and_title_and_pick_the_clicked_slot() {
+        assert_eq!(molto_slot_label(7, None), "Slot 07");
+        assert_eq!(molto_slot_label(42, Some("Bank")), "Slot 42 \u{00B7} Bank");
+
+        let ctx = ctx();
+        let token = test_token("molto:A", "M2SERIAL", Some("Desk token"));
+        let meta = (0..PROFILES)
+            .map(|s| ProfilePublicData {
+                flag: 0,
+                title: (s == 42).then(|| "Bank".to_owned()),
+                time_a: 0,
+                time_b: 0,
+                algorithm: 0,
+                time_step: 30,
+                digits: 6,
+                seed_present: false,
+            })
+            .collect();
+        let mut app = App {
+            selected_device: Some(token.id.clone()),
+            devices: vec![token.clone()],
+            slot_meta: Some(meta),
+            ..Default::default()
+        };
+        let p = palette();
+        let molto = |app: &mut App, ui: &mut egui::Ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.molto_view(ui, &p, &token));
+        };
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        assert!(
+            texts.iter().any(|(t, _)| t == "Filter slots\u{2026}"),
+            "{texts:?}"
+        );
+
+        app.list_filters.molto = "bank".into();
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        let row = "Slot 42 \u{00B7} Bank";
+        assert!(texts.iter().any(|(t, _)| t == row), "{texts:?}");
+        assert!(texts.iter().any(|(t, _)| t == "1 of 100"), "{texts:?}");
+        assert!(!texts.iter().any(|(t, _)| t == "Slot 00"), "{texts:?}");
+        assert_eq!(app.slot, 0, "filtering never changes the slot");
+        let at = center_of(&texts, row);
+        click_at(&ctx, PAGE, at, |ui| molto(&mut app, ui));
+        assert_eq!(app.slot, 42);
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        let delete = center_of(&texts, "Delete seed\u{2026}");
+        click_at(&ctx, PAGE, delete, |ui| molto(&mut app, ui));
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        assert!(
+            texts
+                .iter()
+                .any(|(t, _)| t.starts_with("Delete slot 42's seed?")),
+            "{texts:?}"
+        );
+
+        app.list_filters.molto = "07".into();
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        let rows: Vec<&str> = texts
+            .iter()
+            .map(|(t, _)| t.as_str())
+            .filter(|t| t.starts_with("Slot "))
+            .collect();
+        assert_eq!(rows, ["Slot 07"], "{texts:?}");
+
+        app.list_filters.molto = "zzz".into();
+        let (texts, _) = settle(&ctx, PAGE, |ui| molto(&mut app, ui));
+        assert!(texts.iter().any(|(t, _)| t == "No matches."), "{texts:?}");
+        assert!(!app.busy());
     }
 }
