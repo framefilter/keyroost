@@ -8,8 +8,8 @@
 //! with that slot and the matching public key accepts the result.
 //!
 //! This is a **functional** check, not a known-answer test and not a security
-//! operation: every input is a compile-time constant (see the private `data` module), so
-//! there is no RNG anywhere in this crate.
+//! operation: every input of a self-test is a compile-time constant (see the
+//! private `data` module). There is no RNG anywhere in this crate.
 //!
 //! Supported per operation:
 //!
@@ -19,12 +19,12 @@
 //! | [`SelfTest::KeyAgree`] |   | ✔ | ✔ | ✔ |   | ✔ |
 //! | [`SelfTest::Sign`]     | ✔ | ✔ | ✔ | ✔ | ✔ |   |
 //!
-//! The same verifiers also serve one check outside the self-test:
-//! [`verify_signature`] takes a block the host prepared itself (for a
-//! certificate or a certificate request), the signature the card returned for
-//! it, and the slot's public key, and says whether the signature is one of
-//! that block. `keyroost-transport` runs it before it stores or returns
-//! anything the card signed.
+//! The same verifiers also serve one check outside the self-test, on inputs
+//! the caller supplies: [`verify_signature`] takes a block the host prepared
+//! itself (for a certificate or a certificate request), the signature the
+//! card returned for it, and the slot's public key, and says whether the
+//! signature is one of that block. `keyroost-transport` runs it before it
+//! stores or returns anything the card signed.
 
 #![forbid(unsafe_code)]
 
@@ -502,6 +502,13 @@ fn verify_ed25519(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> Result<(), T
 /// of those the check could not be run, which says nothing about the
 /// signature. The messages of [`TestError`] speak of the self-test, so a
 /// caller words its own.
+///
+/// Two edges fall on the other side of that line than their wording
+/// suggests, both still an error: an ECDSA signature whose `r` or `s` is
+/// zero or not below the curve's order is reported with the DER ones
+/// ([`TestError::CardReply`], "not valid DER"), and an Ed25519 public key
+/// that decodes but is of small order is a [`TestError::Mismatch`], not a
+/// [`TestError::BadPublicKey`].
 pub fn verify_signature(
     alg: KeyAlg,
     pubkey: &PublicKey,
@@ -527,11 +534,11 @@ pub fn verify_signature(
 }
 
 /// RSA: `sig` is the private-key operation on `block`, and nothing else. The
-/// card does raw RSA on the whole block it is sent, so the public-key
-/// operation on its answer must return that block; the block's padding and
-/// digest are the caller's and are not looked at here. Length and range are
-/// checked first (RFC 8017 §8.2.2 steps 1 and 2), as a certificate's verifier
-/// would.
+/// card is expected to do raw RSA on the whole block it is sent, so the
+/// public-key operation on its answer must return that block; the block's
+/// padding and digest are the caller's and are not looked at here. Length
+/// and range are checked first (RFC 8017 §8.2.2 steps 1 and 2), as a
+/// certificate's verifier would.
 fn verify_rsa_block(
     modulus: &[u8],
     exponent: &[u8],

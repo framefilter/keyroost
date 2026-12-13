@@ -412,6 +412,21 @@ fn verify_signature_refuses_an_rsa_signature_of_another_block() {
         verify_signature(KeyAlg::Rsa1024, &pubkey, &block, &bad),
         Err(TestError::Mismatch(SelfTest::Sign))
     );
+
+    // The same DigestInfo and digest in another frame (one padding byte that
+    // is not FF; block type 02): the whole block must come back byte for
+    // byte, its digest alone is not enough.
+    for (at, byte) in [(2, 0xFE), (1, 0x02)] {
+        let mut framed = block.clone();
+        framed[at] = byte;
+        assert_eq!(framed[k - 51..], block[k - 51..]);
+        let reply = rsa_raw(&framed, &key, k);
+        verify_signature(KeyAlg::Rsa1024, &pubkey, &framed, &reply).unwrap();
+        assert_eq!(
+            verify_signature(KeyAlg::Rsa1024, &pubkey, &block, &reply),
+            Err(TestError::Mismatch(SelfTest::Sign))
+        );
+    }
 }
 
 /// The case reported in #194: the reply is a well-formed PKCS#1 v1.5
@@ -515,8 +530,13 @@ fn verify_signature_refuses_an_rsa_signature_not_below_the_modulus() {
     );
 }
 
-/// One NIST curve: a DER signature over the digest that was sent passes; one
-/// over another digest, a changed one, and a signature that is not DER do not.
+/// One NIST curve: a DER signature over the digest that was sent passes, in
+/// its low-`s` form and as its `(r, n - s)` twin (a certificate's verifier
+/// takes either, and a card may return either); one over another digest, a
+/// changed one, and a signature that is not DER do not.
+///
+/// The digest is not the self-test's own input, so a verifier that looked at
+/// that input instead of the digest it was given fails here.
 macro_rules! check_ecdsa {
     ($curve:ident, $alg:expr, $scalar_len:literal, $digest_len:literal) => {{
         use $curve::ecdsa::signature::hazmat::PrehashSigner;
@@ -524,10 +544,19 @@ macro_rules! check_ecdsa {
         let pubkey = PublicKey::Ecc {
             point: sk.verifying_key().to_sec1_point(false).as_bytes().to_vec(),
         };
-        let digest = &TEST_INPUT[..$digest_len];
+        let digest = &[0x3C; $digest_len][..];
+        assert_ne!(digest, &TEST_INPUT[..$digest_len]);
         let sig: $curve::ecdsa::Signature = sk.sign_prehash(digest).unwrap();
         let der = sig.to_der();
         verify_signature($alg, &pubkey, digest, der.as_bytes()).unwrap();
+
+        let low = sig.normalize_s();
+        let high = $curve::ecdsa::Signature::from_scalars(low.r(), -low.s()).unwrap();
+        assert_ne!(low, high);
+        assert!(sig == low || sig == high);
+        for twin in [low, high] {
+            verify_signature($alg, &pubkey, digest, twin.to_der().as_bytes()).unwrap();
+        }
 
         let other: $curve::ecdsa::Signature = sk.sign_prehash(&[0x11; $digest_len]).unwrap();
         assert_eq!(
@@ -616,6 +645,39 @@ fn verify_signature_accepts_the_rfc_8032_test_1_vector() {
         verify_signature(KeyAlg::Ed25519, &pubkey, b"\x72", &signature),
         Err(TestError::Mismatch(SelfTest::Sign))
     );
+}
+
+/// RFC 6979 appendix A.2.5: P-256 with SHA-256, the message "sample". Its `s`
+/// is in the upper half of the curve's order, so it also shows that such a
+/// signature passes. `keyroost-transport`'s tests use the same vector.
+#[test]
+fn verify_signature_accepts_the_rfc_6979_p256_vector() {
+    use p256::ecdsa::signature::hazmat::PrehashSigner;
+    let private = unhex("C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721");
+    let point = unhex(
+        "04\
+         60FED4BA255A9D31C961EB74C6356D68C049B8923B61FA6CE669622E60F29FB6\
+         7903FE1008B8BC99A41AE9E95628BC64F2F1B20C2D7E9F5177A3C294D4462299",
+    );
+    // SHA-256("sample"), the digest a card is sent.
+    let digest = unhex("AF2BDBE1AA9B6EC1E2ADE1D694F41FC71A831D0268E9891562113D8A62ADD1BF");
+    let r_s = unhex(
+        "EFD48B2AACB6A8FD1140DD9CD45E81D69D2C877B56AAF991C34D0EA84EAF3716\
+         F7CB1C942D657C41D436C7A1B6E29F65F3E900DBB9AFF4064DC4AB2F843ACDA8",
+    );
+    // The vector is the RFC's: the key is the public point's, and signs the
+    // digest to it.
+    let sk = p256::ecdsa::SigningKey::from_slice(&private).unwrap();
+    assert_eq!(
+        sk.verifying_key().to_sec1_point(false).as_bytes(),
+        point.as_slice()
+    );
+    let sig: p256::ecdsa::Signature = sk.sign_prehash(&digest).unwrap();
+    assert_eq!(sig.to_bytes().as_slice(), r_s.as_slice());
+    assert_ne!(sig.normalize_s(), sig, "s is in the upper half");
+
+    let pubkey = PublicKey::Ecc { point };
+    verify_signature(KeyAlg::EccP256, &pubkey, &digest, sig.to_der().as_bytes()).unwrap();
 }
 
 /// The cases where the check cannot be run at all: they are reported as such,
