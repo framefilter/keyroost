@@ -46421,9 +46421,9 @@ mod list_filter_tests {
             totp("60/GitHub:alice", "111111"),
             totp("60/Example:bob", "222222"),
             totp("Bank:carol", "333333"),
-            // Read ahead: the next window's code, good for 30 s past any
-            // window boundary this test could cross.
-            touch_row("Mail:dan", "424242", CodeWindow::for_time(now + 30, 30)),
+            // Read ahead two windows: its window begins at least 31 s from
+            // now, so it is drawn, waiting, however the test is timed.
+            touch_row("Mail:dan", "424242", CodeWindow::for_time(now + 60, 30)),
             touch_row("Old:erin", "999999", CodeWindow::for_time(0, 30)),
         ];
         let ctx = ctx();

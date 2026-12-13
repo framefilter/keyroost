@@ -2105,15 +2105,18 @@ impl App {
             .iter()
             .filter(|row| needle.matches(&[&row.app_name, &row.account_name]))
             .collect();
-        crate::list_filter::filter_bar(
-            ui,
-            p,
-            &mut self.list_filters.otp,
-            "otp",
-            "Filter entries\u{2026}",
-            visible.len(),
-            self.otp.rows.len(),
-        );
+        // An errored empty list gets no box, as an empty one does above.
+        if !self.otp.rows.is_empty() {
+            crate::list_filter::filter_bar(
+                ui,
+                p,
+                &mut self.list_filters.otp,
+                "otp",
+                "Filter entries\u{2026}",
+                visible.len(),
+                self.otp.rows.len(),
+            );
+        }
         theme::card_frame(p).show(ui, |ui| {
             // An empty list with an error still draws its (empty) card;
             // "No matches." is for rows the filter hid.
@@ -3029,9 +3032,9 @@ mod tests {
             pair("Bank", "carol"),
             OtpTouchCode {
                 code: "424242".into(),
-                // Read ahead: the next window's code, good for 30 s past
-                // any window boundary this test could cross.
-                window: Some(CodeWindow::for_time(now + 30, 30)),
+                // Read ahead two windows: its window begins at least 31 s
+                // from now, so it is drawn, waiting, however the test is timed.
+                window: Some(CodeWindow::for_time(now + 60, 30)),
             },
         );
         app.list_filters.otp = "zzz".into();
