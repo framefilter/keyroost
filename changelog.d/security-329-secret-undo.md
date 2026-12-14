@@ -9,3 +9,9 @@
   its history whenever it closes, empties or is torn down, and a test
   fails if a new secret box skips it. Ctrl+Z also no longer restores a
   secret box you emptied yourself. ([#329])
+- **The P-521 library moved to `p521` 0.14.1 with `ecdsa` 0.17.1, which
+  closes RUSTSEC-2026-0662.** keyroost was not exposed to it: the weakness
+  needs deterministic P-521 signing over a prehash of 66 bytes or more, and
+  keyroost signs OpenPGP P-521 keys over a 64-byte SHA-512 digest, which the
+  advisory lists as unaffected; P-521 keys made with keyroost don't need to
+  be replaced. ([#329])
