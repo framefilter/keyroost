@@ -17,12 +17,16 @@ mod private_tmp;
 mod qrscan;
 #[cfg(feature = "qr")]
 mod screengrab;
+mod secret_text;
 mod settings;
 mod ui;
 mod vault_pane;
 use ftotp_pane::FtotpState;
 use keyroost_proto::code_window::{CodeWindow, WINDOW_ENDED_DURING_TOUCH};
 use otp_pane::OtpState;
+#[cfg(test)]
+use secret_text::edit_state_needs_scrub;
+use secret_text::{clear_edit_undo, secret_id, surrender_text_focus, SecretEdit, SecretScope};
 use settings::{Settings, SidebarSetting};
 use ui::device::{self, CapState, CapTab, Caps, Device, DeviceId, DeviceKind, DeviceView};
 use ui::theme::{self, BtnKind, Mode, Palette};
@@ -4836,75 +4840,6 @@ fn oath_effective_password(oath: &OathState) -> zeroize::Zeroizing<String> {
         .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()))
 }
 
-/// Purge egui's retained plaintext for a masked text widget.
-///
-/// egui keeps an undo history (`TextEditState.undoer`) holding real, unmasked
-/// snapshots of everything typed into a field, for the whole process lifetime;
-/// `.password(true)` only masks *display*. So wiping the caller's `String`
-/// buffer is not enough — the secret is still recoverable from egui's own
-/// memory until the undo history is cleared. This clears it. Safe to call every
-/// frame and on a widget that was never typed into (it only touches that
-/// widget's stored state, if any).
-///
-/// Limitation: egui's `clear_undoer` *replaces* the undoer, so the snapshot
-/// `String`s are freed, not zeroized — the API gives no access to the stored
-/// text, so the old bytes can linger in freed heap pages until reused. This
-/// still removes the secret from egui's live, trivially-queryable state; it is
-/// not (and cannot be, from outside egui) a memory-scrubbing guarantee.
-fn clear_edit_undo(ctx: &egui::Context, id: egui::Id) {
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
-        state.clear_undoer();
-        egui::TextEdit::store_state(ctx, id, state);
-    }
-}
-
-/// True when a text widget's retained undo state could still hold typed
-/// plaintext, i.e. a scrub (`clear_edit_undo`) would actually remove
-/// something. The probe is (default cursor, empty text): `has_undo` is false
-/// only for an empty history or one whose single snapshot IS that empty
-/// state — neither holds a secret. `has_redo` catches text typed and then
-/// undone; `is_in_flux` catches text typed too recently to be committed.
-fn edit_state_needs_scrub(state: &egui::text_edit::TextEditState) -> bool {
-    let undoer = state.undoer();
-    let probe = (egui::text::CCursorRange::default(), String::new());
-    undoer.has_undo(&probe) || undoer.has_redo(&probe) || undoer.is_in_flux()
-}
-
-/// Drop keyboard focus from whatever widget holds it, scrubbing that
-/// widget's undo history first (the idle lock asks for this): a secret box
-/// left focused may never be drawn again, when the lock closed its dialog,
-/// so [`guard_secret_field`] can't be relied on to scrub it.
-fn surrender_text_focus(ctx: &egui::Context) {
-    if let Some(id) = ctx.memory(|m| m.focused()) {
-        clear_edit_undo(ctx, id);
-        ctx.memory_mut(|m| m.surrender_focus(id));
-    }
-}
-
-/// Draw-time guard for a secret field: while it isn't holding keyboard focus,
-/// purge its undo history (see [`clear_edit_undo`]). Call immediately after
-/// adding any `.password(true)` field, passing its [`egui::Response`].
-///
-/// This deliberately keys on `has_focus()` (a level) rather than
-/// `lost_focus()` (an edge): a dialog dismissed while its field still has
-/// focus (Esc, ✕ mid-typing) removes the widget before any lost-focus edge
-/// can be observed, while its `TextEditState` — undo plaintext included —
-/// persists for the process lifetime. The level-triggered form scrubs that
-/// stale state on the reopened dialog's first unfocused frame, which the
-/// edge form would miss. `edit_state_needs_scrub` skips the rewrite when the
-/// history is provably empty, so the steady-state cost is one state load per
-/// secret field per frame, no store.
-fn guard_secret_field(ctx: &egui::Context, resp: &egui::Response) {
-    if resp.has_focus() {
-        return;
-    }
-    if let Some(state) = egui::TextEdit::load_state(ctx, resp.id) {
-        if edit_state_needs_scrub(&state) {
-            clear_edit_undo(ctx, resp.id);
-        }
-    }
-}
-
 /// The shared "Scan QR" button: a Default button with the QR glyph painted into
 /// it. Returns `true` when clicked. Collapses the repeated
 /// `button_with_icon` + `paint_qr_icon` block at every scan-QR call site.
@@ -6545,6 +6480,14 @@ struct App {
     /// Set by the idle lock: the next frame drops keyboard focus, so a
     /// secret box left focused gets its undo history scrubbed too.
     drop_text_focus: bool,
+    /// Set when another key is selected (or the selected one unplugged):
+    /// the next frame clears the undo history of the left key's secret
+    /// boxes ([`SecretScope::Key`]) and takes the keyboard from one.
+    scrub_key_secrets: bool,
+    /// Set when the vault locks: the same for the Vault tab's boxes
+    /// ([`SecretScope::Vault`]) only, so a vault job that ends in a lock
+    /// never takes the keyboard from a box elsewhere.
+    scrub_vault_secrets: bool,
     /// True once the first automatic device scan has been kicked off.
     scanned: bool,
     /// Sidebar filter text (filters the visible device list by vendor/model).
@@ -9013,6 +8956,37 @@ impl App {
         out
     }
 
+    /// Once per frame, before anything is drawn: egui's undo history of
+    /// the secret boxes ([`secret_text`]). Another key's selection clears
+    /// its boxes' and the vault's ([`Self::scrub_key_secrets`]), a vault
+    /// lock the vault's alone ([`Self::scrub_vault_secrets`]), the idle
+    /// lock every box's (and takes the keyboard from any box,
+    /// [`Self::drop_text_focus`]); a box no longer drawn loses its own
+    /// ([`secret_text::sweep_undrawn`]).
+    pub(crate) fn secret_field_upkeep(&mut self, ctx: &egui::Context) {
+        let drop_focus = std::mem::take(&mut self.drop_text_focus);
+        let key = std::mem::take(&mut self.scrub_key_secrets);
+        let vault = std::mem::take(&mut self.scrub_vault_secrets);
+        let mut scopes = Vec::new();
+        if drop_focus {
+            scopes.extend([SecretScope::Key, SecretScope::Vault, SecretScope::Import]);
+        } else {
+            if key {
+                scopes.push(SecretScope::Key);
+            }
+            if key || vault {
+                scopes.push(SecretScope::Vault);
+            }
+        }
+        if !scopes.is_empty() {
+            secret_text::scrub_scopes(ctx, &scopes);
+        }
+        if drop_focus {
+            surrender_text_focus(ctx);
+        }
+        secret_text::sweep_undrawn(ctx);
+    }
+
     /// The inactivity check, run once per frame. `user_input` is whether this
     /// frame carried deliberate input ([`is_user_activity`]). The clock runs
     /// only while something is held, from the last input. A running
@@ -9151,9 +9125,8 @@ impl App {
         for secret in self.typed_secrets_outside_vault() {
             wipe(secret);
         }
-        // A box that still has keyboard focus keeps egui's undo history,
-        // which holds the typed text; dropping the focus lets
-        // guard_secret_field scrub it on the next frame.
+        // egui's undo history still holds what was typed: the next frame
+        // clears every secret box's and drops the keyboard focus.
         self.drop_text_focus = true;
 
         let oath_codes = self.oath.creds.iter().any(|r| r.code.is_some());
@@ -14019,6 +13992,7 @@ impl App {
 /// when the user confirmed; the *caller* fires the action and closes the
 /// modal only if the action was actually queued — a busy worker must not
 /// swallow a confirmed destructive click.
+/// Never a secret: draw one with [`SecretEdit`].
 fn typed_reset_modal(
     ctx: &egui::Context,
     p: &Palette,
@@ -14136,7 +14110,8 @@ fn piv_authenticate(
 /// Render a masked secret input with a trailing eye toggle. `revealed` is read
 /// for the initial mask state and updated in place when the eye is clicked, so
 /// the caller can keep the flag wherever it likes. Returns the TextEdit
-/// response. The buffer text is shown in clear when `*revealed`.
+/// response. The buffer text is shown in clear when `*revealed`. `id` is
+/// the box's own (see [`SecretEdit`]).
 pub(crate) fn secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -14144,20 +14119,27 @@ pub(crate) fn secret_edit(
     revealed: &mut bool,
     hint: &str,
     width: f32,
+    id: egui::Id,
 ) -> egui::Response {
     let mut resp = None;
     ui.horizontal(|ui| {
-        let mut edit = egui::TextEdit::singleline(buf)
-            .margin(theme::TEXT_EDIT_MARGIN)
-            .align(egui::Align2::LEFT_CENTER)
-            .desired_width(width);
-        if !*revealed {
-            edit = edit.password(true);
-        }
-        if !hint.is_empty() {
-            edit = edit.hint_text(hint);
-        }
-        resp = Some(ui.add_sized([width, 32.0], edit));
+        resp = Some(
+            SecretEdit::singleline(buf, id)
+                .masked(!*revealed)
+                .style(|edit| {
+                    let edit = edit
+                        .margin(theme::TEXT_EDIT_MARGIN)
+                        .align(egui::Align2::LEFT_CENTER)
+                        .desired_width(width);
+                    if hint.is_empty() {
+                        edit
+                    } else {
+                        edit.hint_text(hint)
+                    }
+                })
+                .sized([width, 32.0])
+                .show(ui),
+        );
         // Eye toggle, painted (the UI font has no emoji glyphs). Open eye =
         // shown, slashed eye = hidden.
         let (irect, ir) = ui.allocate_exact_size(egui::vec2(26.0, 32.0), egui::Sense::click());
@@ -14182,11 +14164,7 @@ pub(crate) fn secret_edit(
         }
         let _ = ir.on_hover_text(if *revealed { "Hide" } else { "Show" });
     });
-    let resp = resp.unwrap();
-    // Scrub egui's retained plaintext once the field is no longer focused, so a
-    // wiped buffer leaves nothing recoverable from egui memory.
-    guard_secret_field(ui.ctx(), &resp);
-    resp
+    resp.unwrap()
 }
 
 fn hex_full(bytes: &[u8]) -> String {
@@ -14662,6 +14640,10 @@ impl App {
         // So is the Vault tab's: locked and rebuilt, keeping only the touch
         // prompt of a vault job still running on the key left.
         self.vault_lock(None);
+        // The next frame clears the undo history of the left key's secret
+        // boxes (the ones just wiped) and takes the keyboard from one. The
+        // file-import dialog, which outlives the selection, keeps its own.
+        self.scrub_key_secrets = true;
         self.molto_reset_confirm = false;
         self.molto_delete_confirm = false;
         self.close_rename();
@@ -18415,14 +18397,7 @@ fn pin_field_response(
     buf: &mut String,
     label_w: f32,
 ) -> egui::Response {
-    // The field's own id: the window's ui, its label and its buffer (labels
-    // repeat within a dialog, e.g. "Repeat"). Not its position, which a
-    // conditional row above it can hand to another field.
-    let id = ui.scope_id().with((
-        "pin_field",
-        label,
-        std::ptr::from_ref::<String>(buf) as usize,
-    ));
+    let id = secret_text::row_id(ui, "pin_field", label, buf);
     let resp = ui
         .horizontal(|ui| {
             fixed_label(
@@ -18434,17 +18409,18 @@ fn pin_field_response(
                         .color(p.txt2),
                 ),
             );
-            field_secret_edit(ui, p, buf, "", 200.0, id)
+            field_secret_edit(ui, p, buf, "", 200.0, id, SecretScope::Key)
         })
         .inner;
     ui.add_space(4.0);
     resp
 }
 
-/// [`inline_secret_edit_id`] whose eye state belongs to the field `id`, the
+/// [`inline_secret_edit`] whose eye state belongs to the field `id`, the
 /// way [`pin_field`]'s does: kept in egui's temp memory with the frame it
 /// was last drawn in, so a field that was not drawn the frame before (its
-/// dialog was closed) starts hidden again.
+/// dialog was closed) starts hidden again. `scope` is what the box belongs
+/// to ([`SecretScope`]).
 pub(crate) fn field_secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18452,10 +18428,11 @@ pub(crate) fn field_secret_edit(
     hint: &str,
     width: f32,
     id: egui::Id,
+    scope: SecretScope,
 ) -> egui::Response {
     let now = ui.ctx().cumulative_frame_nr();
     let mut revealed = pin_field_revealed(ui.ctx(), id, now);
-    let resp = inline_secret_edit_id(ui, p, buf, &mut revealed, hint, width, Some(id));
+    let resp = inline_secret_edit(ui, p, buf, &mut revealed, hint, width, id, scope);
     ui.ctx()
         .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
     resp
@@ -18480,11 +18457,7 @@ fn secret_field(
     label_w: f32,
     w: f32,
 ) {
-    let id = ui.scope_id().with((
-        "secret_field",
-        label,
-        std::ptr::from_ref::<String>(buf) as usize,
-    ));
+    let id = secret_text::row_id(ui, "secret_field", label, buf);
     ui.horizontal(|ui| {
         fixed_label(
             ui,
@@ -18495,7 +18468,7 @@ fn secret_field(
                     .color(p.txt2),
             ),
         );
-        field_secret_edit(ui, p, buf, hint, w, id);
+        field_secret_edit(ui, p, buf, hint, w, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -18510,7 +18483,9 @@ fn secret_field(
 /// the eye is clicked. The dialogs' secret fields use it: the PIV and
 /// factory-reset rows (see [`piv_pin_field`]/[`piv_secret_field`]), which
 /// keep `revealed` themselves, and [`field_secret_edit`], which keeps it
-/// per field.
+/// per field. `id` is the box's own, `scope` what it belongs to (see
+/// [`SecretEdit`]).
+#[allow(clippy::too_many_arguments)]
 fn inline_secret_edit(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18518,39 +18493,26 @@ fn inline_secret_edit(
     revealed: &mut bool,
     hint: &str,
     width: f32,
+    id: egui::Id,
+    scope: SecretScope,
 ) -> egui::Response {
-    inline_secret_edit_id(ui, p, buf, revealed, hint, width, None)
-}
-
-/// [`inline_secret_edit`] with the field's id given (so a caller can key
-/// state by it).
-fn inline_secret_edit_id(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    buf: &mut String,
-    revealed: &mut bool,
-    hint: &str,
-    width: f32,
-    id: Option<egui::Id>,
-) -> egui::Response {
-    let mut edit = egui::TextEdit::singleline(buf)
-        .desired_width(width)
-        .margin(egui::Margin {
-            left: 4,
-            right: 30,
-            top: 2,
-            bottom: 2,
-        });
-    if !*revealed {
-        edit = edit.password(true);
-    }
-    if !hint.is_empty() {
-        edit = edit.hint_text(hint);
-    }
-    if let Some(id) = id {
-        edit = edit.id(id);
-    }
-    let resp = ui.add(edit);
+    let resp = SecretEdit::singleline(buf, id)
+        .masked(!*revealed)
+        .scope(scope)
+        .style(|edit| {
+            let edit = edit.desired_width(width).margin(egui::Margin {
+                left: 4,
+                right: 30,
+                top: 2,
+                bottom: 2,
+            });
+            if hint.is_empty() {
+                edit
+            } else {
+                edit.hint_text(hint)
+            }
+        })
+        .show(ui);
     // Eye toggle painted over the field's own right edge. This claims no
     // extra layout space of its own — it only paints/interacts within the
     // rect the TextEdit above already occupies.
@@ -18576,7 +18538,6 @@ fn inline_secret_edit_id(
         *revealed = !*revealed;
     }
     let _ = ir.on_hover_text(if *revealed { "Hide" } else { "Show" });
-    guard_secret_field(ui.ctx(), &resp);
     resp
 }
 
@@ -18594,6 +18555,7 @@ fn piv_pin_field(
     revealed: &mut bool,
     label_w: f32,
 ) {
+    let id = secret_text::row_id(ui, "piv_pin_field", label, buf);
     ui.horizontal(|ui| {
         fixed_label(
             ui,
@@ -18604,7 +18566,7 @@ fn piv_pin_field(
                     .color(p.txt2),
             ),
         );
-        inline_secret_edit(ui, p, buf, revealed, "", 200.0);
+        inline_secret_edit(ui, p, buf, revealed, "", 200.0, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -18622,6 +18584,7 @@ fn piv_secret_field(
     label_w: f32,
     w: f32,
 ) {
+    let id = secret_text::row_id(ui, "piv_secret_field", label, buf);
     ui.horizontal(|ui| {
         fixed_label(
             ui,
@@ -18632,7 +18595,7 @@ fn piv_secret_field(
                     .color(p.txt2),
             ),
         );
-        inline_secret_edit(ui, p, buf, revealed, hint, w);
+        inline_secret_edit(ui, p, buf, revealed, hint, w, id, SecretScope::Key);
     });
     ui.add_space(4.0);
 }
@@ -18895,6 +18858,7 @@ fn mds_cell(ui: &mut egui::Ui, p: &Palette, key: &str, value: &str, w: f32) {
 
 /// A themed single-line text input with a fixed-width label — the non-password
 /// sibling of [`pin_field`], for cardholder name / URL / file path.
+/// Never a secret: draw one with [`SecretEdit`].
 fn text_field(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -18929,6 +18893,7 @@ fn text_field(
 /// the buttons leave, never less than `w`. When the row runs short the
 /// buttons wrap to the next line, left-aligned, in the same order. Returns
 /// whether the text changed and which button, if any, was clicked.
+/// Never a secret: draw one with [`SecretEdit`].
 #[allow(clippy::too_many_arguments)]
 fn field_with_buttons(
     ui: &mut egui::Ui,
@@ -20281,9 +20246,7 @@ impl eframe::App for App {
         if let Some(next) = self.idle_lock_tick(std::time::Instant::now(), user_input) {
             ctx.request_repaint_after(next);
         }
-        if std::mem::take(&mut self.drop_text_focus) {
-            surrender_text_focus(ctx);
-        }
+        self.secret_field_upkeep(ctx);
 
         // The copy icon's check lasts its moment: gone before this frame is
         // drawn once it is up, and one repaint asked for when it ends, so
@@ -22510,14 +22473,10 @@ impl App {
                         .font(theme::f_reg(12.5))
                         .color(p.txt2),
                 );
-                let resp = ui.add_enabled(
-                    !finger_waits,
-                    egui::TextEdit::singleline(pin)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .password(true)
-                        .desired_width(160.0),
-                );
-                guard_secret_field(ui.ctx(), &resp);
+                let resp = SecretEdit::singleline(pin, secret_id("rename-pin"))
+                    .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(160.0))
+                    .enabled(!finger_waits)
+                    .show(ui);
                 submit =
                     !held && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if offer_finger {
@@ -23928,15 +23887,17 @@ impl App {
                 });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let resp = ui.add_sized(
-                        [220.0, 32.0],
-                        egui::TextEdit::singleline(&mut *self.security_keys.pin_input)
-                            .margin(theme::TEXT_EDIT_MARGIN)
+                    let resp = SecretEdit::singleline(
+                        &mut self.security_keys.pin_input,
+                        secret_id("fido-unlock-pin"),
+                    )
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
-                            .password(true)
-                            .hint_text("FIDO2 PIN"),
-                    );
-                    guard_secret_field(ui.ctx(), &resp);
+                            .hint_text("FIDO2 PIN")
+                    })
+                    .sized([220.0, 32.0])
+                    .show(ui);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -26084,7 +26045,7 @@ impl App {
                 ui.label("Device PIN");
                 if let Some(d) = self.security_keys.advanced.as_mut() {
                     let id = egui::Id::unique("fido_advanced_device_pin");
-                    field_secret_edit(ui, p, &mut d.pin_input, "", 160.0, id);
+                    field_secret_edit(ui, p, &mut d.pin_input, "", 160.0, id, SecretScope::Key);
                 }
             });
             ui.add_space(16.0);
@@ -29125,14 +29086,16 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let resp = ui.add_sized(
-                        [220.0, 32.0],
-                        egui::TextEdit::singleline(&mut self.oath.password_input)
-                            .margin(theme::TEXT_EDIT_MARGIN)
+                    let resp = SecretEdit::singleline(
+                        &mut self.oath.password_input,
+                        secret_id("oath-unlock-password"),
+                    )
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
-                            .password(true),
-                    );
-                    guard_secret_field(ui.ctx(), &resp);
+                    })
+                    .sized([220.0, 32.0])
+                    .show(ui);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -31717,6 +31680,7 @@ impl App {
                                 - 26.0
                                 - 2.0 * ui.spacing().item_spacing.x)
                                 .clamp(80.0, 200.0),
+                            secret_id("customer-key"),
                         );
                         self.secret_reveal.insert("customer-key", rev);
                         ui.checkbox(&mut self.customer_key_hex, "hex");
@@ -31905,6 +31869,7 @@ impl App {
                                     &mut rev,
                                     "base32 secret",
                                     (ui.available_width() - 34.0).clamp(80.0, 360.0),
+                                    secret_id("molto-secret"),
                                 );
                                 self.secret_reveal.insert("molto-secret", rev);
                             });
@@ -32335,7 +32300,15 @@ impl App {
                         .get("prog-seed")
                         .copied()
                         .unwrap_or(false);
-                    secret_edit(ui, p, &mut self.prog_seed_input, &mut rev, hint, 320.0);
+                    secret_edit(
+                        ui,
+                        p,
+                        &mut self.prog_seed_input,
+                        &mut rev,
+                        hint,
+                        320.0,
+                        secret_id("prog-seed"),
+                    );
                     self.secret_reveal.insert("prog-seed", rev);
                     ui.checkbox(&mut self.prog_seed_hex, "hex");
                 });
@@ -32647,17 +32620,19 @@ impl App {
             let title = format!("Import to slot #{:02}", self.slot);
             cancel_clicked |= Self::modal_window(ctx, &p, "molto_import", &title, 420.0, |ui| {
                 ui.label("Paste an otpauth:// URI:");
-                let uri_box = ui.add(
-                    egui::TextEdit::multiline(&mut self.import_dialog.uri)
-                        .margin(theme::TEXT_EDIT_MARGIN)
+                // The URI carries the seed: shown as typed, but a secret
+                // box all the same.
+                let _ = SecretEdit::multiline(
+                    &mut self.import_dialog.uri,
+                    secret_id("molto-import-uri"),
+                )
+                .style(|e| {
+                    e.margin(theme::TEXT_EDIT_MARGIN)
                         .desired_rows(3)
                         .desired_width(420.0)
-                        .font(egui::TextStyle::Monospace),
-                );
-                // The URI carries the seed: like a masked box, its undo
-                // history is scrubbed once it loses focus, so a wiped
-                // box can't hand the seed back on Ctrl+Z.
-                guard_secret_field(ui.ctx(), &uri_box);
+                        .font(egui::TextStyle::Monospace)
+                })
+                .show(ui);
                 ui.add_space(4.0);
                 match theme::dialog_buttons(
                     ui,
@@ -33360,6 +33335,64 @@ mod tests {
             output.textures_delta.clear();
             output
         }
+    }
+
+    /// Headless frames for a secret-field test, as a person types: each
+    /// frame comes [`Keyboard::STEP`] after the last, so two quiet frames
+    /// after typing let egui's undo history commit what was typed (it
+    /// commits a state once it has been stable for a second).
+    pub(crate) struct Keyboard {
+        pub(crate) ctx: egui::Context,
+        t: f64,
+    }
+
+    impl Keyboard {
+        const STEP: f64 = 0.6;
+
+        pub(crate) fn new() -> Self {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            Self { ctx, t: 0.0 }
+        }
+
+        /// One frame carrying `events`, drawing `ui`.
+        pub(crate) fn frame(&mut self, events: Vec<egui::Event>, ui: impl FnMut(&mut egui::Ui)) {
+            self.t += Self::STEP;
+            let input = egui::RawInput {
+                time: Some(self.t),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 700.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = self.ctx.test_frame(input, ui);
+        }
+
+        /// Type `text` into whatever has focus, then two quiet frames, so
+        /// the undo history holds it.
+        pub(crate) fn type_text(&mut self, text: &str, mut ui: impl FnMut(&mut egui::Ui)) {
+            self.frame(vec![egui::Event::Text(text.to_owned())], &mut ui);
+            self.frame(Vec::new(), &mut ui);
+            self.frame(Vec::new(), &mut ui);
+        }
+    }
+
+    /// A key press with `modifiers`.
+    pub(crate) fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    /// Ctrl+Z (Cmd+Z on macOS): undo in a focused text box.
+    pub(crate) fn undo_event() -> egui::Event {
+        key_event(egui::Key::Z, egui::Modifiers::COMMAND)
     }
 
     /// The `test-isolation` dev-dependency feature is on: a test here can
@@ -36110,16 +36143,12 @@ mod tests {
         let mut buf = String::new();
         let frame = |buf: &mut String, focus: bool| {
             let _ = ctx.test_frame(egui::RawInput::default(), |ui| {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut *buf)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .password(true)
-                        .id(id),
-                );
+                let resp = SecretEdit::singleline(&mut *buf, id)
+                    .style(|e| e.margin(theme::TEXT_EDIT_MARGIN))
+                    .show(ui);
                 if focus {
                     resp.request_focus();
                 }
-                guard_secret_field(ui.ctx(), &resp);
             });
         };
         frame(&mut buf, true);
@@ -36178,7 +36207,7 @@ mod tests {
         assert!(notice.text.starts_with(&idle_closed_msg()));
     }
 
-    /// The scrub-needed check behind `guard_secret_field`: empty history is
+    /// The scrub-needed check behind `SecretEdit`'s guard: empty history is
     /// skipped, committed undo points / redo stacks / in-flux text are not.
     #[test]
     fn edit_state_scrub_check_detects_retained_plaintext() {
@@ -36460,13 +36489,16 @@ mod tests {
 
     /// The app copies what the CLI's builder writes for the same key, the
     /// program named `keyroost`, and the key's name never in it.
+    // Linux only: building the report enumerates HID devices, which on
+    // Linux reads sysfs; elsewhere hidapi misbehaves in a test process.
+    #[cfg(target_os = "linux")]
     #[test]
     fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
         use keyroost_resolve::report::{
             header_text, key_section, known_serials, Budget, SharedReads,
         };
-        // No reader, no FIDO node, no capabilities: nothing is read from
-        // any key.
+        // No reader, no FIDO node, no capabilities: nothing is sent to any
+        // key, though the report still reads the system's HID device list.
         let dev = test_key("k", "1234567890", Some("Desk Key Alpha"));
         let other = test_key("o", "OTHERKEY0042", Some("Desk Key Beta"));
         let connected = [dev.clone(), other];
