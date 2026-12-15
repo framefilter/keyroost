@@ -1860,6 +1860,7 @@ impl App {
                             "",
                             300.0,
                             egui::Id::unique(FILE_PASSWORD_ID),
+                            crate::SecretScope::Import,
                         );
                         let enter =
                             resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2009,6 +2010,7 @@ impl App {
                                 "",
                                 260.0,
                                 egui::Id::unique(DEST_SECRET_ID),
+                                crate::SecretScope::Import,
                             );
                             let enter =
                                 resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2652,6 +2654,78 @@ mod tests {
         d.file_password = "hunter2".into();
         app.import_flow.dialog = Some(d);
         app
+    }
+
+    /// The import dialog outlives a key's selection: its file password,
+    /// being typed when a scan selects another key (or unplugs this one),
+    /// keeps the keyboard, its text and its undo history. Its boxes are
+    /// recorded in the import scope, which a key switch leaves alone.
+    #[test]
+    fn a_key_switch_leaves_the_import_password_box_focused() {
+        let p = Palette::new(theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let mut app = app_with_password_dialog();
+        app.import_flow
+            .dialog
+            .as_mut()
+            .unwrap()
+            .file_password
+            .clear();
+        app.selected_device = Some("serial:AAA".into());
+        let id = egui::Id::unique(FILE_PASSWORD_ID);
+        let mut kb = crate::tests::Keyboard::new();
+        let draw = |app: &mut App, kb: &mut crate::tests::Keyboard, events| {
+            kb.frame(events, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_import(&ctx, &p);
+            });
+        };
+        draw(&mut app, &mut kb, Vec::new());
+        app.secret_field_upkeep(&kb.ctx);
+        kb.ctx.memory_mut(|m| m.request_focus(id));
+        draw(&mut app, &mut kb, Vec::new());
+        draw(
+            &mut app,
+            &mut kb,
+            vec![egui::Event::Text("file-pass".into())],
+        );
+        draw(&mut app, &mut kb, Vec::new());
+        draw(&mut app, &mut kb, Vec::new());
+        let password = |app: &App| {
+            app.import_flow
+                .dialog
+                .as_ref()
+                .unwrap()
+                .file_password
+                .clone()
+        };
+        assert_eq!(password(&app), "file-pass");
+        assert_eq!(
+            crate::secret_text::drawn_scope(&kb.ctx, id),
+            Some(crate::SecretScope::Import)
+        );
+
+        for next in [Some("serial:BBB"), None] {
+            let prev = app.selected_device.clone();
+            app.selected_device = next.map(Into::into);
+            app.on_device_selected(prev);
+            for _ in 0..2 {
+                app.secret_field_upkeep(&kb.ctx);
+                draw(&mut app, &mut kb, Vec::new());
+            }
+            assert_eq!(
+                kb.ctx.memory(|m| m.focused()),
+                Some(id),
+                "{next:?}: keeps the keyboard"
+            );
+            assert_eq!(password(&app), "file-pass", "{next:?}: its text intact");
+            let state = egui::TextEdit::load_state(&kb.ctx, id).unwrap();
+            assert!(
+                crate::edit_state_needs_scrub(&state),
+                "{next:?}: and its undo history"
+            );
+        }
+        draw(&mut app, &mut kb, vec![egui::Event::Text("!".into())]);
+        assert_eq!(password(&app), "file-pass!", "typing goes on");
     }
 
     fn apply(app: &mut App, id: u64, retry: bool, read: Read) {

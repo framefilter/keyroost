@@ -1432,13 +1432,12 @@ impl App {
                             .font(theme::f_reg(12.0))
                             .color(p.txt2),
                     );
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut dlg.current)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .password(true)
-                            .desired_width(220.0),
-                    );
-                    crate::guard_secret_field(ui.ctx(), &resp);
+                    let _ = crate::SecretEdit::singleline(
+                        &mut dlg.current,
+                        crate::secret_id("otp-pin-current"),
+                    )
+                    .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
+                    .show(ui);
                     ui.add_space(6.0);
                 }
                 if matches!(kind, PinDialogKind::Set | PinDialogKind::Change) {
@@ -1447,26 +1446,24 @@ impl App {
                             .font(theme::f_reg(12.0))
                             .color(p.txt2),
                     );
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut dlg.new)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .password(true)
-                            .desired_width(220.0),
-                    );
-                    crate::guard_secret_field(ui.ctx(), &resp);
+                    let _ = crate::SecretEdit::singleline(
+                        &mut dlg.new,
+                        crate::secret_id("otp-pin-new"),
+                    )
+                    .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
+                    .show(ui);
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("Confirm new PIN")
                             .font(theme::f_reg(12.0))
                             .color(p.txt2),
                     );
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut dlg.confirm)
-                            .margin(theme::TEXT_EDIT_MARGIN)
-                            .password(true)
-                            .desired_width(220.0),
-                    );
-                    crate::guard_secret_field(ui.ctx(), &resp);
+                    let _ = crate::SecretEdit::singleline(
+                        &mut dlg.confirm,
+                        crate::secret_id("otp-pin-confirm"),
+                    )
+                    .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
+                    .show(ui);
                 }
             }
             ui.add_space(6.0);
@@ -2017,14 +2014,16 @@ impl App {
                     .color(p.txt2),
                 );
                 ui.add_space(8.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.otp.pin_input)
-                        .margin(theme::TEXT_EDIT_MARGIN)
-                        .password(true)
+                let resp = crate::SecretEdit::singleline(
+                    &mut self.otp.pin_input,
+                    crate::secret_id("otp-unlock-pin"),
+                )
+                .style(|e| {
+                    e.margin(theme::TEXT_EDIT_MARGIN)
                         .hint_text("OTP PIN")
-                        .desired_width(220.0),
-                );
-                crate::guard_secret_field(ui.ctx(), &resp);
+                        .desired_width(220.0)
+                })
+                .show(ui);
                 let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -2283,7 +2282,15 @@ impl App {
                         // Narrower in a narrow window (the eye button takes ~34 px),
                         // so the field stays inside the card.
                         let w = (ui.available_width() - 34.0).clamp(80.0, 260.0);
-                        crate::secret_edit(ui, p, &mut self.otp.add.secret, &mut rev, "", w);
+                        crate::secret_edit(
+                            ui,
+                            p,
+                            &mut self.otp.add.secret,
+                            &mut rev,
+                            "",
+                            w,
+                            crate::secret_id("otp-add-secret"),
+                        );
                         self.secret_reveal.insert("otp-add-secret", rev);
                     }
                     ui.end_row();
@@ -2447,6 +2454,7 @@ impl App {
                             &mut rev,
                             bh_hint,
                             w,
+                            crate::secret_id("otp-buttonhotp-secret"),
                         );
                         self.secret_reveal.insert("otp-buttonhotp-secret", rev);
                     }
