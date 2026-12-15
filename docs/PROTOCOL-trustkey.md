@@ -25,6 +25,8 @@ how it is known:
     account and shows a code for each.
 - **Verified**: checked by recomputing something from a capture, such as a
   code from the seed written in the same capture.
+- **Tested**: a B210H's answer to a request keyroost sent, from a run of the
+  hidden `keyroostctl trustkey probe` supplied with the same issue.
 - **Reporter**: what the person who made the captures said TrustKey Manager
   offers, or which control they used at a given moment.
 - **Inferred**: an interpretation that fits what was seen and is not
@@ -35,9 +37,10 @@ Both captures used a throwaway seed, `48656c6c6f21deadbeef` (Base32
 `JBSWY3DPEHPK3PXP`), which is quoted below. Serial numbers from the captures are
 not.
 
-keyroost has not yet been run against a B210H. Until it has, the
-pinUvAuthParam input (see [PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam))
-is unconfirmed.
+keyroost's hidden `trustkey probe` has been run against one B210H. It settled
+the pinUvAuthParam input for requests with empty or no params; for requests
+with params the input is still unconfirmed (see
+[PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam)).
 
 ## Transport
 
@@ -61,8 +64,8 @@ is unconfirmed.
   and no command waited for a touch. *(Seen.)*
 - **Vendor commands:** `0xBE` and `0xBF` are CTAP2 command bytes in the
   vendor range (`0x40` to `0xBF`), each followed by a CBOR map. The answer is
-  a status byte, then a CBOR map or nothing. Only status `00` was seen.
-  *(Seen.)*
+  a status byte, then a CBOR map or nothing. Only status `00` was seen in
+  the captures. *(Seen.)*
 - **getInfo:** versions U2F_V2, FIDO_2_0, FIDO_2_1_PRE; options include
   `clientPin`; pinUvAuthProtocols `[1]`. The AAGUID is
   `361a3082-0278-4583-a16f-72a527f973e4`, which the FIDO metadata keyroost
@@ -261,40 +264,74 @@ The pinUvAuthParam is 16 bytes, consistent with PIN protocol 1: the first 16
 bytes of HMAC-SHA-256 keyed with the token. *(Seen: the length.)* Identical
 requests in a session carried identical values, and list-begin and list-next
 with the same empty params carried different ones, so the subcommand is part
-of the input. *(Seen.)*
-
-The exact input is **unconfirmed**. keyroost computes it over
-
-```
-subCommand || CBOR(subCommandParams)
-```
-
-(the subcommand byte alone when there are no params), as credential management
-does. This is in one function, `keyroost_ctap::trustkey::auth_message`, and
-its form is named `sub||cbor(params)`. It could not be checked from the
+of the input. *(Seen.)* The input itself could not be checked from the
 captures: the token crosses the wire only encrypted under the session's ECDH
-key, whose host half isn't in a capture. *(Inferred.)*
+key, whose host half isn't in a capture.
 
-keyroost sends this form only and retries nothing. A key that refuses it
+### What the probe showed
+
+A run of `keyroostctl trustkey probe` on a B210H, each request signed with a
+fresh token from the key's FIDO2 PIN: *(Tested.)*
+
+- **Control:** the key's credential management getCredsMetadata (preview
+  `0x41`), signed the standard way over the subcommand byte `01`, was
+  accepted. The PIN token and the HMAC are as above.
+- **list-begin** (params `{}`, sent as `A0`): signed over the subcommand byte
+  alone, `01`, it was accepted. Every other input tried was refused with `33`:
+  `01 A0` (the subcommand, then the params' CBOR), `A0` alone, `BF 01 A0`,
+  32 bytes of `FF` then `BF 01 A0` (authenticatorConfig's layout), 32 zero
+  bytes then `01 A0`, and the request map without key 4, with and without
+  `BF` before it.
+
+So for a request with empty params the input is
+
+```
+subCommand
+```
+
+That run can't tell two rules apart, because list-begin's params are empty:
+
+- the input is the subcommand alone, always; or
+- the input is `subCommand || CBOR(subCommandParams)`, with an empty map
+  counted as no params (credential management leaves absent params out of
+  its input the same way).
+
+Both give the same bytes for list-begin, list-next (`{}`) and get-touch (no
+params), so keyroost signs those three as the key accepted. They differ for
+delete, add, set-touch and calculate, whose params are not empty. Which one
+the key uses there is **unconfirmed**. keyroost signs them over the
+subcommand alone as well, the simpler rule that fits. The choice lives in one
+place, `keyroost_ctap::trustkey::auth_message`; the form for non-empty params
+is the constant `NON_EMPTY_PARAMS_FORM` next to it.
+
+The probe now also sends one calculate (read-only; its code is never shown)
+for the key's first TOTP account, signed each of the two ways, which settles
+it. It sends no calculate to a key without a TOTP account, since a calculate
+may move an HOTP account's counter.
+
+### When the key refuses the signature
+
+keyroost sends one form per request and retries nothing. A key that refuses it
 answers `33` (`CTAP2_ERR_PIN_AUTH_INVALID`), which keyroost reports as its
-TrustKey request being refused. With `--debug`, every `0xBF` exchange adds
-one line naming the subcommand, the input form and the status byte, for
-example
+TrustKey request being refused, and asks for the output of
+`keyroostctl --debug trustkey probe`. With `--debug`, every `0xBF` exchange
+adds one line naming the subcommand, the input form (`sub` for the subcommand
+alone, `sub||cbor(params)` for the subcommand and the params' CBOR) and the
+status byte, for example
 
 ```
-! trustkey              otp list-begin auth sub||cbor(params) -> status 0x00
+! trustkey              otp list-begin auth sub -> status 0x00
 ```
 
-A first run with `--debug` settles it: `0x00` confirms the form, `0x33`
-means it is another. The `0xBF` request and answer bytes themselves are left
-out of the trace, since they carry account names, seeds and codes.
+The `0xBF` request and answer bytes themselves are left out of the trace,
+since they carry account names, seeds and codes.
 
 ## Status bytes
 
 | Status | Meaning | |
 |---|---|---|
 | `00` | Success | *Seen* |
-| `33` | `CTAP2_ERR_PIN_AUTH_INVALID`: the pinUvAuthParam was refused | CTAP 2.1's meaning; not seen from this key |
+| `33` | `CTAP2_ERR_PIN_AUTH_INVALID`: the pinUvAuthParam was refused | CTAP 2.1's meaning. *Tested*: the answer to list-begin signed over an input the key doesn't take |
 
 Any other status is shown as the CTAP error it names.
 

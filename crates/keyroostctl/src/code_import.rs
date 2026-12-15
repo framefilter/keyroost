@@ -672,8 +672,8 @@ pub(crate) fn run_trustkey_import(
 }
 
 /// A TrustKey import's result: when the key refused keyroost's signature on
-/// a write, the stop line is followed by the line asking for `--debug`
-/// output, as every other `trustkey` command's error is.
+/// a write, the stop line is followed by the line asking for `trustkey
+/// probe` output, as every other `trustkey` command's error is.
 fn trustkey_written(
     written: Result<(), Box<dyn Error>>,
     auth_rejected: bool,
@@ -1455,14 +1455,14 @@ mod tests {
         assert_eq!(real.stopped.as_deref(), Some("no"));
     }
 
-    /// `trustkey import`'s stop line gets the `--debug` request only when the
-    /// key refused keyroost's signature on a write.
+    /// `trustkey import`'s stop line gets the `trustkey probe` request only
+    /// when the key refused keyroost's signature on a write.
     #[test]
-    fn a_refused_trustkey_signature_on_a_write_adds_the_debug_hint() {
+    fn a_refused_trustkey_signature_on_a_write_adds_the_probe_hint() {
         let stop = || -> Result<(), Box<dyn Error>> { Err("the key refused it".into()) };
         let e = trustkey_written(stop(), true).unwrap_err().to_string();
         assert!(e.starts_with("the key refused it\n"), "{e}");
-        assert!(e.ends_with("run with --debug."), "{e}");
+        assert!(e.ends_with("trustkey probe` and share its output."), "{e}");
         assert_eq!(
             trustkey_written(stop(), false).unwrap_err().to_string(),
             "the key refused it"

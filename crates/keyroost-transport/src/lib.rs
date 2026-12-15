@@ -169,7 +169,10 @@ mod feitianotp;
 pub use feitianotp::{FeitianOtpListing, FeitianOtpSession};
 
 mod trustkey;
-pub use trustkey::{ProbeOutcome, ProbeStep, TrustKeyError, TrustKeyListing, TrustKeySession};
+pub use trustkey::{
+    CalculateSkip, ProbeOutcome, ProbeReport, ProbeStep, TrustKeyError, TrustKeyListing,
+    TrustKeySession,
+};
 
 mod canokey;
 pub use canokey::{AdminPinState, CanoKeyAdminSession};
