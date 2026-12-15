@@ -2095,9 +2095,39 @@ impl App {
         let touch_codes = &self.otp.touch_codes;
         let mut wait_help: Option<egui::Response> = None;
         let wait_help_open = self.help_open == Some(crate::CODE_WAIT_HELP);
+        // The filter only picks which rows draw: every click below names the
+        // row it was drawn for, and the touch codes' expiry (above) and the
+        // end-of-window reload keep reading every row.
+        let needle = crate::list_filter::Needle::new(&self.list_filters.otp);
+        // It matches the label as drawn, `Issuer:account`, so typing what is
+        // on screen (`bank:c`) finds the row.
+        let visible: Vec<&OtpRow> = self
+            .otp
+            .rows
+            .iter()
+            .filter(|row| needle.matches(&[&row.label()]))
+            .collect();
+        // An errored empty list gets no box, as an empty one does above.
+        if !self.otp.rows.is_empty() {
+            let id = self.list_filters.box_id("otp");
+            crate::list_filter::filter_bar(
+                ui,
+                p,
+                &mut self.list_filters.otp,
+                id,
+                "Filter entries\u{2026}",
+                visible.len(),
+                self.otp.rows.len(),
+            );
+        }
         theme::card_frame(p).show(ui, |ui| {
-            let n = self.otp.rows.len();
-            for (i, row) in self.otp.rows.iter().enumerate() {
+            // An empty list with an error still draws its (empty) card;
+            // "No matches." is for rows the filter hid.
+            if visible.is_empty() && !self.otp.rows.is_empty() {
+                crate::list_filter::no_matches(ui, p);
+            }
+            let n = visible.len();
+            for (i, row) in visible.iter().enumerate() {
                 theme::split_row(
                     ui,
                     |ui| {
@@ -2668,6 +2698,9 @@ fn otp_algo_str(a: keyroost_token2otp::Algorithm) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
     use std::path::{Path, PathBuf};
 
     /// The start of a 30 s window, for the fake clock below.
@@ -2903,6 +2936,126 @@ mod tests {
         assert!(
             otp_target_for(OtpTransportSel::Ccid, Some(Path::new("/dev/hidraw3")), None).is_err()
         );
+    }
+
+    fn row(app_name: &str, account: &str, code: Option<&str>, touch: bool, period: u16) -> OtpRow {
+        OtpRow {
+            app_name: app_name.into(),
+            account_name: account.into(),
+            type_str: "TOTP",
+            algo_str: "SHA1",
+            button_required: touch,
+            code: code.map(str::to_owned),
+            period,
+        }
+    }
+
+    /// The On-device OTP tab of a key listing `rows`, already read.
+    fn otp_app(rows: Vec<OtpRow>) -> App {
+        let mut app = App {
+            otp_tried: true,
+            cap_tab: crate::ui::device::CapTab::Otp,
+            ..Default::default()
+        };
+        app.otp.loaded = true;
+        app.otp.rows = rows;
+        app
+    }
+
+    fn otp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
+        let p = palette();
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.cap_otp(ui, &p));
+        }
+    }
+
+    #[test]
+    fn delete_on_a_filtered_otp_list_asks_for_that_entry() {
+        let pairs = [
+            ("GitHub", "alice"),
+            ("Example", "bob"),
+            ("Mail", "dan"),
+            ("Shop", "erin"),
+            ("Cloud", "frank"),
+            ("Chat", "gina"),
+            ("Bank", "carol"),
+            ("News", "hank"),
+            ("Forum", "ivan"),
+            ("Games", "judy"),
+        ];
+        let rows = pairs
+            .iter()
+            .map(|(a, b)| row(a, b, Some("111111"), false, 30))
+            .collect();
+        let ctx = ctx();
+        let mut app = otp_app(rows);
+        // What the row shows, `Issuer:account`, finds it.
+        app.list_filters.otp = "bank:c".into();
+        let (texts, _) = settle(&ctx, PAGE, otp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(has(&texts, "Bank:carol"), "{texts:?}");
+        app.list_filters.otp = "carol".into();
+        let (texts, shapes) = settle(&ctx, PAGE, otp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(!has(&texts, "GitHub:alice"), "{texts:?}");
+        let x = x_icon_beside(&texts, &shapes, "Bank:carol");
+        click_at(&ctx, PAGE, x, otp(&mut app));
+        assert_eq!(
+            app.otp.confirm_delete,
+            Some(("Bank".into(), "carol".into()))
+        );
+        assert!(!app.busy());
+    }
+
+    #[test]
+    fn hidden_otp_rows_still_expire_and_refresh() {
+        let now = unix_now();
+        let ctx = ctx();
+        let mut app = otp_app(vec![
+            row("GitHub", "alice", Some("111111"), false, 30),
+            row("Example", "bob", Some("222222"), false, 60),
+            row("Mail", "dan", None, true, 30),
+            row("Bank", "carol", None, true, 30),
+        ]);
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        app.otp.touch_codes.insert(
+            pair("Mail", "dan"),
+            OtpTouchCode {
+                code: "999999".into(),
+                window: Some(CodeWindow::for_time(0, 30)),
+            },
+        );
+        app.otp.touch_codes.insert(
+            pair("Bank", "carol"),
+            OtpTouchCode {
+                code: "424242".into(),
+                // Read ahead two windows: its window begins at least 31 s
+                // from now, so it is drawn, waiting, however the test is timed.
+                window: Some(CodeWindow::for_time(now + 60, 30)),
+            },
+        );
+        app.list_filters.otp = "zzz".into();
+        assert_eq!(
+            app.otp_refresh_period(),
+            Some(30),
+            "hidden rows still set the refresh"
+        );
+        let (texts, _) = settle(&ctx, PAGE, otp(&mut app));
+        assert!(has(&texts, crate::list_filter::NO_MATCHES), "{texts:?}");
+        assert!(!has(&texts, "424242"), "{texts:?}");
+        assert!(!app.otp.touch_codes.contains_key(&pair("Mail", "dan")));
+        assert!(app.otp.touch_codes.contains_key(&pair("Bank", "carol")));
+
+        app.list_filters.otp.clear();
+        let (texts, _) = settle(&ctx, PAGE, otp(&mut app));
+        assert!(has(&texts, "424242"), "{texts:?}");
+        // Its countdown runs to its own window, hidden or not.
+        assert!(
+            texts.iter().any(|(t, _)| t.starts_with("wait ")),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, "999999"), "{texts:?}");
+        assert!(!app.busy());
     }
 }
 
