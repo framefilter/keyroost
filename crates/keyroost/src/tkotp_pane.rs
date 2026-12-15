@@ -1507,15 +1507,17 @@ impl App {
                 unlock = theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting).clicked();
             } else {
                 ui.horizontal(|ui| {
-                    let resp = ui.add_sized(
-                        [220.0, 32.0],
-                        egui::TextEdit::singleline(&mut self.tkotp.pin_input)
-                            .margin(theme::TEXT_EDIT_MARGIN)
+                    let resp = crate::secret_text::SecretEdit::singleline(
+                        &mut self.tkotp.pin_input,
+                        crate::secret_id("tkotp-unlock-pin"),
+                    )
+                    .style(|e| {
+                        e.margin(theme::TEXT_EDIT_MARGIN)
                             .align(egui::Align2::LEFT_CENTER)
-                            .password(true)
-                            .hint_text("FIDO2 PIN"),
-                    );
-                    crate::guard_secret_field(ui.ctx(), &resp);
+                            .hint_text("FIDO2 PIN")
+                    })
+                    .sized([220.0, 32.0])
+                    .show(ui);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting).clicked();
                     if submit
@@ -1585,7 +1587,15 @@ impl App {
                             .copied()
                             .unwrap_or(false);
                         let w = (ui.available_width() - 34.0).clamp(80.0, 260.0);
-                        crate::secret_edit(ui, p, &mut self.tkotp.add.secret, &mut rev, "", w);
+                        crate::secret_edit(
+                            ui,
+                            p,
+                            &mut self.tkotp.add.secret,
+                            &mut rev,
+                            "",
+                            w,
+                            crate::secret_id("tkotp-add-secret"),
+                        );
                         self.secret_reveal.insert("tkotp-add-secret", rev);
                     }
                     ui.end_row();
