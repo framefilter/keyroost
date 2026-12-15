@@ -235,7 +235,7 @@ fn ctap_status_hint(code: u8) -> Option<&'static str> {
 /// names. Not exhaustive — covers the PIN / credentialManagement domain plus
 /// the common generic errors. Returns `None` for unknown codes so the caller
 /// can still print the raw hex.
-fn ctap_status_name(code: u8) -> Option<&'static str> {
+pub fn ctap_status_name(code: u8) -> Option<&'static str> {
     Some(match code {
         0x00 => "CTAP2_OK",
         0x11 => "CTAP2_ERR_CBOR_UNEXPECTED_TYPE",

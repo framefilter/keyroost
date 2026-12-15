@@ -22,7 +22,7 @@ pub struct Help {
 }
 
 /// Look up help content by topic id. Topic ids (use these as the `?` keys):
-///   device, fido2, pin, passkeys, oath, oath-wait, feitian, pgp, pgp-keys, pgp-backup, pgp-restore,
+///   device, fido2, pin, passkeys, oath, oath-wait, feitian, trustkey, trustkey-touch-hotp, pgp, pgp-keys, pgp-backup, pgp-restore,
 ///   pgp-expiry, pgp-card-details, piv,
 ///   molto, custkey, reset, fido-reset, oath-reset, otp-erase, feitian-reset, factory-reset, compat-report, policy, settings, piv-generate, piv-certificate,
 ///   piv-import-key, piv-import-export, piv-delete, piv-test, piv-admin, piv-move,
@@ -72,6 +72,16 @@ pub fn help(topic: &str) -> Option<&'static Help> {
         "feitian" => &Help {
             title: "Feitian OTP",
             body: "TOTP/HOTP codes stored in this Feitian key's own OTP applet, read through its smart-card interface, or over USB where the key has no smart-card reader here. The list shows without a touch. The key gives a code, saves an account or deletes one only when you touch it, so each code is read with its own button. The seeds stay on the key.",
+            slug: "",
+        },
+        "trustkey" => &Help {
+            title: "TrustKey OTP",
+            body: "TOTP/HOTP codes stored on this TrustKey key, reached over its USB (FIDO) interface. Listing the accounts, reading a code and every change need the key's FIDO2 PIN; keyroost keeps the PIN until you lock the tab, select another key or leave the app idle. TOTP codes show on their own and renew as each one runs out. An HOTP code is read with its button, since the key may count each read. The seeds stay on the key.",
+            slug: "",
+        },
+        "trustkey-touch-hotp" => &Help {
+            title: "HID-HOTP (HOTP-on-touch)",
+            body: "A short touch types the chosen HOTP account's code (TrustKey Manager's Configure Touch). keyroost sets only the short touch; other touch types aren't offered yet.",
             slug: "",
         },
         "mds" => &Help {

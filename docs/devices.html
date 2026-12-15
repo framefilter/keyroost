@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Supported devices — keyroost</title>
-<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="keyroost">
 <meta property="og:title" content="Supported devices — keyroost">
-<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:url" content="https://framefilter.github.io/keyroost/devices.html">
 <meta property="og:image" content="https://framefilter.github.io/keyroost/assets/og-cover.png">
 <meta property="og:image:width" content="1200">
@@ -136,6 +136,14 @@
           counts, a new management key and PIV reset, checked on one key of each with
           the command line. The applet's slot access codes aren't supported. See
           <a href="otp.html#feitian">On-device OTP</a>.</td></tr>
+      <tr><td><strong>TrustKey B210H</strong></td>
+        <td>FIDO2, TrustKey OTP (incl. import, HOTP-on-touch)</td>
+        <td>The key's own OTP accounts, reached over its FIDO interface with the key's
+          FIDO2 PIN (on Windows, as administrator). Built from captures of TrustKey
+          Manager supplied with #314; a test on the reporter's key is pending, and until
+          then how keyroost signs its requests to the key is unconfirmed. Accounts are
+          SHA-1, 6 to 8 digits, 30 seconds, as TrustKey Manager offers. See
+          <a href="otp.html#trustkey">On-device OTP</a>.</td></tr>
       <tr><td><strong>CanoKey</strong> (Canary)</td>
         <td>FIDO2, OATH (incl. import), OpenPGP, PIV</td>
         <td>Verified by Snrat on a CanoKey Canary, firmware 3.1.2, over USB on
