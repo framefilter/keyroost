@@ -125,7 +125,9 @@ keyroostctl oath import -i export.json  # add every code in an authenticator exp
       YubiKey, Nitrokey, SoloKeys, CanoKey, Token2 (experimental) and others — over USB or an
       NFC / PC-SC reader. A Feitian key keeps its codes in Feitian's own OTP applet instead;
       use <code>keyroostctl feitian</code> or the app's Feitian OTP tab for those (see
-      <a href="otp.html#feitian">On-device OTP</a>). With one key connected keyroost uses it; with several, a terminal
+      <a href="otp.html#feitian">On-device OTP</a>), and a TrustKey B210H keeps its own in the
+      same way (<code>keyroostctl trustkey</code>, the TrustKey OTP tab;
+      <a href="otp.html#trustkey">TrustKey keys</a>). With one key connected keyroost uses it; with several, a terminal
       shows a numbered list and a script names one with <code>--device</code> (a saved name,
       a serial, or the number <code>keyroostctl list</code> shows). Deleting a credential
       and <code>oath reset</code> ask <strong>y/N</strong> first, naming the key.</p>

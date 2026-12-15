@@ -67,8 +67,9 @@
       over CCID/NFC or USB-HID. Unlike an authenticator app, the seeds are sealed on the
       secure element: keyroost provisions them with an encrypted write and reads live
       codes, but the secret material cannot be exported.</p>
-    <p>Feitian FIDO keys carry an OTP applet of their own; see
-      <a href="#feitian">Feitian keys</a> below.</p>
+    <p>Feitian FIDO keys carry an OTP applet of their own, and the TrustKey B210H keeps
+      OTP accounts of its own too; see <a href="#feitian">Feitian keys</a> and
+      <a href="#trustkey">TrustKey keys</a> below.</p>
   </section>
 
   <section class="kr-section">
@@ -227,6 +228,34 @@ keyroostctl feitian reset                                 # every account; asks 
       interface instead (on Windows this needs an administrator, like FIDO2), and such a
       key is listed with <code>FEITIAN-OTP?</code>. The applet's slot access codes aren't
       supported yet.</p>
+  </section>
+
+  <section class="kr-section" id="trustkey">
+    <h2>TrustKey keys</h2>
+    <p>The TrustKey B210H stores TOTP and HOTP accounts of its own, managed through its
+      FIDO interface (USB HID) with the key's FIDO2 PIN. keyroost lists the accounts, reads
+      a code, adds, imports and deletes accounts, and sets the HOTP account the key types
+      on a short touch (TrustKey Manager's Configure Touch), with <code>keyroostctl trustkey</code> or the app's
+      <strong>TrustKey OTP</strong> tab. Accounts are SHA-1, 6 to 8 digits and 30 seconds,
+      the settings TrustKey Manager offers. The key computes a code for the time keyroost
+      sends, with no touch: the app shows a TOTP code until its time window ends, and
+      <code>keyroostctl trustkey code</code> says on stderr how long it is valid.</p>
+<pre><code>keyroostctl trustkey info                                  # firmware and serial; no PIN
+keyroostctl trustkey list                                  # asks for the FIDO2 PIN (hidden)
+keyroostctl trustkey code --app GitHub --account alice
+keyroostctl trustkey add --app GitHub --account alice      # asks for the setup key (hidden)
+keyroostctl trustkey import -i export.json
+keyroostctl trustkey delete --app GitHub --account alice   # asks first
+keyroostctl trustkey button set --account "HOTP Test"      # a short touch types its code; asks first
+keyroostctl trustkey button clear                          # asks first</code></pre>
+    <p class="kr-muted">On Windows, opening a key's FIDO interface needs an administrator,
+      as it does for FIDO2, so run <code>trustkey</code> from an administrator terminal and
+      the app as administrator. The key is listed with <code>TRUSTKEY-OTP?</code> until
+      keyroost has read its serial. keyroost's support was built from captures of
+      TrustKey Manager and hasn't been run on a B210H yet; until it has, how keyroost
+      signs its requests to the key is unconfirmed, and <code>--debug</code> shows the
+      key's answer to each one. The commands are described in
+      <a href="https://github.com/framefilter/keyroost/blob/main/docs/PROTOCOL-trustkey.md">PROTOCOL-trustkey.md</a>.</p>
   </section>
 
   <section class="kr-section">

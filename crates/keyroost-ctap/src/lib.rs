@@ -28,6 +28,7 @@ pub mod make_credential;
 pub mod pin;
 pub mod ssh_cert;
 pub mod transport;
+pub mod trustkey;
 
 pub use bio_enroll::{BioEnrollment, CaptureStatus, Enrollment, SensorInfo};
 pub use cmd::{get_info, reset, AuthenticatorInfo, CtapError, FingerprintError};

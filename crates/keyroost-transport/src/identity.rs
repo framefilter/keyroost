@@ -207,6 +207,57 @@ pub fn ctaphid_vendor_read(
     }
 }
 
+/// A TrustKey B210H's own serial (`0xBE {1: 2}`, no PIN), the serial its
+/// app shows; its USB iSerial is another string. getInfo goes first, and
+/// the serial is asked only of a key reporting the B210H's AAGUID. A key
+/// that isn't one, or that returns a CTAP status or an answer that can't be
+/// read, has [`KeyAnswer::Declined`]; an interface that doesn't open, or an
+/// exchange that fails on the HID side, [`KeyAnswer::NoAnswer`]. The trace
+/// gives the outcome, not the serial.
+pub fn trustkey_serial(path: &Path, debug: bool) -> KeyAnswer<String> {
+    use crate::trustkey::TrustKeySession;
+    let shown = path.display().to_string();
+    let note = |body: &str| {
+        trace::line(debug, || {
+            format_line(
+                Dir::Note,
+                "identity",
+                &format!("{shown} trustkey serial {body}"),
+            )
+        })
+    };
+    let (mut dev, _init) = match keyroost_ctap::CtapHidDevice::open(path) {
+        Ok(d) => d,
+        Err(e) => {
+            note(&format!("open failed: {e}"));
+            return KeyAnswer::NoAnswer;
+        }
+    };
+    dev.set_timeout(IDENTITY_HID_TIMEOUT);
+    let read = TrustKeySession::with_transport(dev).and_then(|mut s| s.serial());
+    match &read {
+        Ok(_) => note("read"),
+        Err(e) => note(&format!("failed: {e}")),
+    }
+    trustkey_serial_answer(read)
+}
+
+/// [`trustkey_serial`]'s outcome as a [`KeyAnswer`].
+fn trustkey_serial_answer(
+    read: Result<String, crate::trustkey::TrustKeyError>,
+) -> KeyAnswer<String> {
+    use crate::trustkey::TrustKeyError;
+    use keyroost_ctap::CtapError;
+    match read {
+        Ok(serial) => KeyAnswer::Reply(serial),
+        Err(TrustKeyError::Ctap(CtapError::Hid(e))) => ctaphid_error_answer(&e),
+        Err(TrustKeyError::Hid(_) | TrustKeyError::Ctap(CtapError::Transport(_))) => {
+            KeyAnswer::NoAnswer
+        }
+        Err(_) => KeyAnswer::Declined,
+    }
+}
+
 /// SELECT an applet on `reader`, send one read command, return its data on
 /// `9000`. With `select_must_succeed == false` the SELECT's status word is
 /// ignored (some Token2 PIN+ firmware answers 6A81 yet switches applets —
@@ -552,6 +603,42 @@ mod tests {
     }
 
     #[test]
+    fn a_trustkey_serial_is_declined_by_another_key_and_not_answered_by_a_failed_link() {
+        use crate::trustkey::TrustKeyError as T;
+        use keyroost_ctap::hid::{HidTransportError as E, CTAPHID_ERR_CHANNEL_BUSY};
+        use keyroost_ctap::CtapError as C;
+        assert_eq!(
+            trustkey_serial_answer(Ok("TKTEST000000000042".into())),
+            KeyAnswer::Reply("TKTEST000000000042".into())
+        );
+        for declined in [
+            T::NotB210H,
+            T::Ctap(C::StatusCode(0x01)),
+            T::Ctap(C::InvalidResponseShape("x")),
+            T::Ctap(C::EmptyResponse),
+        ] {
+            let shown = format!("{declined:?}");
+            assert_eq!(
+                trustkey_serial_answer(Err(declined)),
+                KeyAnswer::Declined,
+                "{shown}"
+            );
+        }
+        for no_answer in [
+            T::Hid("gone".into()),
+            T::Ctap(C::Hid(E::Timeout)),
+            T::Ctap(C::Hid(E::DeviceError(CTAPHID_ERR_CHANNEL_BUSY))),
+        ] {
+            let shown = format!("{no_answer:?}");
+            assert_eq!(
+                trustkey_serial_answer(Err(no_answer)),
+                KeyAnswer::NoAnswer,
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
     fn a_reply_that_cant_be_read_is_declined() {
         let reply = KeyAnswer::Reply(vec![1u8]);
         assert_eq!(
@@ -585,5 +672,6 @@ mod tests {
             "{lines:?}"
         );
         assert_eq!(token2_serial_reply_hid(p, false), KeyAnswer::NoAnswer);
+        assert_eq!(trustkey_serial(p, false), KeyAnswer::NoAnswer);
     }
 }

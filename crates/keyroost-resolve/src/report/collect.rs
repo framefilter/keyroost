@@ -11,7 +11,7 @@ use keyroost_hid::{same_usb_device, HidDevice, UsbDeviceKey, UsbSmartCard};
 
 use super::facts::{
     CanoKeyFacts, FeitianOtpFacts, FidoFacts, KeyFacts, MoltoFacts, OathFacts, OpenPgpFacts,
-    PartOutcome, PivFacts, ProgFacts, UsbFacts, YubiKeyOtpFacts,
+    PartOutcome, PivFacts, ProgFacts, TrustKeyOtpFacts, UsbFacts, YubiKeyOtpFacts,
 };
 use super::redact::{sanitize_text, KnownSerials, SerialPart};
 use super::render::{hid_caps_text, render_key};
@@ -392,7 +392,13 @@ fn device_serials(dev: &Device) -> Vec<String> {
 pub fn known_serials(devices: &[Device], readers: &[String]) -> KnownSerials {
     let mut known = KnownSerials::new();
     let from_readers = readers.iter().filter_map(|r| reader_name_serial(r));
-    for s in devices.iter().flat_map(device_serials).chain(from_readers) {
+    let key_serials = devices.iter().filter_map(|d| d.key_serial.clone());
+    for s in devices
+        .iter()
+        .flat_map(device_serials)
+        .chain(from_readers)
+        .chain(key_serials)
+    {
         known.add(&s);
     }
     known
@@ -580,6 +586,20 @@ fn feitian(reader: Option<String>, path: Option<PathBuf>) -> Result<FeitianOtpFa
     })
 }
 
+/// The TrustKey B210H's OTP part, read as `trustkey info` reads it:
+/// getInfo (the session goes no further unless the AAGUID is the B210H's),
+/// then the `0xBE` firmware and serial reads. No PIN, no `0xBF` command.
+fn trustkey(path: PathBuf) -> Result<TrustKeyOtpFacts, String> {
+    let mut session =
+        keyroost_transport::TrustKeySession::open(&path).map_err(|e| without_path(e, &path))?;
+    Ok(TrustKeyOtpFacts {
+        firmware: session
+            .firmware_version()
+            .map_err(|e| without_path(e, &path)),
+        serial: session.serial().map_err(|e| without_path(e, &path)),
+    })
+}
+
 /// The PIV part: what the applet says it is (the identity `piv info`
 /// starts with) and the management key's algorithm. The latter is GET
 /// METADATA, which `piv info` sends per slot and management-key
@@ -652,6 +672,11 @@ fn facts_before_reading(dev: &Device, number: Option<usize>, shared: &SharedRead
     };
     kf.known.extend(&shared.known);
     for s in &device_serials(dev) {
+        kf.known.add(s);
+    }
+    // A key's own serial shown beside its row's (a B210H's): known, never
+    // compared.
+    if let Some(s) = &dev.key_serial {
         kf.known.add(s);
     }
     let set = |s: &&str| !s.trim().is_empty();
@@ -771,6 +796,19 @@ pub fn collect_key(
         // No reader: the Feitian OTP applet over FIDO HID alone.
         let path = hid_path.clone();
         kf.feitian_otp = Some(run_part(budget.part, move || feitian(None, path)));
+    }
+    if let Some(path) = hid_path
+        .clone()
+        .filter(|_| dev.caps.has(Caps::TRUSTKEY_OTP))
+    {
+        // The B210H has no reader: its OTP part is FIDO HID only.
+        let read = run_part(budget.part, move || trustkey(path));
+        if let PartOutcome::Done(TrustKeyOtpFacts { serial: Ok(s), .. }) = &read {
+            // Known, so free text never shows it, but not compared: its
+            // format differs from the USB serial's, so they'd read "differ".
+            kf.known.add(s);
+        }
+        kf.trustkey_otp = Some(read);
     }
     kf.token2_otp = dev.caps.has(Caps::OTP);
     kf.serials = serial_parts(dev, fido_serial.as_deref(), card_serials);
@@ -1118,6 +1156,7 @@ mod tests {
             former_serial: None,
             naming: Naming::default(),
             smart_card_unlisted: false,
+            key_serial: None,
         }
     }
 
@@ -1536,6 +1575,22 @@ mod tests {
         assert!(!shown.contains("ABCXYZ0042"), "{shown}");
         let shown = super::super::redact_device_text("Key SN1234", &known);
         assert!(!shown.contains("SN1234"), "{shown}");
+    }
+
+    #[test]
+    fn a_keys_own_serial_is_known_but_never_compared() {
+        // A B210H row: its USB serial is the identity, its own serial a
+        // detail of another format.
+        let mut dev = device(DeviceKind::Key, None, &[Caps::FIDO2, Caps::TRUSTKEY_OTP]);
+        dev.serial = "A00000000042".into();
+        dev.key_serial = Some("TKTEST000000000042".into());
+        let text = "read failed on TKTEST000000000042";
+        let shown = known_serials(std::slice::from_ref(&dev), &[]).redact(text);
+        assert!(!shown.contains("TKTEST000000000042"), "{shown}");
+        let kf = facts_before_reading(&dev, None, &SharedReads::new());
+        let shown = kf.known.redact(text);
+        assert!(!shown.contains("TKTEST000000000042"), "{shown}");
+        assert!(kf.serials.is_empty());
     }
 
     #[test]

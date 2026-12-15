@@ -826,7 +826,11 @@ pub fn trace_line(line: impl FnOnce() -> String) {
 ///   user entity (a vault's name, in `user.name` and in the user handle) and
 ///   responses return the user entity and the per-credential largeBlobKey
 ///   in clear. getNextAssertion's request is the bare command byte, so the
-///   command alone decides.
+///   command alone decides;
+/// - TrustKey's vendor CBOR commands: OTP `0xBF` carries seeds, account
+///   names and codes; `0xBE {1: 2}` returns the key's serial. Only the
+///   firmware-version read `0xBE {1: 1}` stays visible (any other `0xBE`
+///   body is withheld).
 ///
 /// Vendor commands (`0x40`–`0x7F`, sent as `0xC0`–`0xFF`) are redacted
 /// whole: this crate can't tell what they carry, and Token2's OTP tunnel
@@ -845,6 +849,8 @@ fn exchange_is_sensitive(cmd: u8, payload: &[u8]) -> bool {
     match payload.first() {
         Some(0x0A) | Some(0x41) | Some(0x09) | Some(0x40) | Some(0x0C) | Some(0x0D) => true,
         Some(0x01) | Some(0x02) | Some(0x08) => true,
+        Some(0xBF) => true,
+        Some(0xBE) => payload != [0xBE, 0xA1, 0x01, 0x01],
         Some(0x06) => !matches!(
             client_pin_subcommand(&payload[1..]),
             Some(0x01) | Some(0x02)
@@ -1429,6 +1435,26 @@ mod tests {
             );
         }
         assert!(!exchange_is_sensitive(CTAPHID_PING, &[0x80]));
+    }
+
+    #[test]
+    fn trace_redacts_trustkey_otp_and_serial_reads() {
+        // TrustKey OTP (0xBF) carries seeds, account names and codes; 0xBE
+        // {1: 2} returns the key's serial. Only the firmware-version read
+        // (0xBE {1: 1}) stays visible; any other 0xBE selector is withheld.
+        assert!(exchange_is_sensitive(CTAPHID_CBOR, &[0xBF, 0xA4]));
+        assert!(exchange_is_sensitive(
+            CTAPHID_CBOR,
+            &[0xBE, 0xA1, 0x01, 0x02]
+        ));
+        assert!(exchange_is_sensitive(
+            CTAPHID_CBOR,
+            &[0xBE, 0xA1, 0x01, 0x03]
+        ));
+        assert!(!exchange_is_sensitive(
+            CTAPHID_CBOR,
+            &[0xBE, 0xA1, 0x01, 0x01]
+        ));
     }
 
     #[test]

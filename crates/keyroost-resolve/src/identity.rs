@@ -134,6 +134,11 @@ pub fn token2_from_otp_reply(reply: &[u8]) -> Option<CanonicalId> {
 pub struct Identities {
     pub hid: HashMap<PathBuf, CanonicalId>,
     pub reader: HashMap<String, CanonicalId>,
+    /// A TrustKey B210H's own serial, by HID path
+    /// ([`keyroost_transport::identity::trustkey_serial`]): its row's
+    /// `key_serial`, for display. Not the row's identity, and not used for
+    /// matching.
+    pub trustkey: HashMap<PathBuf, String>,
 }
 
 /// One vendor's way of reading a key's identity on each side. Adding a
@@ -553,6 +558,70 @@ fn hid_identities_from(
         };
         if let Some(id) = id {
             out.insert(path.clone(), id);
+        }
+    }
+    out
+}
+
+/// Each TrustKey B210H's serial answer, by plug-in: the serial, or `None`
+/// when the key answered without one. A failure to reach the key is not
+/// kept, so it is asked again.
+type TrustKeySerialCache = Vec<(PlugIn, Option<String>)>;
+static TRUSTKEY_SERIAL_CACHE: std::sync::Mutex<TrustKeySerialCache> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Each TrustKey B210H's own serial among `hids`, by HID path: asked once
+/// per plug-in ([`keyroost_transport::identity::trustkey_serial`]: getInfo,
+/// then `0xBE {1: 2}` only to a key with the B210H's AAGUID), and only when
+/// `may_ask`; otherwise the answers already known.
+pub(crate) fn trustkey_serials(
+    hids: &[HidDevice],
+    may_ask: bool,
+    debug: bool,
+) -> HashMap<PathBuf, String> {
+    let mut cache = TRUSTKEY_SERIAL_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    trustkey_serials_from(&mut cache, hids, may_ask, |h| {
+        keyroost_transport::identity::trustkey_serial(&h.path, debug)
+    })
+}
+
+/// [`trustkey_serials`] over `cache`, asking with `ask`. Only FIDO nodes
+/// with the B210H's USB IDs are asked. A reply or a decline is kept for the
+/// plug-in; no answer is asked again. Plug-ins no longer present are
+/// dropped.
+fn trustkey_serials_from(
+    cache: &mut TrustKeySerialCache,
+    hids: &[HidDevice],
+    may_ask: bool,
+    mut ask: impl FnMut(&HidDevice) -> KeyAnswer<String>,
+) -> HashMap<PathBuf, String> {
+    let present: Vec<PlugIn> = hids.iter().map(PlugIn::of).collect();
+    cache.retain(|(p, _)| present.contains(p));
+    let mut out = HashMap::new();
+    let b210h = |h: &&HidDevice| {
+        h.is_fido() && keyroost_ctap::trustkey::is_b210h_usb(h.vendor_id, h.product_id)
+    };
+    for h in hids.iter().filter(b210h) {
+        let key = PlugIn::of(h);
+        let serial = match cache.iter().find(|(k, _)| *k == key) {
+            Some((_, known)) => known.clone(),
+            None if may_ask => match ask(h) {
+                KeyAnswer::Reply(serial) => {
+                    cache.push((key, Some(serial.clone())));
+                    Some(serial)
+                }
+                KeyAnswer::Declined => {
+                    cache.push((key, None));
+                    None
+                }
+                KeyAnswer::NoAnswer => None,
+            },
+            None => None,
+        };
+        if let Some(serial) = serial {
+            out.insert(h.path.clone(), serial);
         }
     }
     out
@@ -1156,5 +1225,102 @@ mod tests {
         });
         assert_eq!(asked, 1);
         assert_eq!(ids[&PathBuf::from("/dev/a")].value, "5");
+    }
+
+    #[test]
+    fn trustkey_serials_ask_only_b210h_nodes_once_per_plug_in() {
+        let hids = [
+            hid(
+                0x311f,
+                0x4a2a,
+                "/dev/tk",
+                Some("U00000000001"),
+                Some(1),
+                Some(6),
+            ),
+            hid(
+                0x1050,
+                0x0407,
+                "/dev/yk",
+                Some("11111111"),
+                Some(1),
+                Some(7),
+            ),
+        ];
+        let mut cache = Vec::new();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |h: &HidDevice| {
+            asked.borrow_mut().push(h.path.clone());
+            KeyAnswer::Reply("TKTEST000000000042".to_string())
+        };
+        let first = trustkey_serials_from(&mut cache, &hids, true, ask);
+        let second = trustkey_serials_from(&mut cache, &hids, true, ask);
+        assert_eq!(*asked.borrow(), [PathBuf::from("/dev/tk")]);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[&PathBuf::from("/dev/tk")], "TKTEST000000000042");
+        assert_eq!(second, first);
+        // A scan that may not ask uses what is known: the same serial, from
+        // the cache, and nothing new.
+        let quiet = trustkey_serials_from(&mut cache, &hids, false, ask);
+        assert_eq!(quiet, first);
+
+        let mut fresh = Vec::new();
+        let none = trustkey_serials_from(&mut fresh, &hids, false, ask);
+        assert!(none.is_empty());
+        assert_eq!(asked.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_trustkey_serial_that_got_no_answer_is_asked_again() {
+        let hids = [hid(
+            0x311f,
+            0x4a2a,
+            "/dev/tk",
+            Some("U00000000001"),
+            Some(1),
+            Some(6),
+        )];
+        let mut cache = Vec::new();
+        let mut answers = vec![
+            KeyAnswer::NoAnswer,
+            KeyAnswer::Reply("TKTEST000000000042".to_string()),
+        ]
+        .into_iter();
+        let mut asked = 0;
+        let mut ask = |_: &HidDevice| {
+            asked += 1;
+            answers.next().unwrap()
+        };
+        assert!(trustkey_serials_from(&mut cache, &hids, true, &mut ask).is_empty());
+        let ids = trustkey_serials_from(&mut cache, &hids, true, &mut ask);
+        assert_eq!(asked, 2);
+        assert_eq!(ids[&PathBuf::from("/dev/tk")], "TKTEST000000000042");
+    }
+
+    #[test]
+    fn a_trustkey_that_declined_is_not_asked_again_until_replugged() {
+        let tk = |addr| {
+            hid(
+                0x311f,
+                0x4a2a,
+                "/dev/tk",
+                Some("U00000000001"),
+                Some(1),
+                Some(addr),
+            )
+        };
+        let mut cache = Vec::new();
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: &HidDevice| {
+            asked.set(asked.get() + 1);
+            KeyAnswer::Declined
+        };
+        assert!(trustkey_serials_from(&mut cache, &[tk(6)], true, ask).is_empty());
+        assert!(trustkey_serials_from(&mut cache, &[tk(6)], true, ask).is_empty());
+        assert_eq!(asked.get(), 1);
+        // Replugged: a new USB address is a new plug-in.
+        trustkey_serials_from(&mut cache, &[tk(9)], true, ask);
+        assert_eq!(asked.get(), 2);
+        assert_eq!(cache.len(), 1, "the old plug-in is forgotten");
     }
 }

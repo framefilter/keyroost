@@ -620,6 +620,8 @@ mod tests {
         ("otp_pane.rs", "render_otp_add_form", "&mut self.otp.add.app_name", "OTP add: issuer"),
         ("otp_pane.rs", "render_otp_add_form", "&mut self.otp.add.account_name", "OTP add: account name"),
         ("otp_pane.rs", "render_keyboard_confirm", "&mut t.typed", "typed \"change interface\" confirmation"),
+        ("tkotp_pane.rs", "render_tkotp_add_form", "&mut self.tkotp.add.issuer", "TrustKey OTP add: issuer"),
+        ("tkotp_pane.rs", "render_tkotp_add_form", "&mut self.tkotp.add.account", "TrustKey OTP add: account name"),
         ("ui/date.rs", "expiry_row", "&mut input.text", "an expiry date"),
         ("vault_pane.rs", "render_vault_list", "&mut filter", "vault entry filter"),
         ("vault_pane.rs", "render_vault_import_dialog", "&mut d.new_name", "new vault's name"),

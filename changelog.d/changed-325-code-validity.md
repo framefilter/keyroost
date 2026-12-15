@@ -9,8 +9,8 @@
   is read again instead. `otp code` now reads the entry list first over
   USB too, to know whether the entry waits for a touch; if the list can't
   be read, the code is read for the current time. The `--json` fields are
-  unchanged. ([#322])
+  unchanged. ([#325])
 - Library API (`keyroost-proto`): new `code_window` module (`CodeWindow`,
   `TOUCH_READ_AHEAD_SECS`, `WINDOW_ENDED_DURING_TOUCH`), the code lifetime
   the CLI and the app share. (`keyroost-token2otp`): new
-  `entry::totp_period_secs` and `Entry::period_secs`. ([#322])
+  `entry::totp_period_secs` and `Entry::period_secs`. ([#325])
