@@ -596,6 +596,7 @@ mod tests {
     const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         ("ftotp_pane.rs", "render_ftotp_add_form", "&mut self.ftotp.add.issuer", "Feitian OTP add: issuer"),
         ("ftotp_pane.rs", "render_ftotp_add_form", "&mut self.ftotp.add.account", "Feitian OTP add: account name"),
+        ("list_filter.rs", "filter_bar", "query", "a list's filter query (not saved; cleared per key)"),
         ("main.rs", "render_compat_report_dialog", "&mut dialog.text.as_str()", "compatibility report, read-only"),
         ("main.rs", "render_oath_add_modal", "&mut self.oath.add.name", "OATH add: account name"),
         ("main.rs", "render_factory_reset_confirm", "&mut self.factory_reset_confirm_typed", "typed \"reset\" confirmation"),
@@ -623,7 +624,6 @@ mod tests {
         ("tkotp_pane.rs", "render_tkotp_add_form", "&mut self.tkotp.add.issuer", "TrustKey OTP add: issuer"),
         ("tkotp_pane.rs", "render_tkotp_add_form", "&mut self.tkotp.add.account", "TrustKey OTP add: account name"),
         ("ui/date.rs", "expiry_row", "&mut input.text", "an expiry date"),
-        ("vault_pane.rs", "render_vault_list", "&mut filter", "vault entry filter"),
         ("vault_pane.rs", "render_vault_import_dialog", "&mut d.new_name", "new vault's name"),
         ("vault_pane.rs", "new_vault_row", "name", "new vault's name"),
     ];
