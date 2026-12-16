@@ -131,11 +131,13 @@ What keyroost does **not** defend against:
   (Aegis vaults), `argon2` and its `blake2` (the passphrase key of a password
   vault backup, confined to `keyroost-vault`), `rc2` and `pbkdf2` (legacy and PBES2 PKCS#12
   decryption, confined to `keyroost-p12`), `rsa` (RSA key-file loading in
-  `keyroost-rsakey`; the PIV self-test's verification in
+  `keyroost-rsakey`; the PIV self-test's verification, and the check of a
+  certificate or request a card signed, in
   `keyroost-pivtest`; OpenPGP key generation and signing in
   `keyroost-pgpkey`; the key-consistency check of a .p12/.pfx import in
   `keyroost-p12`), `p384`/`p521`/`ed25519-dalek`/`x25519-dalek`
-  (host-side verification of the PIV slot self-test in
+  (host-side verification of the PIV slot self-test, and of a certificate
+  or request a card signed, in
   `keyroost-pivtest`, OpenPGP key generation and signing in
   `keyroost-pgpkey`, and reading .p12/.pfx keys in `keyroost-p12`), `k256` (secp256k1 OpenPGP keys,
   confined to `keyroost-pgpkey`), and `miniz_oxide` (CTAP large-blob deflate, and

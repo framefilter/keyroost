@@ -399,7 +399,9 @@ Beyond the maintainers, keyroost is grateful for community contributions:
   for the Windows docs build
   ([#298](https://github.com/framefilter/keyroost/pull/298)); and the vault's
   listing on keys that report CTAP 2.3
-  ([#299](https://github.com/framefilter/keyroost/pull/299)).
+  ([#299](https://github.com/framefilter/keyroost/pull/299)); and the check
+  of a PIV certificate or request the card signed, before it is stored or
+  returned ([#330](https://github.com/framefilter/keyroost/pull/330)).
 - **[@dlacko](https://github.com/dlacko)** — `openpgp info` cardholder name
   and public-key URL: the CLI prints the `005B` name and `5F50` URL
   (`cardholder_name` and `url` in `--json`), and the app's Card details
@@ -509,7 +511,8 @@ an open industry standard.
   **PKCS#8** ([RFC 5208](https://www.rfc-editor.org/rfc/rfc5208)) key
   serialization, PEM/DER (X.509 / ASN.1 DER) — host-side OpenPGP key import and
   key generation, and
-  host-side verification in the PIV slot self-test (`keyroost-pivtest`).
+  host-side verification in the PIV slot self-test and of a certificate or
+  request a card signed (`keyroost-pivtest`).
 - **CBOR** ([RFC 8949](https://www.rfc-editor.org/rfc/rfc8949), canonical
   encoding) — the CTAP2 message format.
 - **base32** ([RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)) and the
@@ -1247,14 +1250,14 @@ old script.
 | Crate | Purpose | External deps |
 |---|---|---|
 | `keyroost-proto` | Pure-Rust Molto2 wire protocol (SM4, SHA-1, APDU, MAC) | none |
-| `keyroost-transport` | PC/SC discovery, Molto2 session, CCID serial, OATH/OpenPGP/PIV applets, Token2 OTP, Feitian OTP, TrustKey OTP and CanoKey Admin sessions (in-tree `keyroost-canokey`), import writers for OATH / Token2 OTP / Feitian OTP / TrustKey OTP / Molto2 (in-tree `keyroost-import`), PIV key import from `.p12` / `.pfx` (in-tree `keyroost-p12`), the slot self-test (in-tree `keyroost-pivtest`) and FIDO2 password vault sessions (in-tree `keyroost-vault`) | `pcsc`, `aes`/`des`/`cipher` (mgmt-key auth), `getrandom`, `zeroize`, `miniz_oxide` (gzip-compressed PIV certificates); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
+| `keyroost-transport` | PC/SC discovery, Molto2 session, CCID serial, OATH/OpenPGP/PIV applets, Token2 OTP, Feitian OTP, TrustKey OTP and CanoKey Admin sessions (in-tree `keyroost-canokey`), import writers for OATH / Token2 OTP / Feitian OTP / TrustKey OTP / Molto2 (in-tree `keyroost-import`), PIV key import from `.p12` / `.pfx` (in-tree `keyroost-p12`), the slot self-test and the check of a card-signed certificate or request (in-tree `keyroost-pivtest`) and FIDO2 password vault sessions (in-tree `keyroost-vault`) | `pcsc`, `aes`/`des`/`cipher` (mgmt-key auth), `getrandom`, `zeroize`, `miniz_oxide` (gzip-compressed PIV certificates); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
 | `keyroost-hid` | USB HID enumeration of FIDO devices, and the "same physical USB device" evidence used to pair a key's FIDO and smart-card sides | none on Linux (`sysfs`); `hidapi` on macOS/Windows; in-tree `keyroost-windevtree` on Windows |
 | `keyroost-ctap` | FIDO2/CTAP-HID transport, CBOR, PIN protocols, credential management, creating and reading credentials (makeCredential / getAssertion with `hmac-secret`, `largeBlobKey` and `credProtect`), large-blob storage (including the name a key carries), and the TrustKey B210H's OTP vendor commands (`0xBE`/`0xBF`, [docs/PROTOCOL-trustkey.md](docs/PROTOCOL-trustkey.md)) | RustCrypto (`sha2`/`hmac`/`aes`/`cbc`/`p256`) and `getrandom` for client-PIN, `aes-gcm` + `miniz_oxide` for largeBlob entries, `zeroize`; `hidapi` on macOS/Windows |
 | `keyroost-oath` | Pure-Rust Yubico/Trussed OATH (TOTP/HOTP) byte layer | `zeroize` |
 | `keyroost-openpgp` | Pure-Rust OpenPGP Card v3.4 byte layer (APDU + BER-TLV) | `zeroize` |
 | `keyroost-piv` | Pure-Rust PIV (SP 800-73-4) byte layer; full management + SPKI/PEM, applet fingerprinting and per-device feature gates | `zeroize` |
 | `keyroost-p12` | Host-side PKCS#12 (`.p12` / `.pfx`) reader for `piv key import`: legacy and modern encryption, MAC check, keys paired with their certificates | `rc2`, `des`, `cbc`, `aes`, `hmac`, `sha2`, `pbkdf2`, `p256`/`p384`, `ed25519-dalek`, `x25519-dalek`, `rsa`, `zeroize`; in-tree `keyroost-proto`, `keyroost-piv`, `keyroost-oath` |
-| `keyroost-pivtest` | Host-side round-trip self-test for a PIV slot key (decrypt / key-agree / sign), checked against a public key: the slot certificate's, or one given (an imported key's) | `rsa`, `p256`, `p384`, `p521`, `ed25519-dalek`, `x25519-dalek`, `zeroize` |
+| `keyroost-pivtest` | Host-side round-trip self-test for a PIV slot key (decrypt / key-agree / sign), checked against a public key: the slot certificate's, or one given (an imported key's); and the check that a certificate or request the card signed verifies against the slot's public key, before it is stored or returned | `rsa`, `p256`, `p384`, `p521`, `ed25519-dalek`, `x25519-dalek`, `zeroize` |
 | `keyroost-token2otp` | Pure-Rust Token2 OTP-on-FIDO byte/codec layer (APDU + HID framing) | RustCrypto (`sha2`/`hmac`/`aes`/`cbc`/`p256`) and `getrandom` for ECDH seed encryption and the OTP-PIN session, `zeroize` |
 | `keyroost-feitianotp` | Pure-Rust Feitian OTP applet byte layer (APDU builders and TLV parsers; [docs/PROTOCOL-feitianotp.md](docs/PROTOCOL-feitianotp.md)) | `zeroize`; in-tree `keyroost-proto` |
 | `keyroost-canokey` | Pure-Rust CanoKey vendor byte layer: the Admin applet (firmware version, hardware variant, serial, configuration, applet and device resets), the PIV algorithm-ID table and the private FIDO selector | `zeroize`; in-tree `keyroost-proto` |

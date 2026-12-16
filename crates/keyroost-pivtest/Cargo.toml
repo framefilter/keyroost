@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Host-side round-trip self-tests for a PIV slot key (decrypt / key-agree / sign)."
+description = "Host-side round-trip self-tests for a PIV slot key (decrypt / key-agree / sign), and the check of a card's signature on a certificate or request."
 
 [lints]
 workspace = true
@@ -14,7 +14,8 @@ workspace = true
 keyroost-piv = { path = "../keyroost-piv", version = "0.17.0" }
 # Public-key crypto for the *verification* side of each round trip — a
 # functional check that the card's private-key op produced something the
-# matching public key accepts. All test inputs are fixed compile-time
+# matching public key accepts — and of a card's signature on a certificate
+# or request (`verify_signature`). All test inputs are fixed compile-time
 # constants (see `data.rs`); this crate pulls in NO RNG. `rsa`/`p256` are
 # already in the workspace tree; `p384` / `ed25519-dalek` / `x25519-dalek`
 # were added for this feature (the user asked for those algorithms), and the
