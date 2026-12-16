@@ -1349,9 +1349,34 @@ impl App {
         let mut wait_help: Option<egui::Response> = None;
         let wait_help_open = self.help_open == Some(crate::CODE_WAIT_HELP);
         let touch = self.tkotp.touch;
+        // The filter only picks which rows draw: every click below names the
+        // row it was drawn for, and the codes' expiry and the due reads
+        // (above) keep reading every row.
+        let needle = crate::list_filter::Needle::new(&self.list_filters.tkotp);
+        // It matches the label as drawn, `Issuer:account`, so typing what is
+        // on screen (`bank:c`) finds the row.
+        let visible: Vec<&TkotpRow> = self
+            .tkotp
+            .rows
+            .iter()
+            .filter(|row| needle.matches(&[&row.label()]))
+            .collect();
+        let id = self.list_filters.box_id("tkotp");
+        crate::list_filter::filter_bar(
+            ui,
+            p,
+            &mut self.list_filters.tkotp,
+            id,
+            "Filter accounts\u{2026}",
+            visible.len(),
+            self.tkotp.rows.len(),
+        );
         theme::card_frame(p).show(ui, |ui| {
-            let n = self.tkotp.rows.len();
-            for (i, row) in self.tkotp.rows.iter().enumerate() {
+            if visible.is_empty() {
+                crate::list_filter::no_matches(ui, p);
+            }
+            let n = visible.len();
+            for (i, row) in visible.iter().enumerate() {
                 theme::split_row(
                     ui,
                     |ui| {
@@ -1773,6 +1798,9 @@ fn tkotp_copy_key(slot: u8, stored: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::list_filter::test_support::{
+        click_at, ctx, has, palette, settle, x_icon_beside, PAGE,
+    };
 
     /// The HOTP buttons say what keyroost asks for, with no claim about the
     /// key's counter; the touch texts name the vendor's feature plainly.
@@ -2251,5 +2279,102 @@ mod tests {
         app.read_tkotp_code(0);
         app.delete_tkotp_account(0, "x".into());
         assert_eq!(app.tkotp.error.as_deref(), Some("no key selected"));
+    }
+
+    /// The TrustKey OTP tab of a key listing `rows`, unlocked and read, with
+    /// no key selected: a due code read stops at "no key selected" and
+    /// starts no job.
+    fn tkotp_app(rows: Vec<TkotpRow>) -> App {
+        let mut app = App {
+            tkotp_tried: true,
+            cap_tab: crate::ui::device::CapTab::Tkotp,
+            ..Default::default()
+        };
+        app.tkotp.pin = Some(Zeroizing::new("1234".into()));
+        app.tkotp.loaded = true;
+        app.tkotp.rows = rows;
+        app
+    }
+
+    fn tkotp(app: &mut App) -> impl FnMut(&mut egui::Ui) + '_ {
+        let p = palette();
+        move |ui| {
+            egui::CentralPanel::default().show(ui, |ui| app.cap_tkotp(ui, &p));
+        }
+    }
+
+    /// A delete clicked on a filtered list asks about the account it was
+    /// drawn beside, slot and stored name, not the list's first.
+    #[test]
+    fn delete_on_a_filtered_trustkey_list_asks_for_that_account() {
+        let names = [
+            "GitHub:alice",
+            "Example:bob",
+            "Mail:dan",
+            "Shop:erin",
+            "Cloud:frank",
+            "Chat:gina",
+            "Bank:carol",
+            "News:hank",
+            "Forum:ivan",
+            "Games:judy",
+        ];
+        let rows = names
+            .iter()
+            .zip(0u8..)
+            .map(|(n, slot)| row(slot, n, OtpKind::Totp))
+            .collect();
+        let ctx = ctx();
+        let mut app = tkotp_app(rows);
+        // What the row shows, `Issuer:account`, finds it.
+        app.list_filters.tkotp = "bank:c".into();
+        let (texts, _) = settle(&ctx, PAGE, tkotp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(has(&texts, "Bank:carol"), "{texts:?}");
+        app.list_filters.tkotp = "carol".into();
+        let (texts, shapes) = settle(&ctx, PAGE, tkotp(&mut app));
+        assert!(has(&texts, "1 of 10"), "{texts:?}");
+        assert!(!has(&texts, "GitHub:alice"), "{texts:?}");
+        let x = x_icon_beside(&texts, &shapes, "Bank:carol");
+        click_at(&ctx, PAGE, x, tkotp(&mut app));
+        assert_eq!(app.tkotp.confirm_delete, Some((6, "Bank:carol".into())));
+        assert!(!app.busy());
+    }
+
+    /// The filter only picks which rows draw: a hidden TOTP row whose
+    /// window ended is still due for a read and its code still goes, and a
+    /// live hidden code is there, counting down, when the filter clears.
+    #[test]
+    fn hidden_trustkey_rows_stay_due_and_expire() {
+        let now = unix_now();
+        let ctx = ctx();
+        let mut ended = row(1, "Mail:dan", OtpKind::Totp);
+        ended.code = Some("999999".into());
+        ended.window = Some(CodeWindow::for_time(0, 30));
+        let mut live = row(2, "Bank:carol", OtpKind::Totp);
+        live.code = Some("424242".into());
+        // Read ahead two windows: its window begins at least 31 s from now,
+        // so it is drawn, waiting, however the test is timed.
+        live.window = Some(CodeWindow::for_time(now + 60, 30));
+        let mut app = tkotp_app(vec![row(0, "GitHub:alice", OtpKind::Hotp), ended, live]);
+        app.list_filters.tkotp = "zzz".into();
+        assert_eq!(app.tkotp_codes_due(now), vec![1], "hidden, and still due");
+
+        let (texts, _) = settle(&ctx, PAGE, tkotp(&mut app));
+        assert!(has(&texts, crate::list_filter::NO_MATCHES), "{texts:?}");
+        assert!(!has(&texts, "424242"), "{texts:?}");
+        assert_eq!(app.tkotp.rows[1].code, None, "hidden, and still expired");
+        assert_eq!(app.tkotp.rows[2].code.as_deref(), Some("424242"));
+        assert!(!app.busy());
+
+        app.list_filters.tkotp.clear();
+        let (texts, _) = settle(&ctx, PAGE, tkotp(&mut app));
+        assert!(has(&texts, "424242"), "{texts:?}");
+        assert!(
+            texts.iter().any(|(t, _)| t.starts_with("wait ")),
+            "{texts:?}"
+        );
+        assert!(!has(&texts, "999999"), "{texts:?}");
+        assert!(!app.busy());
     }
 }

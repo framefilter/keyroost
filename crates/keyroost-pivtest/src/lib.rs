@@ -8,8 +8,8 @@
 //! with that slot and the matching public key accepts the result.
 //!
 //! This is a **functional** check, not a known-answer test and not a security
-//! operation: every input is a compile-time constant (see the private `data` module), so
-//! there is no RNG anywhere in this crate.
+//! operation: every input of a self-test is a compile-time constant (see the
+//! private `data` module). There is no RNG anywhere in this crate.
 //!
 //! Supported per operation:
 //!
@@ -18,6 +18,13 @@
 //! | [`SelfTest::Decrypt`]  | ✔ |   |   |   |   |   |
 //! | [`SelfTest::KeyAgree`] |   | ✔ | ✔ | ✔ |   | ✔ |
 //! | [`SelfTest::Sign`]     | ✔ | ✔ | ✔ | ✔ | ✔ |   |
+//!
+//! The same verifiers also serve one check outside the self-test, on inputs
+//! the caller supplies: [`verify_signature`] takes a block the host prepared
+//! itself (for a certificate or a certificate request), the signature the
+//! card returned for it, and the slot's public key, and says whether the
+//! signature is one of that block. `keyroost-transport` runs it before it
+//! stores or returns anything the card signed.
 
 #![forbid(unsafe_code)]
 
@@ -169,8 +176,8 @@ impl Challenge {
                 curve,
                 point,
                 digest_len,
-            } => verify_ecdsa(*curve, point, *digest_len, card_reply),
-            Verifier::Ed25519Sig { pubkey } => verify_ed25519(pubkey, card_reply),
+            } => verify_ecdsa(*curve, point, &TEST_INPUT[..*digest_len], card_reply),
+            Verifier::Ed25519Sig { pubkey } => verify_ed25519(pubkey, &TEST_INPUT, card_reply),
         }
     }
 }
@@ -424,13 +431,10 @@ fn verify_rsa_sig(modulus: &[u8], exponent: &[u8], sig: &[u8]) -> Result<(), Tes
         .map_err(|_| TestError::Mismatch(SelfTest::Sign))
 }
 
-fn verify_ecdsa(
-    curve: EcCurve,
-    point: &[u8],
-    digest_len: usize,
-    sig: &[u8],
-) -> Result<(), TestError> {
-    let digest = &TEST_INPUT[..digest_len];
+/// A DER ECDSA signature over `digest`, taken as the prehash: the self-test
+/// passes its slice of [`TEST_INPUT`], [`verify_signature`] the digest the
+/// card was sent.
+fn verify_ecdsa(curve: EcCurve, point: &[u8], digest: &[u8], sig: &[u8]) -> Result<(), TestError> {
     match curve {
         EcCurve::P256 => {
             use p256::ecdsa::signature::hazmat::PrehashVerifier;
@@ -462,13 +466,102 @@ fn verify_ecdsa(
     }
 }
 
-fn verify_ed25519(pubkey: &[u8; 32], sig: &[u8]) -> Result<(), TestError> {
+/// An Ed25519 signature over `message`, unhashed: the self-test passes
+/// [`TEST_INPUT`], [`verify_signature`] the message the card was sent.
+fn verify_ed25519(pubkey: &[u8; 32], message: &[u8], sig: &[u8]) -> Result<(), TestError> {
     let vk = ed25519_dalek::VerifyingKey::from_bytes(pubkey)
         .map_err(|_| TestError::BadPublicKey("invalid Ed25519 public key"))?;
     let s = ed25519_dalek::Signature::from_slice(sig)
         .map_err(|_| TestError::CardReply("Ed25519 signature must be 64 bytes"))?;
-    vk.verify_strict(&TEST_INPUT, &s)
+    vk.verify_strict(message, &s)
         .map_err(|_| TestError::Mismatch(SelfTest::Sign))
+}
+
+// --- A card's signature over a block the host prepared ----------------
+
+/// Check the signature a card returned for a block the host prepared itself,
+/// such as the one for a certificate or a certificate request, against the
+/// slot's public key. `prepared` is exactly what went to the card's GENERAL
+/// AUTHENTICATE: the full PKCS#1 v1.5 block for RSA, the digest for ECDSA,
+/// the message itself for Ed25519. `Ok(())` means `signature` is a signature
+/// of that block by the private key of `pubkey`.
+///
+/// The checks are as strict as the ones the [`SelfTest::Sign`] self-test
+/// applies to its own fixed input (for ECDSA and Ed25519 they are the same
+/// code): for RSA the signature must be as long as the modulus and below it,
+/// and the public-key operation on it must give `prepared` back byte for
+/// byte; ECDSA wants a DER signature; Ed25519 wants 64 bytes and verifies
+/// strictly.
+///
+/// # Errors
+/// [`TestError::Mismatch`] (always with [`SelfTest::Sign`]) when the signature
+/// is well-formed but is not one of `prepared` under `pubkey`;
+/// [`TestError::CardReply`] when it is not a signature of the right form;
+/// [`TestError::BadPublicKey`] when `pubkey` is the wrong type or malformed,
+/// and [`TestError::Unsupported`] for a key type that does not sign: in both
+/// of those the check could not be run, which says nothing about the
+/// signature. The messages of [`TestError`] speak of the self-test, so a
+/// caller words its own.
+///
+/// Two edges fall on the other side of that line than their wording
+/// suggests, both still an error: an ECDSA signature whose `r` or `s` is
+/// zero or not below the curve's order is reported with the DER ones
+/// ([`TestError::CardReply`], "not valid DER"), and an Ed25519 public key
+/// that decodes but is of small order is a [`TestError::Mismatch`], not a
+/// [`TestError::BadPublicKey`].
+pub fn verify_signature(
+    alg: KeyAlg,
+    pubkey: &PublicKey,
+    prepared: &[u8],
+    signature: &[u8],
+) -> Result<(), TestError> {
+    match alg {
+        KeyAlg::Rsa1024 | KeyAlg::Rsa2048 | KeyAlg::Rsa3072 | KeyAlg::Rsa4096 => {
+            let (modulus, exponent) = rsa_parts(pubkey)?;
+            verify_rsa_block(modulus, exponent, prepared, signature)
+        }
+        KeyAlg::EccP256 => verify_ecdsa(EcCurve::P256, ecc_point(pubkey)?, prepared, signature),
+        KeyAlg::EccP384 => verify_ecdsa(EcCurve::P384, ecc_point(pubkey)?, prepared, signature),
+        KeyAlg::EccP521 => verify_ecdsa(EcCurve::P521, ecc_point(pubkey)?, prepared, signature),
+        KeyAlg::Ed25519 => {
+            let pk: [u8; 32] = ecc_point(pubkey)?
+                .try_into()
+                .map_err(|_| TestError::BadPublicKey("Ed25519 public key must be 32 bytes"))?;
+            verify_ed25519(&pk, prepared, signature)
+        }
+        KeyAlg::X25519 => Err(TestError::Unsupported(SelfTest::Sign, alg)),
+    }
+}
+
+/// RSA: `sig` is the private-key operation on `block`, and nothing else. The
+/// card is expected to do raw RSA on the whole block it is sent, so the
+/// public-key operation on its answer must return that block; the block's
+/// padding and digest are the caller's and are not looked at here. Length
+/// and range are checked first (RFC 8017 §8.2.2 steps 1 and 2), as a
+/// certificate's verifier would.
+fn verify_rsa_block(
+    modulus: &[u8],
+    exponent: &[u8],
+    block: &[u8],
+    sig: &[u8],
+) -> Result<(), TestError> {
+    use rsa::traits::PublicKeyParts;
+    let key = rsa_public_key(modulus, exponent)?;
+    let k = key.size();
+    if sig.len() != k {
+        return Err(TestError::CardReply(
+            "RSA signature is not as long as the modulus",
+        ));
+    }
+    let n: &rsa::BoxedUint = key.n().as_ref();
+    if rsa::BoxedUint::from_be_slice_vartime(sig).cmp_vartime(n) != core::cmp::Ordering::Less {
+        return Err(TestError::CardReply(
+            "RSA signature is not below the modulus",
+        ));
+    }
+    (rsa_public_op_with(&key, sig, k) == block)
+        .then_some(())
+        .ok_or(TestError::Mismatch(SelfTest::Sign))
 }
 
 // --- shared helpers ---------------------------------------------------
@@ -512,19 +605,24 @@ fn rsa_public_op(
     m: &[u8],
     k: usize,
 ) -> Result<Vec<u8>, TestError> {
-    use rsa::traits::PublicKeyParts;
     let key = rsa_public_key(modulus, exponent)?;
+    Ok(rsa_public_op_with(&key, m, k))
+}
+
+/// [`rsa_public_op`] for a key already checked by [`rsa_public_key`].
+fn rsa_public_op_with(key: &rsa::PublicKey, m: &[u8], k: usize) -> Vec<u8> {
+    use rsa::traits::PublicKeyParts;
     // Reduce first: Montgomery form wants a base below the modulus, at its width.
     let base = rsa::BoxedUint::from_be_slice_vartime(m).rem(key.n());
     let c = base.pow_mod(key.e(), key.n_params().modulus());
     let be = c.to_be_bytes_trimmed_vartime().into_vec();
-    Ok(if be.len() >= k {
+    if be.len() >= k {
         be
     } else {
         let mut out = vec![0u8; k - be.len()];
         out.extend_from_slice(&be);
         out
-    })
+    }
 }
 
 // --- full run: every applicable operation -----------------------------

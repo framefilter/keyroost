@@ -809,6 +809,34 @@ fn cert_import_error(
     }
 }
 
+/// After `--generate-key`: the sentence added to the error when the card's
+/// signature was then refused. The slot's key was replaced before the
+/// signature was asked for, and the library's text speaks only of the
+/// certificate or the request, so the error also says the new key is there.
+/// `None` without `--generate-key`: the slot's key is then the one it was.
+fn new_key_note(generated: bool, slot: CliPivSlot) -> Option<String> {
+    generated.then(|| format!("The new key is in slot {}.", slot_name(slot)))
+}
+
+/// The error of `piv cert request` / `piv cert generate`'s signing step for
+/// the user: a card signature that keyroost refused gets [`new_key_note`];
+/// `otherwise` words every other error.
+fn cert_sign_error(
+    e: keyroost_transport::TransportError,
+    generated: bool,
+    slot: CliPivSlot,
+    otherwise: impl FnOnce(keyroost_transport::TransportError) -> Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    let refused = matches!(
+        e,
+        keyroost_transport::TransportError::PivSignatureNotVerified { .. }
+    );
+    match new_key_note(generated, slot).filter(|_| refused) {
+        Some(note) => format!("{e} {note}").into(),
+        None => otherwise(e),
+    }
+}
+
 /// Print the success line of a certificate import plus, when the automatic
 /// choice compressed it, why.
 fn print_cert_stored(line: &str, stored: &keyroost_transport::CertImport) {
@@ -13109,7 +13137,9 @@ fn run_piv(cmd: &PivCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> 
                         slot.to_slot(),
                         s.slot_key(slot.to_slot()).ok().map(|(a, _)| a),
                     )?;
-                    let pem = s.generate_csr(slot.to_slot(), subject, pin.as_bytes(), ku)?;
+                    let pem = s
+                        .generate_csr(slot.to_slot(), subject, pin.as_bytes(), ku)
+                        .map_err(|e| cert_sign_error(e, keygen.generate_key, *slot, Into::into))?;
                     match out {
                         Some(path) => {
                             // Only `--generate-key` changed the card; the
@@ -13250,7 +13280,11 @@ fn run_piv(cmd: &PivCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>> 
                             choice,
                             ku,
                         )
-                        .map_err(|e| cert_import_error(e, choice))?;
+                        .map_err(|e| {
+                            cert_sign_error(e, keygen.generate_key, *slot, |e| {
+                                cert_import_error(e, choice)
+                            })
+                        })?;
                     print_cert_stored(
                         &format!(
                             "Self-signed certificate ({} bytes, {}) created and stored in {}",
@@ -29966,6 +30000,40 @@ mod cli_tests {
         let msg = cert_import_error(TransportError::PivCardFull { slot }, CertCompression::Never)
             .to_string();
         assert!(!msg.contains("--no-compress"), "{msg}");
+    }
+
+    #[test]
+    fn a_refused_signature_after_generate_key_says_the_new_key_is_there() {
+        use keyroost_transport::{CertCompression, TransportError};
+        assert_eq!(
+            new_key_note(true, CliPivSlot::Sign).as_deref(),
+            Some("The new key is in slot 9c.")
+        );
+        // Without --generate-key the slot's key is the one it was.
+        assert_eq!(new_key_note(false, CliPivSlot::Sign), None);
+
+        // Every other error is worded as before, also after --generate-key.
+        let slot = keyroost_piv::Slot::Signature;
+        let full = || TransportError::PivCardFull { slot };
+        for generated in [false, true] {
+            assert_eq!(
+                cert_sign_error(full(), generated, CliPivSlot::Sign, Into::into).to_string(),
+                full().to_string()
+            );
+        }
+        let too_large = || TransportError::PivCertTooLarge {
+            slot,
+            len: 6164,
+            compressed_len: None,
+        };
+        let never = CertCompression::Never;
+        assert_eq!(
+            cert_sign_error(too_large(), true, CliPivSlot::Sign, |e| {
+                cert_import_error(e, never)
+            })
+            .to_string(),
+            cert_import_error(too_large(), never).to_string()
+        );
     }
 
     #[test]
