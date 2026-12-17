@@ -8,14 +8,18 @@
   and only to a key identified as a B210H by both its USB IDs and its
   AAGUID. `list` and `list --json` (`key_serial`) also show the key's own
   serial, and the compatibility report gains a TrustKey OTP block.
-  Thanks to @Ephemera42 for the USB captures. ([#326])
+  Requests are signed over the subcommand and its parameters, as the key
+  accepted. Tested on a B210H by @Ephemera42, who also supplied the USB
+  captures: adding, importing, listing, TOTP and HOTP codes, HOTP-on-touch
+  and deleting, in the CLI and the app. ([#326], [#332])
 - Library API (`keyroost-ctap`): new `trustkey` module (B210H request
   builders and answer parsers). The `--debug` CTAP trace now hides the
   payload of vendor commands `0xBE` and `0xBF` on every device. ([#326])
 - Library API (`keyroost-transport`): new `TrustKeySession`,
-  `TrustKeyError`, `TrustKeyListing`, `identity::trustkey_serial`,
+  `TrustKeyError`, `TrustKeyListing`, `ProbeReport`, `ProbeStep`,
+  `ProbeOutcome`, `CalculateSkip`, `identity::trustkey_serial`,
   `import::read_trustkey_existing` and `import::TrustKeyImportStore`.
-  ([#326])
+  ([#326], [#332])
 - Library API (`keyroost-resolve`): new `Caps::TRUSTKEY_OTP`,
   `report::TrustKeyOtpFacts` and `KeyFacts::trustkey_otp`. Breaking: new
   variant `Need::TrustKeyOtp`, new public fields `Device::key_serial` and
