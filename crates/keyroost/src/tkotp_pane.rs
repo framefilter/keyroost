@@ -78,14 +78,15 @@ fn pin_itself_refused(e: &TrustKeyError) -> bool {
 }
 
 /// Said after the error when the key refuses keyroost's signed request:
-/// the CLI's request for `--debug` output, naming the command to run.
-const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is not confirmed on \
-                                  a key yet; please run `keyroostctl --debug trustkey list` and \
-                                  share its output.";
+/// the CLI's request for `trustkey probe` output, naming the command to run.
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests was confirmed on \
+                                  one B210H; please repeat the step with `keyroostctl --debug \
+                                  trustkey …`, then run `keyroostctl --debug trustkey probe`, \
+                                  and share both outputs.";
 
 /// A TrustKey error in the app's words: as the session says it, except
 /// where it names a CLI command the app has a tab for, and a refused
-/// signature, which is followed by the request for `--debug` output.
+/// signature, which is followed by the request for `trustkey probe` output.
 pub(crate) fn error_text(e: &TrustKeyError) -> String {
     match e {
         TrustKeyError::NoPin => {
@@ -2210,10 +2211,10 @@ mod tests {
         );
     }
 
-    /// A refused signature asks for the CLI's `--debug` output, as the CLI
-    /// does, naming the command to run.
+    /// A refused signature asks for the CLI's `trustkey probe` output, as
+    /// the CLI does, naming the command to run.
     #[test]
-    fn auth_rejected_asks_for_the_debug_output() {
+    fn auth_rejected_asks_for_the_probe_output() {
         let text = error_text(&TrustKeyError::AuthRejected);
         assert_eq!(
             text,
@@ -2221,7 +2222,7 @@ mod tests {
         );
         assert!(text.contains("CTAP2_ERR_PIN_AUTH_INVALID"), "{text}");
         assert!(
-            text.contains("run `keyroostctl --debug trustkey list` and share its output"),
+            text.contains("run `keyroostctl --debug trustkey probe`, and share both outputs"),
             "{text}"
         );
     }

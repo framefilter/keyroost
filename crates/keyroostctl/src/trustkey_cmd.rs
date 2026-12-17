@@ -18,7 +18,8 @@ use keyroost_import::plan::{
 };
 use keyroost_resolve::{Caps, Device, Need};
 use keyroost_transport::{
-    ProbeOutcome, ProbeStep, TrustKeyError, TrustKeyListing, TrustKeySession,
+    CalculateSkip, ProbeOutcome, ProbeReport, ProbeStep, TrustKeyError, TrustKeyListing,
+    TrustKeySession,
 };
 use zeroize::Zeroizing;
 
@@ -34,7 +35,7 @@ use crate::{
 const PIN_HELP: &str = "The key's FIDO2 PIN: env:NAME reads that environment variable, stdin reads one line (hidden when typed at a terminal; second line after --seed or --file-password on stdin). With neither, a terminal asks";
 
 /// Said after the error when the key refuses keyroost's signed request.
-const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is not confirmed on a key yet; please share the output of the same command run with --debug.";
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests was confirmed on one B210H; please repeat the step with `keyroostctl --debug trustkey …`, then run `keyroostctl --debug trustkey probe`, and share both outputs.";
 
 /// `keyroostctl trustkey` subcommands.
 #[derive(Subcommand)]
@@ -167,10 +168,12 @@ pub(crate) enum TrustKeyCmd {
         cmd: TrustKeyButtonCmd,
     },
     /// Find the signature input the key accepts: a credential management
-    /// control, then a read-only account list signed each candidate way.
+    /// control, then a read-only account list and a code calculation for
+    /// the first TOTP account, each signed each candidate way.
     ///
     /// Each step gets a fresh PIN token. Prints accepted or refused per
-    /// step, never the key's answers. Nothing is written.
+    /// step, never the key's answers (no account name, no code). Nothing
+    /// is written.
     #[command(hide = true)]
     Probe {
         #[arg(long, value_name = "SOURCE", value_parser = crate::secrets::parse_source, allow_hyphen_values = true, help = PIN_HELP)]
@@ -232,7 +235,7 @@ pub(crate) fn trustkey_secret_pair(cmd: &TrustKeyCmd) -> Option<SecretPair<'_>> 
 
 /// `keyroostctl trustkey`. `path` is the group's `--path`. When the key
 /// refuses keyroost's signed request, the error is followed by the line
-/// asking for the `--debug` output ([`hint_for`]).
+/// asking for the `trustkey probe` output ([`hint_for`]).
 pub(crate) fn run_trustkey(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
     run(path, cmd).map_err(with_hint)
 }
@@ -245,15 +248,16 @@ fn with_hint(e: Box<dyn Error>) -> Box<dyn Error> {
     }
 }
 
-/// `e`, followed on its own line by the request for `--debug` output: for
-/// an error that comes from a refused signature but no longer carries its
-/// type (an import's stop line).
+/// `e`, followed on its own line by the request for `trustkey probe`
+/// output: for an error that comes from a refused signature but no longer
+/// carries its type (an import's stop line).
 pub(crate) fn followed_by_auth_hint(e: Box<dyn Error>) -> Box<dyn Error> {
     format!("{e}\n{AUTH_REJECTED_HINT}").into()
 }
 
 /// The line said after a TrustKey error, when there is one: only a refused
-/// signature, whose input is not confirmed on a key yet.
+/// signature, which asks for the failing step's `--debug` trace and the
+/// probe's output.
 fn hint_for(e: &TrustKeyError) -> Option<&'static str> {
     matches!(e, TrustKeyError::AuthRejected).then_some(AUTH_REJECTED_HINT)
 }
@@ -490,14 +494,17 @@ fn run(path: Option<&Path>, cmd: &TrustKeyCmd) -> Result<(), Box<dyn Error>> {
         TrustKeyCmd::Probe { pin } => {
             let (dev, pin) = select_with_pin(path, pin.as_ref())?;
             let mut session = open_on(&dev)?;
-            let accepted = session.probe_auth_forms(&pin, |step| outln!("{}", probe_line(step)))?;
-            outln!("{}", probe_summary(&accepted));
+            let report = session.probe_auth_forms(&pin, crate::now_secs(), |step| {
+                outln!("{}", probe_line(step))
+            })?;
+            outln!("{}", probe_summary(&report));
         }
     }
     Ok(())
 }
 
-/// One `trustkey probe` line: the step and what the key answered.
+/// One `trustkey probe` line: the step and what the key answered. Never
+/// an account name or a code: the steps carry neither.
 fn probe_line(step: ProbeStep) -> String {
     let status = |s: u8| {
         keyroost_ctap::cmd::ctap_status_name(s)
@@ -512,24 +519,46 @@ fn probe_line(step: ProbeStep) -> String {
             status(s)
         ),
     };
+    let form = |f: tk::AuthMessageForm| format!("form {} ({})", f.letter(), f.describe());
     match step {
         ProbeStep::Control(o) => format!(
             "control (credential management, standard signature): {}",
             outcome(o)
         ),
-        ProbeStep::Candidate(form, o) => {
-            format!("{}. {}: {}", form.letter(), form.describe(), outcome(o))
-        }
+        ProbeStep::List(f, o) => format!("list-begin, {}: {}", form(f), outcome(o)),
+        ProbeStep::Calculate(f, o) => format!("calculate, {}: {}", form(f), outcome(o)),
+        ProbeStep::CalculateSkipped(why) => format!(
+            "calculate: not tried, {}",
+            match why {
+                CalculateSkip::NoListForm => "since no list-begin form was accepted",
+                CalculateSkip::NoAccount => "since the key holds no account",
+                CalculateSkip::NoTotpAccount => {
+                    "since the key holds no TOTP account (a calculate may move an HOTP \
+                     counter); add a TOTP account and run this again"
+                }
+            }
+        ),
     }
 }
 
-/// `trustkey probe`'s last line: the accepted forms by letter.
-fn probe_summary(accepted: &[tk::AuthMessageForm]) -> String {
-    if accepted.is_empty() {
-        return "none accepted".to_owned();
-    }
-    let letters: Vec<String> = accepted.iter().map(|f| f.letter().to_string()).collect();
-    format!("accepted: {}", letters.join(", "))
+/// `trustkey probe`'s last line: the forms accepted for list-begin and for
+/// calculate, by letter.
+fn probe_summary(report: &ProbeReport) -> String {
+    let letters = |forms: &[tk::AuthMessageForm]| {
+        if forms.is_empty() {
+            return "none".to_owned();
+        }
+        let letters: Vec<String> = forms.iter().map(|f| f.letter().to_string()).collect();
+        letters.join(", ")
+    };
+    let calculate = match &report.calculate {
+        Some(forms) => letters(forms),
+        None => "not tried".to_owned(),
+    };
+    format!(
+        "accepted: list-begin {}; calculate {calculate}",
+        letters(&report.list)
+    )
 }
 
 /// The B210H the command is for: `--path`, `-d`, or the one plugged in. A
@@ -1054,9 +1083,12 @@ mod tests {
     }
 
     #[test]
-    fn auth_rejected_adds_the_debug_hint() {
+    fn auth_rejected_asks_for_the_probe() {
         let hint = hint_for(&TrustKeyError::AuthRejected).expect("a hint");
-        assert!(hint.contains("--debug"), "{hint}");
+        assert!(
+            hint.contains("keyroostctl --debug trustkey probe"),
+            "{hint}"
+        );
         assert_eq!(hint_for(&TrustKeyError::NoPin), None);
         assert_eq!(hint_for(&TrustKeyError::Locked), None);
         // The hint follows the error on its own line.
@@ -1080,41 +1112,80 @@ mod tests {
              (CTAP2_ERR_PIN_AUTH_INVALID)"
         );
         assert_eq!(
-            probe_line(ProbeStep::Candidate(
-                F::SubParams,
-                ProbeOutcome::Refused(0x33)
-            )),
-            "a. subcommand, then the params' CBOR (keyroost's today): refused \
-             (CTAP2_ERR_PIN_AUTH_INVALID)"
-        );
-        assert_eq!(
-            probe_line(ProbeStep::Candidate(F::RequestMap, ProbeOutcome::Accepted)),
-            "f. the request's CBOR map without key 4, as sent: accepted"
-        );
-        assert_eq!(
-            probe_line(ProbeStep::Candidate(
-                F::SubOnly,
-                ProbeOutcome::Stopped(0x34)
-            )),
-            "b. subcommand only: answered CTAP2_ERR_PIN_AUTH_BLOCKED (0x34), not a signature \
-             refusal; stopped here"
-        );
-        assert_eq!(
             probe_line(ProbeStep::Control(ProbeOutcome::Refused(0x7F))),
             "control (credential management, standard signature): refused (status 0x7F)"
         );
         assert_eq!(
-            probe_line(ProbeStep::Candidate(
-                F::CommandRequestMap,
-                ProbeOutcome::Refused(0x33)
-            )),
-            "h. 0xBF, then the request's CBOR map without key 4, as sent: refused \
+            probe_line(ProbeStep::List(F::SubOnly, ProbeOutcome::Accepted)),
+            "list-begin, form b (subcommand only): accepted"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::List(F::SubParams, ProbeOutcome::Refused(0x33))),
+            "list-begin, form a (subcommand, then the params' CBOR): refused \
              (CTAP2_ERR_PIN_AUTH_INVALID)"
         );
-        assert_eq!(probe_summary(&[]), "none accepted");
         assert_eq!(
-            probe_summary(&[F::SubOnly, F::RequestMap]),
-            "accepted: b, f"
+            probe_line(ProbeStep::Calculate(F::SubOnly, ProbeOutcome::Accepted)),
+            "calculate, form b (subcommand only): accepted"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Calculate(
+                F::SubParams,
+                ProbeOutcome::Refused(0x33)
+            )),
+            "calculate, form a (subcommand, then the params' CBOR): refused \
+             (CTAP2_ERR_PIN_AUTH_INVALID)"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::Calculate(
+                F::SubOnly,
+                ProbeOutcome::Stopped(0x34)
+            )),
+            "calculate, form b (subcommand only): answered CTAP2_ERR_PIN_AUTH_BLOCKED (0x34), \
+             not a signature refusal; stopped here"
+        );
+    }
+
+    #[test]
+    fn probe_says_why_no_calculate_was_tried() {
+        assert_eq!(
+            probe_line(ProbeStep::CalculateSkipped(CalculateSkip::NoAccount)),
+            "calculate: not tried, since the key holds no account"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::CalculateSkipped(CalculateSkip::NoListForm)),
+            "calculate: not tried, since no list-begin form was accepted"
+        );
+        assert_eq!(
+            probe_line(ProbeStep::CalculateSkipped(CalculateSkip::NoTotpAccount)),
+            "calculate: not tried, since the key holds no TOTP account (a calculate may move \
+             an HOTP counter); add a TOTP account and run this again"
+        );
+    }
+
+    #[test]
+    fn probe_summary_names_the_forms_for_list_and_calculate() {
+        use tk::AuthMessageForm as F;
+        let report = |list: Vec<F>, calculate| ProbeReport { list, calculate };
+        assert_eq!(
+            probe_summary(&report(vec![F::SubOnly], Some(vec![F::SubOnly]))),
+            "accepted: list-begin b; calculate b"
+        );
+        assert_eq!(
+            probe_summary(&report(vec![F::SubOnly], Some(vec![F::SubParams]))),
+            "accepted: list-begin b; calculate a"
+        );
+        assert_eq!(
+            probe_summary(&report(vec![F::SubOnly], Some(vec![]))),
+            "accepted: list-begin b; calculate none"
+        );
+        assert_eq!(
+            probe_summary(&report(vec![], None)),
+            "accepted: list-begin none; calculate not tried"
+        );
+        assert_eq!(
+            probe_summary(&report(vec![F::SubOnly, F::SubParams], None)),
+            "accepted: list-begin b, a; calculate not tried"
         );
     }
 

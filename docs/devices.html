@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Supported devices — keyroost</title>
-<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta name="description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, Identiv uTrust, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="keyroost">
 <meta property="og:title" content="Supported devices — keyroost">
-<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
+<meta property="og:description" content="Every hardware security key and token keyroost supports — Token2 Molto2 and PIN+, YubiKey, SoloKeys, Nitrokey, Swissbit, Feitian, TrustKey, CanoKey, Identiv uTrust, and any standards-compliant FIDO2 key — with what has actually been verified on each.">
 <meta property="og:url" content="https://framefilter.github.io/keyroost/devices.html">
 <meta property="og:image" content="https://framefilter.github.io/keyroost/assets/og-cover.png">
 <meta property="og:image:width" content="1200">
@@ -140,8 +140,9 @@
         <td>FIDO2, TrustKey OTP (incl. import, HOTP-on-touch)</td>
         <td>The key's own OTP accounts, reached over its FIDO interface with the key's
           FIDO2 PIN (on Windows, as administrator). Built from captures of TrustKey
-          Manager supplied with #314; a test on the reporter's key is pending, and until
-          then how keyroost signs its requests to the key is unconfirmed. Accounts are
+          Manager supplied with #314 and tested on the reporter's key: listing,
+          codes, adding, importing, deleting and setting HOTP-on-touch were
+          accepted there. Accounts are
           SHA-1, 6 to 8 digits, 30 seconds, as TrustKey Manager offers. See
           <a href="otp.html#trustkey">On-device OTP</a>.</td></tr>
       <tr><td><strong>CanoKey</strong> (Canary)</td>
@@ -157,6 +158,17 @@
           account that starts at counter 0 starts at 1 on a CanoKey
           (<a href="oath.html#import">OATH</a>), and its factory reset is CanoKey's
           own (<a href="reset.html#canokey">resetting</a>).</td></tr>
+      <tr><td><strong>Identiv / Hirsch uTrust FIDO2</strong></td>
+        <td>FIDO2, PIV</td>
+        <td>keyroost reads the key's serial and printed firmware. PIV verified by
+          Snrat on a uTrust FIDO2 NFC with firmware 3.33: the slot self-test in
+          9A, 9C, 9D and 9E, and a certificate and a request signed in 9D. On a
+          uTrust FIDO2 NFC with firmware 3.30, the PIV application signs a SHA-1
+          hash it computes itself instead of the data it is sent, so the slot
+          self-test fails and keyroost doesn't store a certificate or return a
+          request signed there; Identiv's uTrust Key Manager doesn't offer PIV on
+          that key either (measured by bcorob on two of their keys with Snrat's
+          scripts, and analyzed by Snrat, #194).</td></tr>
     </table>
     </div>
   </section>

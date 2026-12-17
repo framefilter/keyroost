@@ -252,9 +252,8 @@ keyroostctl trustkey button clear                          # asks first</code></
       as it does for FIDO2, so run <code>trustkey</code> from an administrator terminal and
       the app as administrator. The key is listed with <code>TRUSTKEY-OTP?</code> until
       keyroost has read its serial. keyroost's support was built from captures of
-      TrustKey Manager and hasn't been run on a B210H yet; until it has, how keyroost
-      signs its requests to the key is unconfirmed, and <code>--debug</code> shows the
-      key's answer to each one. The commands are described in
+      TrustKey Manager and tested on the reporter's B210H: listing, codes, adding,
+      importing, deleting and setting HOTP-on-touch were accepted there. <code>--debug</code> shows the key's answer to each request. The commands are described in
       <a href="https://github.com/framefilter/keyroost/blob/main/docs/PROTOCOL-trustkey.md">PROTOCOL-trustkey.md</a>.</p>
   </section>
 
