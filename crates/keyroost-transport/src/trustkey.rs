@@ -740,10 +740,10 @@ mod tests {
         assert_eq!(sent[2][10..], token().authenticate(&[0x02])[..]);
     }
 
-    /// Non-empty params are signed with the unconfirmed
-    /// [`tk::NON_EMPTY_PARAMS_FORM`] (the subcommand alone today).
+    /// Non-empty params are signed over the subcommand, then the params'
+    /// CBOR, as a B210H accepted for calculate.
     #[test]
-    fn non_empty_params_are_signed_with_the_non_empty_form() {
+    fn non_empty_params_are_signed_over_the_subcommand_and_params() {
         let (r, sent) = unlocked(&[STATUS_OK, CALC_HOTP_R], |s| {
             s.delete(0)?;
             s.calculate_at(1, 1_796_713_916, 6)
@@ -751,7 +751,7 @@ mod tests {
         r.expect("deleted and calculated");
         let mac = |sub, params: Value| {
             token().authenticate(&tk::auth_message_candidate(
-                tk::NON_EMPTY_PARAMS_FORM,
+                tk::AuthMessageForm::SubParams,
                 sub,
                 Some(&params),
             ))

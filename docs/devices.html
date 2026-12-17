@@ -140,8 +140,9 @@
         <td>FIDO2, TrustKey OTP (incl. import, HOTP-on-touch)</td>
         <td>The key's own OTP accounts, reached over its FIDO interface with the key's
           FIDO2 PIN (on Windows, as administrator). Built from captures of TrustKey
-          Manager supplied with #314; a test on the reporter's key is pending, and until
-          then how keyroost signs its requests to the key is unconfirmed. Accounts are
+          Manager supplied with #314 and tested on the reporter's key: listing and
+          codes work there; adding, deleting and touch assignments are not yet
+          confirmed on it. Accounts are
           SHA-1, 6 to 8 digits, 30 seconds, as TrustKey Manager offers. See
           <a href="otp.html#trustkey">On-device OTP</a>.</td></tr>
       <tr><td><strong>CanoKey</strong> (Canary)</td>

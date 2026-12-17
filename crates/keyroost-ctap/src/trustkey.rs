@@ -14,9 +14,9 @@
 //! Only what the captures show is built here: subcommands 1, 2, 3, 4, 6, 7
 //! and 8; SHA-1, 6 to 8 digits and a 30-second period on add; Configure
 //! Touch's key 12 always -1. The input to the pinUvAuthParam is chosen in
-//! one place, [`auth_message`]: the subcommand alone, seen accepted on a
-//! B210H for a request with empty params; for non-empty params the same
-//! form is unconfirmed ([`NON_EMPTY_PARAMS_FORM`]).
+//! one place, [`auth_message`]: the subcommand, then the params' CBOR, with
+//! an empty map counted as no params, as a B210H accepted for list-begin,
+//! list-next, get-touch and calculate.
 //!
 //! Every `parse_*` takes the raw response (status byte, then the CBOR body).
 //! A non-zero status is [`CtapError::StatusCode`].
@@ -348,22 +348,16 @@ pub fn set_touch_params(short_touch: Option<u8>) -> Value {
     ])
 }
 
-/// The input form used for a request whose params are non-empty (delete,
-/// add, set-touch, calculate). **Unconfirmed**: a B210H accepted only
-/// [`AuthMessageForm::SubOnly`] on list-begin, whose params are an empty map,
-/// which can't tell "the subcommand only, always" from "subcommand, then the
-/// params, with an empty map counting as none". The subcommand alone is the
-/// simplest rule that fits; if a key shows otherwise, this line is the swap.
-pub const NON_EMPTY_PARAMS_FORM: AuthMessageForm = AuthMessageForm::SubOnly;
-
 /// The input form [`auth_message`] uses for a request with `params`: the
-/// subcommand alone when the params are absent or an empty map (seen
-/// accepted on a B210H for list-begin), [`NON_EMPTY_PARAMS_FORM`] otherwise.
+/// subcommand alone when the params are absent or an empty map, the
+/// subcommand then the params' CBOR otherwise. A B210H accepted list-begin
+/// only over `01` (not `01 A0`) and calculate only over the subcommand and
+/// its params (issue #314); add, delete and set-touch follow the same rule.
 pub fn auth_form(params: Option<&Value>) -> AuthMessageForm {
     if params_are_empty(params) {
         AuthMessageForm::SubOnly
     } else {
-        NON_EMPTY_PARAMS_FORM
+        AuthMessageForm::SubParams
     }
 }
 
@@ -392,7 +386,7 @@ pub fn auth_message(sub: SubCommand, params: Option<&Value>) -> Vec<u8> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthMessageForm {
     /// a. `sub || CBOR(params)` (the subcommand alone with no params), as
-    /// credential management computes it.
+    /// credential management computes it. Accepted on calculate by a B210H.
     SubParams,
     /// b. `sub` alone. Accepted on list-begin by a B210H.
     SubOnly,
@@ -877,32 +871,32 @@ mod tests {
         assert_eq!(auth_form(None), AuthMessageForm::SubOnly);
     }
 
-    /// Unconfirmed: non-empty params use [`NON_EMPTY_PARAMS_FORM`], the
-    /// subcommand alone until a key shows otherwise.
+    /// Seen on a B210H (issue #314): calculate signed over the subcommand
+    /// alone was refused with 0x33; over the subcommand and its params'
+    /// CBOR it was accepted.
     #[test]
-    fn auth_message_for_non_empty_params_uses_the_unconfirmed_form() {
-        assert_eq!(NON_EMPTY_PARAMS_FORM, AuthMessageForm::SubOnly);
+    fn auth_message_for_non_empty_params_is_the_subcommand_then_the_params() {
         for (sub, params) in [
             (SubCommand::Delete, delete_params(0)),
             (SubCommand::Calculate, calculate_params(0, 1_796_713_889)),
             (SubCommand::SetTouch, set_touch_params(Some(1))),
         ] {
-            assert_eq!(auth_form(Some(&params)), NON_EMPTY_PARAMS_FORM);
+            assert_eq!(auth_form(Some(&params)), AuthMessageForm::SubParams);
             assert_eq!(
                 auth_message(sub, Some(&params)),
-                auth_message_candidate(NON_EMPTY_PARAMS_FORM, sub, Some(&params))
+                auth_message_candidate(AuthMessageForm::SubParams, sub, Some(&params))
             );
         }
         assert_eq!(
             auth_message(SubCommand::Delete, Some(&delete_params(0))),
-            [0x03]
+            h("03a10100")
         );
         assert_eq!(
             auth_message(
                 SubCommand::Calculate,
                 Some(&calculate_params(0, 1_796_713_889))
             ),
-            [0x08]
+            h("08a30100081a6b17ada1090a")
         );
     }
 

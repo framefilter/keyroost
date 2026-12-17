@@ -80,7 +80,7 @@ fn pin_itself_refused(e: &TrustKeyError) -> bool {
 /// Said after the error when the key refuses keyroost's signed request:
 /// the CLI's request for `trustkey probe` output, naming the command to run.
 const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is confirmed on a \
-                                  key only for reading the account list so far; please run \
+                                  key for listing and codes so far; please run \
                                   `keyroostctl --debug trustkey probe` and share its output.";
 
 /// A TrustKey error in the app's words: as the session says it, except

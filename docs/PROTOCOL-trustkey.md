@@ -38,9 +38,9 @@ Both captures used a throwaway seed, `48656c6c6f21deadbeef` (Base32
 not.
 
 keyroost's hidden `trustkey probe` has been run against one B210H. It settled
-the pinUvAuthParam input for requests with empty or no params; for requests
-with params the input is still unconfirmed (see
-[PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam)).
+the pinUvAuthParam input (see
+[PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam)); listing and codes
+were confirmed on that key, adding, deleting and touch assignments not yet.
 
 ## Transport
 
@@ -297,17 +297,29 @@ That run can't tell two rules apart, because list-begin's params are empty:
   its input the same way).
 
 Both give the same bytes for list-begin, list-next (`{}`) and get-touch (no
-params), so keyroost signs those three as the key accepted. They differ for
-delete, add, set-touch and calculate, whose params are not empty. Which one
-the key uses there is **unconfirmed**. keyroost signs them over the
-subcommand alone as well, the simpler rule that fits. The choice lives in one
-place, `keyroost_ctap::trustkey::auth_message`; the form for non-empty params
-is the constant `NON_EMPTY_PARAMS_FORM` next to it.
+params). They differ for delete, add, set-touch and calculate, whose params
+are not empty. A second run settled it on calculate (read-only, for the
+key's first TOTP account; its code is never shown):
 
-The probe now also sends one calculate (read-only; its code is never shown)
-for the key's first TOTP account, signed each of the two ways, which settles
-it. It sends no calculate to a key without a TOTP account, since a calculate
-may move an HOTP account's counter.
+- **calculate** signed over the subcommand byte alone, `08`: refused with
+  `33`.
+- **calculate** signed over `08` then the params' CBOR: accepted.
+
+So the input is
+
+```
+subCommand || CBOR(subCommandParams)     (nothing after subCommand when the
+                                          params are absent or an empty map)
+```
+
+the same as credential management's, with an empty map counted as no
+params. *(Tested on list-begin, list-next, get-touch and calculate; add,
+delete and set-touch are signed the same way.)* The choice lives in one place,
+`keyroost_ctap::trustkey::auth_message`.
+
+The probe still tries both forms on list-begin and, for a key with a TOTP
+account, on calculate. It sends no calculate to a key without a TOTP account,
+since a calculate may move an HOTP account's counter.
 
 ### When the key refuses the signature
 

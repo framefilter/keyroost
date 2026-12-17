@@ -35,7 +35,7 @@ use crate::{
 const PIN_HELP: &str = "The key's FIDO2 PIN: env:NAME reads that environment variable, stdin reads one line (hidden when typed at a terminal; second line after --seed or --file-password on stdin). With neither, a terminal asks";
 
 /// Said after the error when the key refuses keyroost's signed request.
-const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is confirmed on a key only for reading the account list so far; please run `keyroostctl --debug trustkey probe` and share its output.";
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is confirmed on a key for listing and codes so far; please run `keyroostctl --debug trustkey probe` and share its output.";
 
 /// `keyroostctl trustkey` subcommands.
 #[derive(Subcommand)]
