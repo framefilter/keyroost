@@ -329,6 +329,10 @@ fn resolve_cardholder_name(
 impl OpenPgpSession {
     /// Connect to `reader_name` and SELECT the OpenPGP applet. Returns
     /// [`TransportError::NoOpenPgpApplet`] when the card has no OpenPGP applet.
+    ///
+    /// The session holds a PC/SC transaction for its whole life, so no other
+    /// program can interleave commands, SELECT another applet, or act on an
+    /// already-verified PIN while the session is open.
     pub fn open(reader_name: &str) -> Result<Self, TransportError> {
         Self::open_traced(reader_name, false)
     }
@@ -336,21 +340,30 @@ impl OpenPgpSession {
     /// [`Self::open`] with per-APDU stderr tracing on from the start, so the
     /// SELECT it sends is traced too.
     ///
-    /// A card found just reset or briefly gone while connecting or answering
-    /// the SELECT is waited for and opened once more (see `crate::recover`).
+    /// A card found just reset or briefly gone while connecting, beginning
+    /// the transaction or answering the SELECT is waited for and opened once
+    /// more (see `crate::recover`).
     pub fn open_traced(reader_name: &str, debug: bool) -> Result<Self, TransportError> {
         let cstr = std::ffi::CString::new(reader_name)
             .map_err(|_| TransportError::MalformedResponse("reader name contained NUL"))?;
         let mut contact = FirstContact::new(reader_name, debug, "openpgp");
         loop {
             let ctx = crate::establish_context().map_err(TransportError::PcscUnavailable)?;
-            let card = match crate::connect_shared(&ctx, &cstr) {
+            let mut card = match crate::connect_shared(&ctx, &cstr) {
                 Ok(card) => card,
                 Err(e) => {
                     contact.retry_or_fail(e.into())?;
                     continue;
                 }
             };
+            // `pcsc::Transaction` borrows the card, so it can't live in the
+            // session next to it. Forgetting the guard leaves the transaction
+            // open; disconnecting (the card's drop) ends it, as PC/SC specifies.
+            if let Err(e) = card.transaction().map(std::mem::forget) {
+                recover::release(card);
+                contact.retry_or_fail(e.into())?;
+                continue;
+            }
             let mut session = Self {
                 card,
                 debug,
