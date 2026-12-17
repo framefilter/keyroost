@@ -1462,7 +1462,10 @@ mod tests {
         let stop = || -> Result<(), Box<dyn Error>> { Err("the key refused it".into()) };
         let e = trustkey_written(stop(), true).unwrap_err().to_string();
         assert!(e.starts_with("the key refused it\n"), "{e}");
-        assert!(e.ends_with("trustkey probe` and share its output."), "{e}");
+        assert!(
+            e.ends_with("trustkey probe`, and share both outputs."),
+            "{e}"
+        );
         assert_eq!(
             trustkey_written(stop(), false).unwrap_err().to_string(),
             "the key refused it"

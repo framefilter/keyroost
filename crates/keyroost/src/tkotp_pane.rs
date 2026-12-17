@@ -79,9 +79,10 @@ fn pin_itself_refused(e: &TrustKeyError) -> bool {
 
 /// Said after the error when the key refuses keyroost's signed request:
 /// the CLI's request for `trustkey probe` output, naming the command to run.
-const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is confirmed on a \
-                                  key for listing and codes so far; please run \
-                                  `keyroostctl --debug trustkey probe` and share its output.";
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests was confirmed on \
+                                  one B210H; please repeat the step with `keyroostctl --debug \
+                                  trustkey …`, then run `keyroostctl --debug trustkey probe`, \
+                                  and share both outputs.";
 
 /// A TrustKey error in the app's words: as the session says it, except
 /// where it names a CLI command the app has a tab for, and a refused
@@ -2221,7 +2222,7 @@ mod tests {
         );
         assert!(text.contains("CTAP2_ERR_PIN_AUTH_INVALID"), "{text}");
         assert!(
-            text.contains("run `keyroostctl --debug trustkey probe` and share its output"),
+            text.contains("run `keyroostctl --debug trustkey probe`, and share both outputs"),
             "{text}"
         );
     }

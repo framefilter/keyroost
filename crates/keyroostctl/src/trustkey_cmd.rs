@@ -35,7 +35,7 @@ use crate::{
 const PIN_HELP: &str = "The key's FIDO2 PIN: env:NAME reads that environment variable, stdin reads one line (hidden when typed at a terminal; second line after --seed or --file-password on stdin). With neither, a terminal asks";
 
 /// Said after the error when the key refuses keyroost's signed request.
-const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests is confirmed on a key for listing and codes so far; please run `keyroostctl --debug trustkey probe` and share its output.";
+const AUTH_REJECTED_HINT: &str = "keyroost's signature for TrustKey requests was confirmed on one B210H; please repeat the step with `keyroostctl --debug trustkey …`, then run `keyroostctl --debug trustkey probe`, and share both outputs.";
 
 /// `keyroostctl trustkey` subcommands.
 #[derive(Subcommand)]
@@ -256,8 +256,8 @@ pub(crate) fn followed_by_auth_hint(e: Box<dyn Error>) -> Box<dyn Error> {
 }
 
 /// The line said after a TrustKey error, when there is one: only a refused
-/// signature, whose input is confirmed on a key only for requests with
-/// empty params (the account list).
+/// signature, which asks for the failing step's `--debug` trace and the
+/// probe's output.
 fn hint_for(e: &TrustKeyError) -> Option<&'static str> {
     matches!(e, TrustKeyError::AuthRejected).then_some(AUTH_REJECTED_HINT)
 }

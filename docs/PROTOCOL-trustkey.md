@@ -26,7 +26,8 @@ how it is known:
 - **Verified**: checked by recomputing something from a capture, such as a
   code from the seed written in the same capture.
 - **Tested**: a B210H's answer to a request keyroost sent, from a run of the
-  hidden `keyroostctl trustkey probe` supplied with the same issue.
+  hidden `keyroostctl trustkey probe` or a `--debug` run of the regular
+  `trustkey` commands, supplied with the same issue.
 - **Reporter**: what the person who made the captures said TrustKey Manager
   offers, or which control they used at a given moment.
 - **Inferred**: an interpretation that fits what was seen and is not
@@ -39,8 +40,9 @@ not.
 
 keyroost's hidden `trustkey probe` has been run against one B210H. It settled
 the pinUvAuthParam input (see
-[PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam)); listing and codes
-were confirmed on that key, adding, deleting and touch assignments not yet.
+[PIN and the pinUvAuthParam](#pin-and-the-pinuvauthparam)), and a `--debug`
+run of the regular commands on the same key had every subcommand keyroost
+builds accepted.
 
 ## Transport
 
@@ -313,8 +315,9 @@ subCommand || CBOR(subCommandParams)     (nothing after subCommand when the
 ```
 
 the same as credential management's, with an empty map counted as no
-params. *(Tested on list-begin, list-next, get-touch and calculate; add,
-delete and set-touch are signed the same way.)* The choice lives in one place,
+params. *(Tested on every subcommand keyroost sends: list-begin, list-next,
+get-touch and calculate, and add, delete and set-touch in a `--debug` run of
+the regular commands.)* The choice lives in one place,
 `keyroost_ctap::trustkey::auth_message`.
 
 The probe still tries both forms on list-begin and, for a key with a TOTP

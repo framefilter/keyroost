@@ -10,8 +10,9 @@
   serial, and the compatibility report gains a TrustKey OTP block.
   Requests are signed over the subcommand and its parameters, as the key
   accepted. Tested on a B210H by @Ephemera42, who also supplied the USB
-  captures: adding, importing, listing, TOTP and HOTP codes, HOTP-on-touch
-  and deleting, in the CLI and the app. ([#326], [#332])
+  captures: adding, importing, listing, TOTP and HOTP codes, setting and
+  clearing HOTP-on-touch, and deleting with the CLI; accounts and codes in
+  the app. ([#326], [#332])
 - Library API (`keyroost-ctap`): new `trustkey` module (B210H request
   builders and answer parsers). The `--debug` CTAP trace now hides the
   payload of vendor commands `0xBE` and `0xBF` on every device. ([#326])

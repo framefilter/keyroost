@@ -8,9 +8,10 @@
 //! pinUvAuthParam computed in one place ([`TrustKeySession::dispatch`]).
 //!
 //! The input to that pinUvAuthParam is chosen in one place
-//! ([`keyroost_ctap::trustkey::auth_message`]): the subcommand alone, seen
-//! accepted on a B210H for a request with empty params and unconfirmed for
-//! one with params. A key that rejects it answers
+//! ([`keyroost_ctap::trustkey::auth_message`]): the subcommand alone for
+//! absent or empty params, the subcommand then the params' CBOR otherwise,
+//! as a B210H accepted for every request keyroost sends (issue #314). A key
+//! that rejects it answers
 //! `CTAP2_ERR_PIN_AUTH_INVALID`, which is [`TrustKeyError::AuthRejected`];
 //! nothing is retried with another form. Only the hidden diagnostic
 //! [`TrustKeySession::probe_auth_forms`] tries others, on the read-only
@@ -501,8 +502,8 @@ impl<T: CtapTransport> TrustKeySession<T> {
         if let Some(p) = &mut params {
             wipe(p);
         }
-        // One note per exchange, whatever came back: a reporter's `--debug`
-        // run is how the MAC-input form gets settled.
+        // One note per exchange, whatever came back: a refused signature's
+        // `--debug` line names the input form it was computed over.
         let resp = match sent {
             Ok(resp) => resp,
             // Refused before anything was sent: no exchange to note.
@@ -834,6 +835,13 @@ mod tests {
         r.expect("added and deleted");
         let add = h("bfa40301010402a701000269544f545020546573740302040105181e0606074a48656c6c6f21deadbeef0450");
         assert_eq!(sent[1][..add.len()], add[..]);
+        // Signed over the subcommand, then the add params (seed included).
+        assert_eq!(
+            sent[1][add.len()..],
+            token().authenticate(&h(
+                "04a701000269544f545020546573740302040105181e0606074a48656c6c6f21deadbeef"
+            ))[..]
+        );
         assert_eq!(sent[2][..12], h("bfa40301010302a101000450")[..]);
     }
 

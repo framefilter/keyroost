@@ -15,8 +15,8 @@
 //! and 8; SHA-1, 6 to 8 digits and a 30-second period on add; Configure
 //! Touch's key 12 always -1. The input to the pinUvAuthParam is chosen in
 //! one place, [`auth_message`]: the subcommand, then the params' CBOR, with
-//! an empty map counted as no params, as a B210H accepted for list-begin,
-//! list-next, get-touch and calculate.
+//! an empty map counted as no params, as a B210H accepted for every
+//! subcommand built here (issue #314).
 //!
 //! Every `parse_*` takes the raw response (status byte, then the CBOR body).
 //! A non-zero status is [`CtapError::StatusCode`].
@@ -352,7 +352,8 @@ pub fn set_touch_params(short_touch: Option<u8>) -> Value {
 /// subcommand alone when the params are absent or an empty map, the
 /// subcommand then the params' CBOR otherwise. A B210H accepted list-begin
 /// only over `01` (not `01 A0`) and calculate only over the subcommand and
-/// its params (issue #314); add, delete and set-touch follow the same rule.
+/// its params, and accepted add, delete and set-touch signed the same way
+/// (issue #314).
 pub fn auth_form(params: Option<&Value>) -> AuthMessageForm {
     if params_are_empty(params) {
         AuthMessageForm::SubOnly
@@ -876,7 +877,17 @@ mod tests {
     /// CBOR it was accepted.
     #[test]
     fn auth_message_for_non_empty_params_is_the_subcommand_then_the_params() {
+        let secret = h("48656c6c6f21deadbeef");
+        let totp = NewAccount {
+            slot: 0,
+            name: "TOTP Test",
+            kind: OtpKind::Totp,
+            digits: 6,
+            secret: &secret,
+        };
+        let add = add_params(&totp).unwrap();
         for (sub, params) in [
+            (SubCommand::Add, add.clone()),
             (SubCommand::Delete, delete_params(0)),
             (SubCommand::Calculate, calculate_params(0, 1_796_713_889)),
             (SubCommand::SetTouch, set_touch_params(Some(1))),
@@ -897,6 +908,12 @@ mod tests {
                 Some(&calculate_params(0, 1_796_713_889))
             ),
             h("08a30100081a6b17ada1090a")
+        );
+        // The add request carries the seed; its input is the captured
+        // params after the subcommand byte.
+        assert_eq!(
+            auth_message(SubCommand::Add, Some(&add)),
+            h("04a701000269544f545020546573740302040105181e0606074a48656c6c6f21deadbeef")
         );
     }
 

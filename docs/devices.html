@@ -140,9 +140,9 @@
         <td>FIDO2, TrustKey OTP (incl. import, HOTP-on-touch)</td>
         <td>The key's own OTP accounts, reached over its FIDO interface with the key's
           FIDO2 PIN (on Windows, as administrator). Built from captures of TrustKey
-          Manager supplied with #314 and tested on the reporter's key: listing and
-          codes work there; adding, deleting and touch assignments are not yet
-          confirmed on it. Accounts are
+          Manager supplied with #314 and tested on the reporter's key: listing,
+          codes, adding, importing, deleting and setting HOTP-on-touch were
+          accepted there. Accounts are
           SHA-1, 6 to 8 digits, 30 seconds, as TrustKey Manager offers. See
           <a href="otp.html#trustkey">On-device OTP</a>.</td></tr>
       <tr><td><strong>CanoKey</strong> (Canary)</td>
@@ -167,8 +167,8 @@
           hash it computes itself instead of the data it is sent, so the slot
           self-test fails and keyroost doesn't store a certificate or return a
           request signed there; Identiv's uTrust Key Manager doesn't offer PIV on
-          that key either (measured by Snrat on two keys reported by bcorob,
-          #194).</td></tr>
+          that key either (measured by bcorob on two of their keys with Snrat's
+          scripts, and analyzed by Snrat, #194).</td></tr>
     </table>
     </div>
   </section>
