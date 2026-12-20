@@ -8,3 +8,9 @@
   OpenPGP factory reset removes it along with the keys); a Nitrokey 3 does.
   Turning KDF on or off ends a reset code, and keyroost's KDF messages now
   say where to set a new one. ([#311])
+- **A removed reset code is refused in words on a Token2 PIN+.** The card
+  answers `6985` to a reset code it no longer has, and keyroost showed that
+  status word; it now says the card refused the code without counting a
+  try, as it does for a YubiKey's `6A80`, and that a removed code or a KDF
+  change ends it. A Token2 PIN+ keeps reporting 3 reset-code tries after the
+  code is removed, so `openpgp info` still reads "set" there. ([#311])

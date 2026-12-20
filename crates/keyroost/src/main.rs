@@ -3140,9 +3140,9 @@ fn gui_reset_code_error_text(e: &TransportError) -> String {
                 .to_string()
         }
         TransportError::OpenPgpResetCodeRefused { .. } => {
-            "The card refused this reset code without counting a try. If KDF was turned on or \
-             off after the code was set, the code no longer works: unblock with the admin PIN \
-             instead, then set a new reset code."
+            "The card refused this reset code without counting a try. If the code was removed, \
+             or KDF was turned on or off after it was set, it no longer works: unblock with the \
+             admin PIN instead, then set a new reset code."
                 .to_string()
         }
         other => sentence(other),
@@ -40950,9 +40950,9 @@ mod tests {
             super::gui_reset_code_error_text(&TransportError::OpenPgpResetCodeRefused {
                 sw: 0x6A80
             }),
-            "The card refused this reset code without counting a try. If KDF was turned on or \
-             off after the code was set, the code no longer works: unblock with the admin PIN \
-             instead, then set a new reset code."
+            "The card refused this reset code without counting a try. If the code was removed, \
+             or KDF was turned on or off after it was set, it no longer works: unblock with the \
+             admin PIN instead, then set a new reset code."
         );
         // Anything else: the transport's words as a sentence.
         assert_eq!(

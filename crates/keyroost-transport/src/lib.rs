@@ -324,8 +324,9 @@ pub enum TransportError {
     /// code (empty `PUT DATA D3`) with status word `sw`.
     OpenPgpResetCodeClearRefused { sw: u16 },
     /// The card answered the reset-code unblock with status word `sw`
-    /// (`6A80`) without counting a try: it refuses this code outright (a
-    /// YubiKey invalidates its reset code when KDF is turned on or off).
+    /// (`6A80` or `6985`) without counting a try: it refuses this code
+    /// outright (a YubiKey invalidates its reset code when KDF is turned on
+    /// or off; a Token2 PIN+ answers `6985` once its code was removed).
     OpenPgpResetCodeRefused { sw: u16 },
     /// A PIN longer than the card takes as typed (`C4`'s maximum, PW1's
     /// format bit cleared). `pin` is "user PIN", "admin PIN" or "reset
