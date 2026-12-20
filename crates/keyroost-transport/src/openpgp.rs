@@ -387,6 +387,17 @@ impl OpenPgpSession {
         self.debug = on;
     }
 
+    /// Run `wait`, a question or a PIN prompt asked while this session is
+    /// open, without losing the card. Windows resets a card whose
+    /// transaction sees no call for more than five seconds, so a session
+    /// held across a prompt found the card reset when the person answered;
+    /// this asks for the card's status every two seconds meanwhile, which
+    /// sends nothing to the card. Other programs still wait for the card
+    /// until the session ends.
+    pub fn keep_while<T>(&self, wait: impl FnOnce() -> T) -> T {
+        recover::keep_transaction_while(&self.card, wait)
+    }
+
     /// Names of connected readers whose OpenPGP applet answers `SELECT` with
     /// `9000`. Cards without the applet (e.g. the test Solo 2) are skipped, so a
     /// front-end can auto-pick a lone OpenPGP card or list the choices.
