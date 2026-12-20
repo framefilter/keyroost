@@ -405,10 +405,13 @@ pub fn known_serials(devices: &[Device], readers: &[String]) -> KnownSerials {
 }
 
 /// The serial a reader name carries in parentheses (`… (0123456789) 00 00`),
-/// when that text has a digit in it: a word such as `(CCID)` is no serial.
+/// when that text has a digit in it and eight characters or more: a word
+/// such as `(CCID)` is no serial, and neither is the `(0024)` of a Token2
+/// PIN+'s `TOKEN2 FIDO2 Security Key(0024) 0`, its USB product ID. A
+/// Molto2's reader-name serial has 16.
 fn reader_name_serial(reader: &str) -> Option<String> {
     crate::molto_reader_serial(reader)
-        .filter(|s| s.chars().any(|c| c.is_ascii_digit()))
+        .filter(|s| s.chars().any(|c| c.is_ascii_digit()) && s.chars().count() >= 8)
         .map(str::to_owned)
 }
 
@@ -1601,6 +1604,15 @@ mod tests {
         );
         assert_eq!(reader_name_serial("Vendor Key (CCID) 00 00"), None);
         assert_eq!(reader_name_serial("Vendor Key 00 00"), None);
+        // A Token2 PIN+'s product ID is no serial.
+        assert_eq!(
+            reader_name_serial("TOKEN2 FIDO2 Security Key(0024) 0"),
+            None
+        );
+        assert_eq!(
+            reader_name_serial("TOKEN2 Molto2 (5C7D6241EF67245B) 02 00").as_deref(),
+            Some("5C7D6241EF67245B")
+        );
     }
 
     #[test]
