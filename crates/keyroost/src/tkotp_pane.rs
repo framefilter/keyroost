@@ -2294,6 +2294,10 @@ mod tests {
         app.tkotp.pin = Some(Zeroizing::new("1234".into()));
         app.tkotp.loaded = true;
         app.tkotp.rows = rows;
+        // A FIDO key's info already read: on Windows without admin rights,
+        // with a FIDO key plugged in, the pane would otherwise draw the
+        // "Administrator rights needed" card in place of the list.
+        app.security_keys.info = Some(Default::default());
         app
     }
 
