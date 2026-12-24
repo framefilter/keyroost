@@ -14673,7 +14673,9 @@ impl App {
         // Drop impl) must not survive onto another key (KEY-007).
         self.security_keys.advanced = None;
         wipe(&mut self.oath.password_input);
-        wipe(&mut self.oath.add.secret);
+        // The whole dialog, not only its secret: left open, it would add to the
+        // key selected next.
+        self.oath_add_modal_close();
         wipe(&mut self.otp.add.secret);
         self.openpgp.wipe_secrets();
         // Destructive confirmations are per-device: a delete/reset dialog
@@ -44187,6 +44189,26 @@ mod tests {
         assert!(app.oath.confirm_delete.is_none());
         assert!(app.openpgp.cred_modal.is_none());
         assert!(!app.security_keys.reset.open);
+    }
+
+    /// The OATH "New credential" dialog belongs to the key it was opened for:
+    /// unplugging that key, or picking another, closes it. Only its secret
+    /// used to be wiped, so the dialog stayed up over the next key with the
+    /// name still filled in, and Add would have written there.
+    #[test]
+    fn selection_change_closes_the_oath_add_dialog() {
+        let mut app = App::default();
+        app.oath.add = OathAddDialog::opened();
+        app.oath.add.name = "issuer:acct".into();
+        app.oath.add.secret = "JBSWY3DPEHPK3PXP".into();
+        app.oath.add.busy = true;
+
+        app.on_device_selected(Some("serial:AAA".into()));
+
+        assert!(!app.oath.add.open);
+        assert!(!app.oath.add.busy);
+        assert!(app.oath.add.name.is_empty());
+        assert!(app.oath.add.secret.is_empty());
     }
 
     /// The OATH delete confirmation is only armed with a concrete device
