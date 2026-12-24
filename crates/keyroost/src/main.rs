@@ -18516,14 +18516,14 @@ pub(crate) fn field_secret_edit(
     let mut revealed = pin_field_revealed(ui.ctx(), id, now);
     let resp = inline_secret_edit(ui, p, buf, &mut revealed, hint, width, id, scope);
     ui.ctx()
-        .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
+        .data_mut(|d| d.insert_temp(secret_text::reveal_key(id), (revealed, now)));
     resp
 }
 
 /// Whether the [`pin_field`] with this id is shown, as of frame `now`: the
 /// stored flag, unless the field was not drawn in the frame before.
-fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
-    ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+pub(crate) fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, u64)>(secret_text::reveal_key(id)))
         .is_some_and(|(revealed, seen)| revealed && seen + 1 >= now)
 }
 
@@ -18582,12 +18582,7 @@ fn inline_secret_edit(
         .masked(!*revealed)
         .scope(scope)
         .style(|edit| {
-            let edit = edit.desired_width(width).margin(egui::Margin {
-                left: 4,
-                right: 30,
-                top: 2,
-                bottom: 2,
-            });
+            let edit = edit.desired_width(width).margin(EYE_TEXT_MARGIN);
             if hint.is_empty() {
                 edit
             } else {
@@ -18595,6 +18590,27 @@ fn inline_secret_edit(
             }
         })
         .show(ui);
+    reveal_eye(ui, p, &resp, revealed);
+    resp
+}
+
+/// The text margin of a secret box with an eye: [`theme::TEXT_EDIT_MARGIN`],
+/// widened on the right to keep the text clear of the icon.
+pub(crate) const EYE_TEXT_MARGIN: egui::Margin = egui::Margin {
+    left: 4,
+    right: 30,
+    top: 2,
+    bottom: 2,
+};
+
+/// The show/hide eye of the secret box drawn as `resp`: a click flips
+/// `revealed`.
+pub(crate) fn reveal_eye(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    resp: &egui::Response,
+    revealed: &mut bool,
+) {
     // Eye toggle painted over the field's own right edge. This claims no
     // extra layout space of its own — it only paints/interacts within the
     // rect the TextEdit above already occupies.
@@ -18620,7 +18636,6 @@ fn inline_secret_edit(
         *revealed = !*revealed;
     }
     let _ = ir.on_hover_text(if *revealed { "Hide" } else { "Show" });
-    resp
 }
 
 /// Like [`pin_field`], but the value can be revealed via [`inline_secret_edit`]'s
@@ -22614,7 +22629,7 @@ impl App {
                 let resp = SecretEdit::singleline(pin, secret_id("rename-pin"))
                     .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(160.0))
                     .enabled(!finger_waits)
-                    .show(ui);
+                    .show_with_eye(ui, p);
                 submit =
                     !held && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if offer_finger {
@@ -24057,7 +24072,7 @@ impl App {
                             .hint_text("FIDO2 PIN")
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -29292,7 +29307,7 @@ impl App {
                             .align(egui::Align2::LEFT_CENTER)
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -41514,7 +41529,7 @@ mod tests {
             });
         };
         let shown = |ctx: &egui::Context, id: egui::Id| {
-            ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+            ctx.data(|d| d.get_temp::<(bool, u64)>(secret_text::reveal_key(id)))
                 .is_some_and(|(r, _)| r)
         };
         frame(&ctx, vec![], true);

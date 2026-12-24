@@ -1543,7 +1543,7 @@ impl App {
                             .hint_text("FIDO2 PIN")
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting).clicked();
                     if submit

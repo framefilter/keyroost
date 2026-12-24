@@ -1449,7 +1449,7 @@ impl App {
                         crate::secret_id("otp-pin-current"),
                     )
                     .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     ui.add_space(6.0);
                 }
                 if matches!(kind, PinDialogKind::Set | PinDialogKind::Change) {
@@ -1463,7 +1463,7 @@ impl App {
                         crate::secret_id("otp-pin-new"),
                     )
                     .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new("Confirm new PIN")
@@ -1475,7 +1475,7 @@ impl App {
                         crate::secret_id("otp-pin-confirm"),
                     )
                     .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(220.0))
-                    .show(ui);
+                    .show_with_eye(ui, p);
                 }
             }
             ui.add_space(6.0);
@@ -2035,7 +2035,7 @@ impl App {
                         .hint_text("OTP PIN")
                         .desired_width(220.0)
                 })
-                .show(ui);
+                .show_with_eye(ui, p);
                 let entered = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {

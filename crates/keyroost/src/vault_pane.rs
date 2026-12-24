@@ -2093,7 +2093,7 @@ impl App {
                             .hint_text("FIDO2 PIN")
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -3651,7 +3651,7 @@ impl App {
                             e.margin(theme::TEXT_EDIT_MARGIN)
                                 .desired_width(f32::INFINITY)
                         })
-                        .show(ui);
+                        .show_with_eye(ui, p);
                 });
             };
             let (passphrase, repeat) = (
@@ -4379,7 +4379,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                     })
                     .take_focus(std::mem::take(&mut d.focus_passphrase))
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     open = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
                 if let Some(n) = &d.notice {
@@ -9921,6 +9921,62 @@ mod tests {
         import_dialog_for(&mut app, Path::new("personal.t2vault"));
         kb.frame(Vec::new(), vault_list_ui(&mut app, &palette));
         vault_scope(&kb, egui::Id::unique(IMPORT_PASSPHRASE_ID));
+    }
+
+    /// The vault's PIN and backup passphrase boxes have the show/hide eye,
+    /// hidden again when their card comes back.
+    #[test]
+    fn vault_secret_boxes_have_the_eye() {
+        use crate::key_usage_tests::{check_dialog_eye, chrome_frame};
+        let palette = Palette::new(crate::ui::theme::Mode::Dark, Palette::ACCENTS[0], false);
+        let context = || {
+            let ctx = egui::Context::default();
+            crate::ui::theme::install_fonts(&ctx);
+            ctx
+        };
+
+        let (ctx, mut locked) = (context(), app());
+        locked.vault.pin_input = "864213".to_owned().into();
+        check_dialog_eye(
+            &ctx,
+            "864213",
+            |events, open| {
+                chrome_frame(&ctx, events, |ui| {
+                    if open {
+                        locked.vault_unlock_card(ui, &palette);
+                    }
+                })
+                .0
+            },
+            || crate::secret_id("vault-unlock-pin"),
+        );
+
+        let mut key = FakeKey::new();
+        key.add_vault("Personal", &key_vault());
+        let (ctx, mut open_app) = (context(), app());
+        unlock_into(&mut open_app, &mut key);
+        let vault = open_app.vault_session().unwrap().unlocked.vaults[0]
+            .vault_ref
+            .clone();
+        open_app.vault.export = Some(ExportDialog {
+            vault,
+            path: "personal.t2vault".into(),
+            passphrase: "correct horse".into(),
+            repeat: String::new(),
+        });
+        check_dialog_eye(
+            &ctx,
+            "correct horse",
+            |events, open| {
+                chrome_frame(&ctx, events, |ui| {
+                    if open {
+                        open_app.render_export_dialog(ui, &palette);
+                    }
+                })
+                .0
+            },
+            || crate::secret_id("vault-backup-passphrase"),
+        );
     }
 
     /// The OATH tab's unlock box beside the vault's unlock card.
