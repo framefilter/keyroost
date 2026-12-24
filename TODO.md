@@ -176,8 +176,9 @@ items marked *(no hardware)* need a device the maintainer does not have.
   the app (`vault_pane::fingerprint_experimental_note`).
 
 - **Lift the "experimental" label on the Token2 PIN+ OATH and OpenPGP
-  applets.** PIV is exercised on a PIN+ Dual Ace R3.4 since #251; verify
-  OATH and OpenPGP over CCID on a PIN+ key (on Windows: Linux's libccid
+  applets.** PIV is exercised on a PIN+ Dual Ace R3.4 since #251, and
+  OpenPGP's KDF setting and reset code for v0.18 (#310, #311); verify OATH
+  and the rest of OpenPGP over CCID on a PIN+ key (on Windows: Linux's libccid
   doesn't list it), then update the README's PIN+ row. (Grew out of
   [#23](https://github.com/framefilter/keyroost/issues/23), now closed; no
   live issue tracks this.)

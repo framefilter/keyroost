@@ -60,14 +60,17 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `pw1_valid_multiple`, whether the card keeps the signing PIN valid for
   more than one signature (`false` when it asks for the PIN before every
   signature). Contributed by @plaflamme. ([#324])
+- Library API (`keyroost-transport`): new `PivSession::read_data_object`,
+  which reads a PIV data object by its tag. Contributed by @plaflamme.
+  ([#319])
 - **TrustKey B210H: the codes stored on the key.** `keyroostctl trustkey`
   shows the key's firmware and serial, lists its TOTP and HOTP accounts,
   reads, adds (6, 7 or 8 digits), imports and deletes them, and sets which
   HOTP account a short touch types (`trustkey button set|clear`, TrustKey
   Manager's Configure Touch). The app has a matching "TrustKey OTP" tab,
   an Overview card and TrustKey as an import destination. keyroost sends
-  only the commands and settings seen in TrustKey Manager's own traffic,
-  and only to a key identified as a B210H by both its USB IDs and its
+  only commands seen in TrustKey Manager's own traffic, with settings
+  TrustKey Manager offers, and only to a key identified as a B210H by both its USB IDs and its
   AAGUID. `list` and `list --json` (`key_serial`) also show the key's own
   serial, and the compatibility report gains a TrustKey OTP block.
   Requests are signed over the subcommand and its parameters, as the key
@@ -77,7 +80,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the app. ([#326], [#332])
 - Library API (`keyroost-ctap`): new `trustkey` module (B210H request
   builders and answer parsers). The `--debug` CTAP trace now hides the
-  payload of vendor commands `0xBE` and `0xBF` on every device. ([#326])
+  payload of vendor command `0xBF`, and of `0xBE` except the
+  firmware-version read, on every device. ([#326])
 - Library API (`keyroost-transport`): new `TrustKeySession`,
   `TrustKeyError`, `TrustKeyListing`, `ProbeReport`, `ProbeStep`,
   `ProbeOutcome`, `CalculateSkip`, `identity::trustkey_serial`,
@@ -3105,6 +3109,7 @@ multi-vendor hardware-security-key manager, then took its neutral name. Highligh
 [#312]: https://github.com/framefilter/keyroost/issues/312
 [#313]: https://github.com/framefilter/keyroost/issues/313
 [#315]: https://github.com/framefilter/keyroost/issues/315
+[#319]: https://github.com/framefilter/keyroost/issues/319
 [#320]: https://github.com/framefilter/keyroost/issues/320
 [#321]: https://github.com/framefilter/keyroost/issues/321
 [#324]: https://github.com/framefilter/keyroost/issues/324

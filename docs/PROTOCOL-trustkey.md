@@ -328,8 +328,9 @@ since a calculate may move an HOTP account's counter.
 
 keyroost sends one form per request and retries nothing. A key that refuses it
 answers `33` (`CTAP2_ERR_PIN_AUTH_INVALID`), which keyroost reports as its
-TrustKey request being refused, and asks for the output of
-`keyroostctl --debug trustkey probe`. With `--debug`, every `0xBF` exchange
+TrustKey request being refused, and asks you to repeat the step with
+`keyroostctl --debug trustkey …`, then run `keyroostctl --debug trustkey
+probe`, and share both outputs. With `--debug`, every `0xBF` exchange
 adds one line naming the subcommand, the input form (`sub` for the subcommand
 alone, `sub||cbor(params)` for the subcommand and the params' CBOR) and the
 status byte, for example

@@ -42,8 +42,11 @@ What keyroost defends against:
 - **Accidental secret disclosure by the tool itself.** keyroost persists no
   secrets of its own accord — the only files it writes unprompted are the
   friendly-name registry (`keys.json`, which holds salted fingerprints, not
-  serials, and its salt file `keys.salt`) and the GUI's `settings.json`
-  (while an older `keys.json` is converted, a short-lived owner-only backup
+  serials, and its salt file `keys.salt`), the GUI's `settings.json` and,
+  while an OpenPGP KDF change is unfinished, a recovery record in
+  `openpgp-kdf/` (the card's ID, which includes its serial, its old and new
+  KDF settings and how far the change got, never a PIN; removed once the
+  change finishes) (while an older `keys.json` is converted, a short-lived owner-only backup
   of it, `keys.json.v1-backup`, holds its old serials and is removed once
   the conversion succeeds), all created owner-only (`0600`) and none holding key material. Secret
   output reaches disk only when you name a destination for it (e.g.
@@ -139,7 +142,8 @@ What keyroost does **not** defend against:
   (host-side verification of the PIV slot self-test, and of a certificate
   or request a card signed, in
   `keyroost-pivtest`, OpenPGP key generation and signing in
-  `keyroost-pgpkey`, and reading .p12/.pfx keys in `keyroost-p12`), `k256` (secp256k1 OpenPGP keys,
+  `keyroost-pgpkey`, and, except `p521`, reading .p12/.pfx keys in
+  `keyroost-p12`), `k256` (secp256k1 OpenPGP keys,
   confined to `keyroost-pgpkey`), and `miniz_oxide` (CTAP large-blob deflate, and
   reading and writing gzip-compressed PIV certificates; decompression is
   size-capped). QR and

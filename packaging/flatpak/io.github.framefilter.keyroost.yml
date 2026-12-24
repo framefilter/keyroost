@@ -102,7 +102,7 @@ modules:
       - install -Dm0644 packaging/flatpak/io.github.framefilter.keyroost.metainfo.xml
           ${FLATPAK_DEST}/share/metainfo/${FLATPAK_ID}.metainfo.xml
       # Icon: the dark-on-amber colorway — the full freedesktop hicolor tree
-      # (scalable SVG + 16…1024px PNGs) from packaging/icons/. The alternate
+      # (scalable SVG + 16…512px PNGs) from packaging/icons/. The alternate
       # amber-on-dark colorway is not in the tree; see packaging/icons/README.md.
       - mkdir -p ${FLATPAK_DEST}/share/icons/hicolor
       - cp -r packaging/icons/hicolor/* ${FLATPAK_DEST}/share/icons/hicolor/

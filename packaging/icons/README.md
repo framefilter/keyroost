@@ -6,7 +6,7 @@ outlined, no font dependency), built to the freedesktop icon spec.
 ```
 io.github.framefilter.keyroost.svg        scalable master (vector)
 io.github.framefilter.keyroost-256.png    256px raster (spare copy; NOT the AppImage source)
-hicolor/<size>/apps/io.github.framefilter.keyroost.png   16…1024px PNGs
+hicolor/<size>/apps/io.github.framefilter.keyroost.png   16…512px PNGs
 hicolor/scalable/apps/io.github.framefilter.keyroost.svg scalable
 ```
 

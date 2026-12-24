@@ -106,5 +106,6 @@ git tag -s vX.Y.Z -m "keyroost vX.Y.Z" <sha> && git push origin vX.Y.Z   (full s
       Homebrew   — tap formula push
       winget     — SKIPS with a notice: holds for the Token2-signed zip,
                    then submits on a re-dispatch (see above)
+      Zulip      — one post to #announcements > releases
   → cargo-binstall needs nothing: it finds the new archives by version
 ```

@@ -29,14 +29,16 @@ was investigated and proved a dead end for **external** keys: its credential
 list/delete only cover Windows Hello / TPM credentials, and it has no PIN or
 reset function at all. So the design is: detect + inform + link out to Windows.
 
-## Intended tab (non-admin Windows, FIDO key detected)
+## The tab (non-admin Windows, FIDO key detected)
 
 > Managing this security key's FIDO2 settings (PIN, passkeys, reset,
 > fingerprints) requires administrator rights, or you can use Windows' built-in
 > security-key management.
 
-with a single button: **Open Windows security-key settings** →
-`open_windows_security_key_settings()`.
+with two buttons: **Open Windows security-key settings** →
+`open_windows_security_key_settings()`, and **Restart as administrator** →
+`relaunch_as_admin()` (restarts keyroost elevated, after Windows' own prompt,
+for full FIDO2 management in the app).
 
 ## Verify on Windows
 
