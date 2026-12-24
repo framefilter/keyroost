@@ -1207,6 +1207,12 @@ a script, use `--json` where a command has it.
 Breaking changes are tracked per release on the site's
 [migration notes](https://framefilter.github.io/keyroost/migration.html)
 page, with the exact before → after for scripts and library consumers.
+**v0.18.0** renames or removes no command or flag. `oath code`, `otp code`
+and `feitian code` add a line on stderr saying how long a TOTP code is valid;
+the code alone stays on stdout. `piv cert generate` and `piv cert request`
+stop with an error if the card's signature does not verify. `list --json`
+adds `key_serial`. Rust versions are unchanged. Library users: see the
+migration page.
 **v0.17.0** renames or removes no command or flag. `fido credential list
 --json` gives `user_id` as hex, like `credential_id`. A Feitian key now shows
 its own serial, so a name or `-d serial:` value set for one may need setting

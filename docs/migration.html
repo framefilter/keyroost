@@ -62,6 +62,89 @@
 
 <main class="kr-wrap">
 
+  <section class="kr-section" id="v0-18-0">
+    <h2>v0.18.0</h2>
+    <p>No command or flag is renamed or removed (<code>trustkey</code>,
+      <code>openpgp kdf enable</code> / <code>disable</code>,
+      <code>openpgp reset-code</code>, <code>openpgp pin unblock
+      --reset-code</code> and <code>doctor --report</code> are additions).
+      Rust versions are unchanged (1.89 for the library crates and the CLI,
+      1.95 for the app). Library consumers: three public structs gain fields
+      and three enums gain variants (see the table at the end).</p>
+    <h3>CLI</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Before</th><th>Now</th></tr>
+      <tr><td><code>oath code</code>, <code>otp code</code> and
+          <code>feitian code</code>: the code, and nothing about how long it
+          lasts</td>
+        <td>The code alone on stdout as before, and a line such as
+          <code>valid for 24s</code> on stderr for a TOTP code. A code that
+          waits for a touch is computed up to 10 seconds ahead, so near the
+          end of a time window it is the next window's
+          (<code>valid in 4s, for 30s</code>). If the touch comes after the
+          code's window ended, the command fails and prints no code. The
+          <code>--json</code> fields are unchanged.</td></tr>
+      <tr><td><code>piv cert generate</code> and <code>piv cert
+          request</code>: the result was stored or returned without checking
+          the card's signature</td>
+        <td>The signature is verified against the slot's public key first;
+          one that does not verify is an error, and nothing is stored or
+          returned.</td></tr>
+      <tr><td><code>piv mgmt-key change</code> to an AES key on a YubiKey 4,
+          a NEO, or a YubiKey 5 before firmware 5.4: sent, and the key
+          refused</td>
+        <td>Refused before anything is sent, naming 3DES as the algorithm to
+          pass; <code>--force</code> sends it anyway.</td></tr>
+    </table>
+    </div>
+    <h3>JSON output</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Before</th><th>Now</th></tr>
+      <tr><td><code>list --json</code>: no field for a serial the key keeps
+          for itself</td>
+        <td>Adds <code>"key_serial"</code>, the serial a TrustKey B210H
+          reports, <code>null</code> on other keys.</td></tr>
+      <tr><td><code>piv --json info</code> on a YubiKey 4 or NEO:
+          <code>"applet_fingerprint": "Generic"</code>, <code>"serial":
+          null</code></td>
+        <td><code>"YubiKey"</code>, and the serial from the key's OTP
+          applet.</td></tr>
+    </table>
+    </div>
+    <h3>Library (crates.io) API changes</h3>
+    <div class="kr-table-wrap">
+    <table class="kr-table">
+      <tr><th>Crate</th><th>Change</th></tr>
+      <tr><td><code>keyroost-ctap</code></td>
+        <td><code>AuthenticatorInfo</code> gains <code>algorithms</code>
+          (struct literals need the new field;
+          <code>..Default::default()</code> also works).</td></tr>
+      <tr><td><code>keyroost-import</code></td>
+        <td><code>Store</code> gains <code>TrustKeyOtp</code> and
+          <code>StoredName</code> gains <code>TrustKey</code>; exhaustive
+          matches on either need the new arm.</td></tr>
+      <tr><td><code>keyroost-resolve</code></td>
+        <td><code>Device</code> gains <code>key_serial</code> and
+          <code>Identities</code> gains <code>trustkey</code> (struct literals
+          need the new field). <code>Need</code> gains
+          <code>TrustKeyOtp</code> before <code>Molto2</code>: exhaustive
+          matches need the new arm, and the variants after it shift
+          discriminant.</td></tr>
+      <tr><td><code>keyroost-transport</code></td>
+        <td>An <code>OpenPgpSession</code> now holds a PC/SC transaction until
+          it is dropped, so other programs wait for the card meanwhile. On
+          Windows a card left idle in a transaction for more than five
+          seconds is reset: ask the user questions inside
+          <code>OpenPgpSession::keep_while</code>.
+          <code>TransportError</code>, <code>ImportFailure</code> and
+          <code>PinProtectMaintenance</code> are no longer
+          <code>UnwindSafe</code> / <code>RefUnwindSafe</code>.</td></tr>
+    </table>
+    </div>
+  </section>
+
   <section class="kr-section" id="v0-17-0">
     <h2>v0.17.0</h2>
     <p>No command or flag is renamed or removed (<code>feitian</code>,
