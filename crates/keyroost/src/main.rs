@@ -1765,10 +1765,10 @@ struct OathRow {
     /// request: re-reading it every time window would make the key wait for a
     /// touch each time, holding back every other row's fresh code meanwhile.
     touch: bool,
-    /// The time window of a TOTP row's code: the current one for codes the
-    /// listing computes; for a touch code read on request, the window it was
-    /// computed for. That one is kept across refreshes until it ends (they
-    /// never re-read it), and its countdown runs to it. `None` for HOTP.
+    /// The time window a TOTP row's code was computed for; its countdown runs
+    /// to the end of it. A listed code is read again then; a touch code read
+    /// on request is kept across refreshes until then (they never re-read
+    /// it). `None` for HOTP.
     window: Option<CodeWindow>,
 }
 
@@ -1796,15 +1796,16 @@ struct TotpCountdown {
     text: String,
     /// The ring's fill, 0 to 1; full while waiting.
     pct: f32,
-    /// The code's and the ring's color: gray while waiting, else
-    /// [`code_row_color`].
+    /// The code's and the ring's color: gray while waiting and once run out,
+    /// else [`code_row_color`].
     color: egui::Color32,
     /// Whether the code's window has yet to begin.
     waiting: bool,
 }
 
-/// The countdown of a TOTP code in `window` at `now`: to the end of the
-/// current window, or of its own for a code read on touch.
+/// The countdown of a TOTP code in `window` at `now`: to the end of that
+/// window. A listed code still on screen after it (the re-read waits for
+/// another job) is gray at "0s", not counted down in the new window.
 fn totp_countdown(p: &Palette, now: u64, window: &CodeWindow) -> TotpCountdown {
     match window.wait(now) {
         Some(left) => TotpCountdown {
@@ -1818,7 +1819,11 @@ fn totp_countdown(p: &Palette, now: u64, window: &CodeWindow) -> TotpCountdown {
             TotpCountdown {
                 text: format!("{secs}s"),
                 pct,
-                color: code_row_color(p, Some(secs)),
+                color: if window.expired(now) {
+                    p.txt3
+                } else {
+                    code_row_color(p, Some(secs))
+                },
                 waiting: false,
             }
         }
@@ -1841,15 +1846,17 @@ impl OathRow {
             hotp,
             period,
             touch: false,
-            window: (!hotp).then(|| CodeWindow::listed(u64::from(period))),
+            window: None,
         }
     }
 
     /// The code to show at `now`: none once a touch code's window has ended.
+    /// A listed code stays, shown as run out ([`totp_countdown`]), until the
+    /// list is read again.
     fn code_at(&self, now: u64) -> Option<&str> {
         self.code
             .as_deref()
-            .filter(|_| self.window.is_none_or(|w| w.shown_at(now)))
+            .filter(|_| !self.touch || self.window.is_none_or(|w| w.shown_at(now)))
     }
 }
 
@@ -10453,13 +10460,16 @@ impl App {
         let all = session.calculate_all(now).ok();
         let mut touch = touch.to_vec();
         touch.extend(listing.touch_required.unwrap_or_default());
-        let rows =
+        let mut rows =
             Self::oath_rows_from(listing.credentials, all.as_ref(), &touch, |name, period| {
                 session
                     .calculate_totp(name, now, period)
                     .ok()
                     .map(|otp| otp.code)
             });
+        for row in rows.iter_mut().filter(|r| !r.hotp) {
+            row.window = Some(CodeWindow::for_time(now, u64::from(row.period)));
+        }
         Ok((rows, listing.skipped))
     }
 
@@ -38271,15 +38281,21 @@ mod tests {
         assert_eq!(code_row_color(&p, None), p.accent);
     }
 
-    /// Every code row's countdown: a listed code to the current window's
-    /// end, a touch code to its own window's end, gray "wait" before it.
+    /// Every code row's countdown runs to the end of its code's own window:
+    /// gray "wait" before that begins, gray "0s" once it has ended.
     #[test]
     fn totp_countdown_runs_to_the_codes_own_window() {
         let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
         let start = 33_334 * 30; // the start of a 30 s window
-        let listed = totp_countdown(&p, start + 26, &CodeWindow::listed(30));
+        let list = CodeWindow::for_time(start + 1, 30);
+        let listed = totp_countdown(&p, start + 26, &list);
         assert_eq!((listed.text.as_str(), listed.waiting), ("4s", false));
         assert_eq!(listed.color, p.warn);
+        // Still on screen two seconds into the next window, its re-read
+        // held back by a touch read: run out, not good for 28 s more.
+        let stale = totp_countdown(&p, start + 32, &list);
+        assert_eq!((stale.text.as_str(), stale.pct), ("0s", 0.0));
+        assert_eq!((stale.color, stale.waiting), (p.txt3, false));
         let (_, touch) = CodeWindow::touch_read(start + 5, 30);
         let touched = totp_countdown(&p, start + 5, &touch);
         assert_eq!((touched.text.as_str(), touched.color), ("25s", p.accent));
@@ -43245,6 +43261,7 @@ mod tests {
             button_required: false,
             code: code.map(str::to_owned),
             period: 30,
+            read_at: 0,
         }
     }
 

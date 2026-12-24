@@ -11,6 +11,11 @@
   code unseen. The On-device OTP list's own refresh at the end of a window
   is no longer skipped when another read is running at that moment.
   ([#325])
+- **A code past its time window no longer looks fresh.** When the Token2 or
+  Authenticator list couldn't be read again right away, because another
+  account's read was waiting for a touch, its old codes stayed on screen
+  with the next window's full countdown. They now turn gray at "0s" until
+  the new codes are read. ([#325])
 - Library API (`keyroost-transport`): new
   `FeitianOtpSession::calculate_totp_in_window`, which reads a code for a
   given time, a later window included, and refuses one whose window ended

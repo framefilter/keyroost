@@ -131,12 +131,22 @@ pub struct OtpRow {
     /// TOTP time-step in seconds (e.g. 30 or 60), straight from the entry
     /// record's `timestep` field. Meaningful only for TOTP entries.
     pub period: u16,
+    /// The time (Unix seconds) the listing computed `code` for.
+    pub read_at: u64,
 }
 
 impl OtpRow {
     /// Whether this is a TOTP entry (the rest are HOTP).
     pub(crate) fn is_totp(&self) -> bool {
         self.type_str.eq_ignore_ascii_case("TOTP")
+    }
+
+    /// The window of the listed `code`; `None` for an HOTP entry. After it
+    /// ends the code is out of date until the list is read again, which a
+    /// running job (a read waiting for its touch) can hold back.
+    fn code_window(&self) -> Option<CodeWindow> {
+        self.is_totp()
+            .then(|| CodeWindow::for_time(self.read_at, self.period_secs()))
     }
 
     /// The TOTP period in seconds: the entry's own time-step, 30 when the
@@ -636,6 +646,7 @@ impl App {
                         button_required: e.button_required,
                         code: e.code,
                         period: e.timestep,
+                        read_at: now,
                     })
                     .collect())
             })();
@@ -765,6 +776,7 @@ impl App {
                                 button_required: e.button_required,
                                 code: e.code,
                                 period: e.timestep,
+                                read_at: now,
                             })
                             .collect(),
                         Err(e) => {
@@ -2154,25 +2166,21 @@ impl App {
                         let rkey = (row.app_name.clone(), row.account_name.clone());
                         let copy_key = otp_copy_key(row);
                         let is_copied = copied.as_ref().is_some_and(|k| k == &copy_key);
-                        // A code the listing read, for the current window, or
-                        // one read on touch, for the window it was read for.
+                        // A code the listing read, or one read on touch, each
+                        // with the window it was read for.
                         // TOTP codes count down on the entry's own time-step
                         // (30 or 60s, etc.; 30 if the record reported 0);
                         // HOTP codes are counter-based and have no window.
-                        let shown = row
-                            .code
-                            .as_ref()
-                            .map(|c| {
-                                let window =
-                                    row.is_totp().then(|| CodeWindow::listed(row.period_secs()));
-                                (c, window)
-                            })
-                            .or_else(|| {
-                                touch_codes
-                                    .get(&rkey)
-                                    .filter(|c| c.shown_at(now))
-                                    .map(|c| (&c.code, c.window))
-                            });
+                        let shown =
+                            row.code
+                                .as_ref()
+                                .map(|c| (c, row.code_window()))
+                                .or_else(|| {
+                                    touch_codes
+                                        .get(&rkey)
+                                        .filter(|c| c.shown_at(now))
+                                        .map(|c| (&c.code, c.window))
+                                });
                         match shown {
                             Some((code, window)) => {
                                 let countdown = window.map(|w| crate::totp_countdown(p, now, &w));
@@ -2715,6 +2723,7 @@ mod tests {
             button_required: touch,
             code: None,
             period,
+            read_at: 0,
         }
     }
 
@@ -2769,6 +2778,18 @@ mod tests {
         // A 60 s entry read at :05 of its window: 55 s.
         let code = touch_code(&entry("bob", "TOTP", true, 60), 33_334 * 60 + 5);
         assert_eq!(countdown(&code, 33_334 * 60 + 5).text, "55s");
+    }
+
+    /// A listed code keeps the window it was read for, so one left on screen
+    /// past it (a touch read holds the list's re-read back) shows as run out.
+    #[test]
+    fn a_listed_otp_code_runs_out_with_the_window_it_was_read_for() {
+        let mut r = entry("alice", "TOTP", false, 30);
+        r.read_at = START + 3;
+        let w = r.code_window().unwrap();
+        assert_eq!(w.left(START + 28).0, 2);
+        assert!(w.expired(START + 32));
+        assert!(entry("bob", "HOTP", false, 30).code_window().is_none());
     }
 
     /// A reload keeps a touch TOTP code until its window ends, but only for
@@ -2947,6 +2968,7 @@ mod tests {
             button_required: touch,
             code: code.map(str::to_owned),
             period,
+            read_at: unix_now(),
         }
     }
 
