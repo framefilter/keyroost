@@ -84,6 +84,13 @@ impl CanoKeyAdminSession {
         ok_or_apdu("select canokey admin applet", sw)
     }
 
+    /// Run `wait`, a question asked while this session is open, without
+    /// losing the card: see [`crate::OpenPgpSession::keep_while`], which
+    /// does the same for an OpenPGP session.
+    pub fn keep_while<T>(&self, wait: impl FnOnce() -> T) -> T {
+        recover::keep_transaction_while(&self.card, wait)
+    }
+
     /// The firmware version, `None` when the key doesn't give one keyroost
     /// reads (see [`keyroost_canokey::parse_firmware_version`]).
     pub fn firmware(&mut self) -> Option<admin::FirmwareVersion> {

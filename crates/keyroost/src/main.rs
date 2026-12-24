@@ -1765,10 +1765,10 @@ struct OathRow {
     /// request: re-reading it every time window would make the key wait for a
     /// touch each time, holding back every other row's fresh code meanwhile.
     touch: bool,
-    /// The time window of a TOTP row's code: the current one for codes the
-    /// listing computes; for a touch code read on request, the window it was
-    /// computed for. That one is kept across refreshes until it ends (they
-    /// never re-read it), and its countdown runs to it. `None` for HOTP.
+    /// The time window a TOTP row's code was computed for; its countdown runs
+    /// to the end of it. A listed code is read again then; a touch code read
+    /// on request is kept across refreshes until then (they never re-read
+    /// it). `None` for HOTP.
     window: Option<CodeWindow>,
 }
 
@@ -1796,15 +1796,16 @@ struct TotpCountdown {
     text: String,
     /// The ring's fill, 0 to 1; full while waiting.
     pct: f32,
-    /// The code's and the ring's color: gray while waiting, else
-    /// [`code_row_color`].
+    /// The code's and the ring's color: gray while waiting and once run out,
+    /// else [`code_row_color`].
     color: egui::Color32,
     /// Whether the code's window has yet to begin.
     waiting: bool,
 }
 
-/// The countdown of a TOTP code in `window` at `now`: to the end of the
-/// current window, or of its own for a code read on touch.
+/// The countdown of a TOTP code in `window` at `now`: to the end of that
+/// window. A listed code still on screen after it (the re-read waits for
+/// another job) is gray at "0s", not counted down in the new window.
 fn totp_countdown(p: &Palette, now: u64, window: &CodeWindow) -> TotpCountdown {
     match window.wait(now) {
         Some(left) => TotpCountdown {
@@ -1818,7 +1819,11 @@ fn totp_countdown(p: &Palette, now: u64, window: &CodeWindow) -> TotpCountdown {
             TotpCountdown {
                 text: format!("{secs}s"),
                 pct,
-                color: code_row_color(p, Some(secs)),
+                color: if window.expired(now) {
+                    p.txt3
+                } else {
+                    code_row_color(p, Some(secs))
+                },
                 waiting: false,
             }
         }
@@ -1841,15 +1846,17 @@ impl OathRow {
             hotp,
             period,
             touch: false,
-            window: (!hotp).then(|| CodeWindow::listed(u64::from(period))),
+            window: None,
         }
     }
 
     /// The code to show at `now`: none once a touch code's window has ended.
+    /// A listed code stays, shown as run out ([`totp_countdown`]), until the
+    /// list is read again.
     fn code_at(&self, now: u64) -> Option<&str> {
         self.code
             .as_deref()
-            .filter(|_| self.window.is_none_or(|w| w.shown_at(now)))
+            .filter(|_| !self.touch || self.window.is_none_or(|w| w.shown_at(now)))
     }
 }
 
@@ -3140,9 +3147,9 @@ fn gui_reset_code_error_text(e: &TransportError) -> String {
                 .to_string()
         }
         TransportError::OpenPgpResetCodeRefused { .. } => {
-            "The card refused this reset code without counting a try. If KDF was turned on or \
-             off after the code was set, the code no longer works: unblock with the admin PIN \
-             instead, then set a new reset code."
+            "The card refused this reset code without counting a try. If the code was removed, \
+             or KDF was turned on or off after it was set, it no longer works: unblock with the \
+             admin PIN instead, then set a new reset code."
                 .to_string()
         }
         other => sentence(other),
@@ -10453,13 +10460,16 @@ impl App {
         let all = session.calculate_all(now).ok();
         let mut touch = touch.to_vec();
         touch.extend(listing.touch_required.unwrap_or_default());
-        let rows =
+        let mut rows =
             Self::oath_rows_from(listing.credentials, all.as_ref(), &touch, |name, period| {
                 session
                     .calculate_totp(name, now, period)
                     .ok()
                     .map(|otp| otp.code)
             });
+        for row in rows.iter_mut().filter(|r| !r.hotp) {
+            row.window = Some(CodeWindow::for_time(now, u64::from(row.period)));
+        }
         Ok((rows, listing.skipped))
     }
 
@@ -11058,7 +11068,7 @@ impl App {
                         p,
                         "Secret",
                         &mut self.oath.add.secret,
-                        "base32 (behind the QR code)",
+                        "base32 (in the QR code)",
                         96.0,
                         300.0,
                     );
@@ -14673,7 +14683,9 @@ impl App {
         // Drop impl) must not survive onto another key (KEY-007).
         self.security_keys.advanced = None;
         wipe(&mut self.oath.password_input);
-        wipe(&mut self.oath.add.secret);
+        // The whole dialog, not only its secret: left open, it would add to the
+        // key selected next.
+        self.oath_add_modal_close();
         wipe(&mut self.otp.add.secret);
         self.openpgp.wipe_secrets();
         // Destructive confirmations are per-device: a delete/reset dialog
@@ -18504,14 +18516,14 @@ pub(crate) fn field_secret_edit(
     let mut revealed = pin_field_revealed(ui.ctx(), id, now);
     let resp = inline_secret_edit(ui, p, buf, &mut revealed, hint, width, id, scope);
     ui.ctx()
-        .data_mut(|d| d.insert_temp(id.with("pin_reveal"), (revealed, now)));
+        .data_mut(|d| d.insert_temp(secret_text::reveal_key(id), (revealed, now)));
     resp
 }
 
 /// Whether the [`pin_field`] with this id is shown, as of frame `now`: the
 /// stored flag, unless the field was not drawn in the frame before.
-fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
-    ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+pub(crate) fn pin_field_revealed(ctx: &egui::Context, id: egui::Id, now: u64) -> bool {
+    ctx.data(|d| d.get_temp::<(bool, u64)>(secret_text::reveal_key(id)))
         .is_some_and(|(revealed, seen)| revealed && seen + 1 >= now)
 }
 
@@ -18570,12 +18582,7 @@ fn inline_secret_edit(
         .masked(!*revealed)
         .scope(scope)
         .style(|edit| {
-            let edit = edit.desired_width(width).margin(egui::Margin {
-                left: 4,
-                right: 30,
-                top: 2,
-                bottom: 2,
-            });
+            let edit = edit.desired_width(width).margin(EYE_TEXT_MARGIN);
             if hint.is_empty() {
                 edit
             } else {
@@ -18583,6 +18590,27 @@ fn inline_secret_edit(
             }
         })
         .show(ui);
+    reveal_eye(ui, p, &resp, revealed);
+    resp
+}
+
+/// The text margin of a secret box with an eye: [`theme::TEXT_EDIT_MARGIN`],
+/// widened on the right to keep the text clear of the icon.
+pub(crate) const EYE_TEXT_MARGIN: egui::Margin = egui::Margin {
+    left: 4,
+    right: 30,
+    top: 2,
+    bottom: 2,
+};
+
+/// The show/hide eye of the secret box drawn as `resp`: a click flips
+/// `revealed`.
+pub(crate) fn reveal_eye(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    resp: &egui::Response,
+    revealed: &mut bool,
+) {
     // Eye toggle painted over the field's own right edge. This claims no
     // extra layout space of its own — it only paints/interacts within the
     // rect the TextEdit above already occupies.
@@ -18608,7 +18636,6 @@ fn inline_secret_edit(
         *revealed = !*revealed;
     }
     let _ = ir.on_hover_text(if *revealed { "Hide" } else { "Show" });
-    resp
 }
 
 /// Like [`pin_field`], but the value can be revealed via [`inline_secret_edit`]'s
@@ -22602,7 +22629,7 @@ impl App {
                 let resp = SecretEdit::singleline(pin, secret_id("rename-pin"))
                     .style(|e| e.margin(theme::TEXT_EDIT_MARGIN).desired_width(160.0))
                     .enabled(!finger_waits)
-                    .show(ui);
+                    .show_with_eye(ui, p);
                 submit =
                     !held && resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if offer_finger {
@@ -24045,7 +24072,7 @@ impl App {
                             .hint_text("FIDO2 PIN")
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -29280,7 +29307,7 @@ impl App {
                             .align(egui::Align2::LEFT_CENTER)
                     })
                     .sized([220.0, 32.0])
-                    .show(ui);
+                    .show_with_eye(ui, p);
                     let submit =
                         theme::key_button(ui, p, BtnKind::Primary, "Unlock", waiting.as_deref())
                             .clicked();
@@ -38269,15 +38296,21 @@ mod tests {
         assert_eq!(code_row_color(&p, None), p.accent);
     }
 
-    /// Every code row's countdown: a listed code to the current window's
-    /// end, a touch code to its own window's end, gray "wait" before it.
+    /// Every code row's countdown runs to the end of its code's own window:
+    /// gray "wait" before that begins, gray "0s" once it has ended.
     #[test]
     fn totp_countdown_runs_to_the_codes_own_window() {
         let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
         let start = 33_334 * 30; // the start of a 30 s window
-        let listed = totp_countdown(&p, start + 26, &CodeWindow::listed(30));
+        let list = CodeWindow::for_time(start + 1, 30);
+        let listed = totp_countdown(&p, start + 26, &list);
         assert_eq!((listed.text.as_str(), listed.waiting), ("4s", false));
         assert_eq!(listed.color, p.warn);
+        // Still on screen two seconds into the next window, its re-read
+        // held back by a touch read: run out, not good for 28 s more.
+        let stale = totp_countdown(&p, start + 32, &list);
+        assert_eq!((stale.text.as_str(), stale.pct), ("0s", 0.0));
+        assert_eq!((stale.color, stale.waiting), (p.txt3, false));
         let (_, touch) = CodeWindow::touch_read(start + 5, 30);
         let touched = totp_countdown(&p, start + 5, &touch);
         assert_eq!((touched.text.as_str(), touched.color), ("25s", p.accent));
@@ -40950,9 +40983,9 @@ mod tests {
             super::gui_reset_code_error_text(&TransportError::OpenPgpResetCodeRefused {
                 sw: 0x6A80
             }),
-            "The card refused this reset code without counting a try. If KDF was turned on or \
-             off after the code was set, the code no longer works: unblock with the admin PIN \
-             instead, then set a new reset code."
+            "The card refused this reset code without counting a try. If the code was removed, \
+             or KDF was turned on or off after it was set, it no longer works: unblock with the \
+             admin PIN instead, then set a new reset code."
         );
         // Anything else: the transport's words as a sentence.
         assert_eq!(
@@ -41496,7 +41529,7 @@ mod tests {
             });
         };
         let shown = |ctx: &egui::Context, id: egui::Id| {
-            ctx.data(|d| d.get_temp::<(bool, u64)>(id.with("pin_reveal")))
+            ctx.data(|d| d.get_temp::<(bool, u64)>(secret_text::reveal_key(id)))
                 .is_some_and(|(r, _)| r)
         };
         frame(&ctx, vec![], true);
@@ -43243,6 +43276,7 @@ mod tests {
             button_required: false,
             code: code.map(str::to_owned),
             period: 30,
+            read_at: 0,
         }
     }
 
@@ -44187,6 +44221,26 @@ mod tests {
         assert!(app.oath.confirm_delete.is_none());
         assert!(app.openpgp.cred_modal.is_none());
         assert!(!app.security_keys.reset.open);
+    }
+
+    /// The OATH "New credential" dialog belongs to the key it was opened for:
+    /// unplugging that key, or picking another, closes it. Only its secret
+    /// used to be wiped, so the dialog stayed up over the next key with the
+    /// name still filled in, and Add would have written there.
+    #[test]
+    fn selection_change_closes_the_oath_add_dialog() {
+        let mut app = App::default();
+        app.oath.add = OathAddDialog::opened();
+        app.oath.add.name = "issuer:acct".into();
+        app.oath.add.secret = "JBSWY3DPEHPK3PXP".into();
+        app.oath.add.busy = true;
+
+        app.on_device_selected(Some("serial:AAA".into()));
+
+        assert!(!app.oath.add.open);
+        assert!(!app.oath.add.busy);
+        assert!(app.oath.add.name.is_empty());
+        assert!(app.oath.add.secret.is_empty());
     }
 
     /// The OATH delete confirmation is only armed with a concrete device
@@ -45800,7 +45854,7 @@ mod key_usage_tests {
             }
             texts
                 .iter()
-                .find(|(t, _)| t == "base32 (behind the QR code)")
+                .find(|(t, _)| t == "base32 (in the QR code)")
                 .map(|(_, r)| r.center())
                 .expect("the Secret hint is drawn")
         };

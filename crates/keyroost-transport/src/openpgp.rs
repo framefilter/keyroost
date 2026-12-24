@@ -387,6 +387,17 @@ impl OpenPgpSession {
         self.debug = on;
     }
 
+    /// Run `wait`, a question or a PIN prompt asked while this session is
+    /// open, without losing the card. Windows resets a card whose
+    /// transaction sees no call for more than five seconds, so a session
+    /// held across a prompt found the card reset when the person answered;
+    /// this asks for the card's status every two seconds meanwhile, which
+    /// sends nothing to the card. Other programs still wait for the card
+    /// until the session ends.
+    pub fn keep_while<T>(&self, wait: impl FnOnce() -> T) -> T {
+        recover::keep_transaction_while(&self.card, wait)
+    }
+
     /// Names of connected readers whose OpenPGP applet answers `SELECT` with
     /// `9000`. Cards without the applet (e.g. the test Solo 2) are skipped, so a
     /// front-end can auto-pick a lone OpenPGP card or list the choices.
@@ -1811,9 +1822,9 @@ fn clear_reset_code_with(tx: &mut Tx, kdf: &pgp::Kdf, admin: &[u8]) -> Result<()
 /// ([`TransportError::OpenPgpNoResetCode`]: no code, or a blocked one), and
 /// with the setting off, both values must fit the card's maxima.
 ///
-/// A `6A80` answer is [`TransportError::OpenPgpResetCodeRefused`]: the card
-/// refused the code outright and counted no try (a re-read of `C4` that
-/// shows the counter dropped makes it a wrong code instead).
+/// A `6A80` or `6985` answer is [`TransportError::OpenPgpResetCodeRefused`]:
+/// the card refused the code outright and counted no try (a re-read of `C4`
+/// that shows the counter dropped makes it a wrong code instead).
 ///
 /// A wrong code is [`TransportError::OpenPgpResetCodeRejected`] with the
 /// tries left: from `63Cx`, or, for a card that answers `6982`/`6983`
@@ -1848,8 +1859,10 @@ fn unblock_with_reset_code_with(
             tries_remaining: Some(n),
         });
     }
-    if sw == SW_INCORRECT_PARAMETERS {
+    if sw == SW_INCORRECT_PARAMETERS || sw == SW_CONDITIONS_NOT_SATISFIED {
         // Refused outright, unless the re-read shows a try was counted.
+        // A Token2 PIN+ answers `6985` once its reset code was removed or
+        // KDF was switched, and its counter stays at 3.
         return match read_pw_status(tx).map(|s| s.tries_rc) {
             Ok(n) if n < before => Err(TransportError::OpenPgpResetCodeRejected {
                 tries_remaining: Some(n),
@@ -2928,6 +2941,24 @@ mod tests {
             TransportError::OpenPgpResetCodeRefused { sw: 0x6A80 }.to_string(),
             "the card refused this reset code without counting a try"
         );
+    }
+
+    #[test]
+    fn unblock_with_reset_code_maps_6985_to_refused() {
+        // A Token2 PIN+ whose reset code was removed: 6985, counter still 3.
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6985), pw_status(3)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRefused { sw: 0x6985 })
+        ));
+        // ...unless the re-read shows a try was counted.
+        let mut card = ScriptedCard::new(vec![pw_status(3), (vec![], 0x6985), pw_status(2)]);
+        assert!(matches!(
+            unblock_rc_on(&mut card, &pgp::Kdf::Off, b"87654321", b"654321"),
+            Err(TransportError::OpenPgpResetCodeRejected {
+                tries_remaining: Some(2)
+            })
+        ));
     }
 
     #[test]

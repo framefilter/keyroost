@@ -7973,6 +7973,15 @@ trait CanoKeyDeviceReset {
     fn admin_pin_blocked(&mut self) -> Result<bool, keyroost_transport::TransportError>;
     fn block_admin_pin(&mut self) -> Result<(), keyroost_transport::TransportError>;
     fn reset_device(&mut self) -> Result<(), keyroost_transport::TransportError>;
+    /// Ask the question with the session held open: the real session keeps
+    /// its card from being reset meanwhile
+    /// ([`keyroost_transport::CanoKeyAdminSession::keep_while`]).
+    fn ask_held(
+        &self,
+        ask: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        ask()
+    }
 }
 
 impl CanoKeyDeviceReset for keyroost_transport::CanoKeyAdminSession {
@@ -7985,6 +7994,12 @@ impl CanoKeyDeviceReset for keyroost_transport::CanoKeyAdminSession {
     fn reset_device(&mut self) -> Result<(), keyroost_transport::TransportError> {
         self.factory_reset()
     }
+    fn ask_held(
+        &self,
+        ask: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        self.keep_while(ask)
+    }
 }
 
 /// Read the Admin PIN's state, ask (`ask` gets the action to confirm), then
@@ -7996,7 +8011,7 @@ fn canokey_factory_reset_steps(
     ask: impl FnOnce(&str) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let blocked = admin.admin_pin_blocked()?;
-    ask(&canokey_factory_reset_action(blocked))?;
+    admin.ask_held(|| ask(&canokey_factory_reset_action(blocked)))?;
     if !blocked {
         errln!("factory reset: blocking the CanoKey Admin PIN\u{2026}");
         admin.block_admin_pin()?;
@@ -11627,14 +11642,17 @@ fn run_openpgp_kdf(cmd: &OpenpgpKdfCmd, debug: bool) -> Result<(), Box<dyn std::
     }
     // The session stays open across the question, which ties it to the
     // card the user saw: no re-check (that would SELECT applets on it).
-    crate::prompt::confirm_statement_then_read(
-        &dev,
-        *yes,
-        |_| kdf_cli_confirmation(check.confirmation(target), check.has_reset_code),
-        &format!("turn {} KDF", target.word()),
-    )?;
+    // `keep_while` keeps Windows from resetting the held card meanwhile.
     let finishing = matches!(check.pending, KdfPending::Finish(_));
-    let (admin, user) = kdf_secret_pair(cmd, finishing).read_text(&mut sec)?;
+    let (admin, user) = session.keep_while(|| -> Result<_, Box<dyn std::error::Error>> {
+        crate::prompt::confirm_statement_then_read(
+            &dev,
+            *yes,
+            |_| kdf_cli_confirmation(check.confirmation(target), check.has_reset_code),
+            &format!("turn {} KDF", target.word()),
+        )?;
+        Ok(kdf_secret_pair(cmd, finishing).read_text(&mut sec)?)
+    })?;
     match session.switch_kdf(target, admin.as_bytes(), user.as_bytes(), &mut journal) {
         Ok(done) => {
             outln!("{}", done.message(Some(KDF_RESET_CODE_SET)));
@@ -11714,9 +11732,9 @@ fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::e
                 .to_string()
         }
         E::OpenPgpResetCodeRefused { .. } => "The card refused this reset code without counting a \
-             try. If KDF was turned on or off after the code was set, the code no longer works: \
-             unblock with the admin PIN instead (`keyroostctl openpgp pin unblock`), then set a \
-             new reset code (`keyroostctl openpgp reset-code set`)."
+             try. If the code was removed, or KDF was turned on or off after it was set, it no \
+             longer works: unblock with the admin PIN instead (`keyroostctl openpgp pin unblock`), \
+             then set a new reset code (`keyroostctl openpgp reset-code set`)."
             .to_string(),
         other => return other.into(),
     };
@@ -11767,13 +11785,15 @@ fn run_openpgp_reset_code(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn s
             }
             // The session stays open across the question and the PIN,
             // which ties it to the card the user saw (as `openpgp kdf`).
-            crate::prompt::confirm_statement_then_read(
-                &dev,
-                *yes,
-                |_| RESET_CODE_CLEAR_QUESTION.to_string(),
-                "remove the OpenPGP reset code",
-            )?;
-            let admin = sec.read(&PGP_ADMIN_PIN, src)?;
+            let admin = session.keep_while(|| -> Result<_, Box<dyn std::error::Error>> {
+                crate::prompt::confirm_statement_then_read(
+                    &dev,
+                    *yes,
+                    |_| RESET_CODE_CLEAR_QUESTION.to_string(),
+                    "remove the OpenPGP reset code",
+                )?;
+                Ok(sec.read(&PGP_ADMIN_PIN, src)?)
+            })?;
             session
                 .clear_reset_code(admin.as_bytes())
                 .map_err(reset_code_cli_error)?;
@@ -12218,7 +12238,7 @@ fn run_openpgp(cmd: &OpenpgpCmd, debug: bool) -> Result<(), Box<dyn std::error::
                 }
                 // The session stays open while the secrets are read, which
                 // ties it to the card the counter came from.
-                let (code, new) = pair.read_text(&mut sec)?;
+                let (code, new) = session.keep_while(|| pair.read_text(&mut sec))?;
                 session
                     .unblock_with_reset_code(code.as_bytes(), new.as_bytes())
                     .map_err(reset_code_cli_error)?;
@@ -25730,9 +25750,9 @@ mod cli_tests {
         );
         assert_eq!(
             text(E::OpenPgpResetCodeRefused { sw: 0x6A80 }),
-            "The card refused this reset code without counting a try. If KDF was turned on or \
-             off after the code was set, the code no longer works: unblock with the admin PIN \
-             instead (`keyroostctl openpgp pin unblock`), then set a new reset code \
+            "The card refused this reset code without counting a try. If the code was removed, \
+             or KDF was turned on or off after it was set, it no longer works: unblock with the \
+             admin PIN instead (`keyroostctl openpgp pin unblock`), then set a new reset code \
              (`keyroostctl openpgp reset-code set`)."
         );
         // Anything else reads as the transport says it.

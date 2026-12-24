@@ -8,8 +8,9 @@
 //! seconds ahead ([`CodeWindow::touch_read`]), so it doesn't run out right
 //! after the touch; near the end of a window that makes it the next window's
 //! code, which is good only once that window begins ([`CodeWindow::wait`]).
-//! A code a list shows follows the current window ([`CodeWindow::listed`]):
-//! the list is read again when it ends. An HOTP code has no window.
+//! A list is read again when its codes' window ends; a listed code still on
+//! screen after that has run out ([`CodeWindow::expired`]). An HOTP code has
+//! no window.
 
 /// How far ahead a touch read computes its code, as Yubico Authenticator
 /// does: one read in the last seconds of a window gets the next window's
@@ -31,28 +32,18 @@ pub const WINDOW_ENDED_DURING_TOUCH: &str =
 pub struct CodeWindow {
     /// The period in seconds (at least 1).
     period: u64,
-    /// The end (Unix seconds) of the window the code was computed for;
-    /// `None` for a listed code, which follows the current window.
-    valid_until: Option<u64>,
+    /// The end (Unix seconds) of the window the code was computed for.
+    valid_until: u64,
 }
 
 impl CodeWindow {
-    /// A code the listing computed for the current window of a
-    /// `period`-second credential.
-    pub fn listed(period: u64) -> Self {
-        CodeWindow {
-            period: period.max(1),
-            valid_until: None,
-        }
-    }
-
     /// A code computed for `at` (Unix seconds) by a `period`-second
     /// credential: good until the end of the window `at` falls in.
     pub fn for_time(at: u64, period: u64) -> Self {
         let period = period.max(1);
         CodeWindow {
             period,
-            valid_until: Some((at / period + 1) * period),
+            valid_until: (at / period + 1) * period,
         }
     }
 
@@ -65,33 +56,28 @@ impl CodeWindow {
         (at, Self::for_time(at, period))
     }
 
-    /// Whether the code is still good at `now`. A listed code always is:
-    /// the list is read again when its window ends.
+    /// Whether the code is still good at `now`.
     pub fn shown_at(&self, now: u64) -> bool {
-        self.valid_until.is_none_or(|end| now < end)
+        now < self.valid_until
     }
 
-    /// Whether the code's window has ended at `now` (never for a listed
-    /// code).
+    /// Whether the code's window has ended at `now`.
     pub fn expired(&self, now: u64) -> bool {
         !self.shown_at(now)
     }
 
     /// Seconds left on the code at `now`, waiting included, and that as a
     /// share of the period (0 to 1, for a countdown ring): to the end of the
-    /// code's own window, or of the current one for a listed code.
+    /// code's own window, and 0 after it.
     pub fn left(&self, now: u64) -> (u64, f32) {
-        let secs = match self.valid_until {
-            Some(end) => end.saturating_sub(now),
-            None => self.period - now % self.period,
-        };
+        let secs = self.valid_until.saturating_sub(now);
         (secs, (secs as f32 / self.period as f32).min(1.0))
     }
 
     /// Seconds until a code read ahead has its window begin at `now`, or
-    /// `None` once it has (and always for a listed code).
+    /// `None` once it has.
     pub fn wait(&self, now: u64) -> Option<u64> {
-        let start = self.valid_until?.saturating_sub(self.period);
+        let start = self.valid_until.saturating_sub(self.period);
         (now < start).then(|| start - now)
     }
 }
@@ -107,10 +93,10 @@ mod tests {
     fn a_touch_read_late_in_a_window_gets_the_next_windows_code() {
         // At :05 the code is for this window, valid until :30.
         let (at, w) = CodeWindow::touch_read(START + 5, 30);
-        assert_eq!((at, w.valid_until), (START + 15, Some(START + 30)));
+        assert_eq!((at, w.valid_until), (START + 15, START + 30));
         // At :25 it reads for :35, so the code lasts until :60.
         let (at, w) = CodeWindow::touch_read(START + 25, 30);
-        assert_eq!((at, w.valid_until), (START + 35, Some(START + 60)));
+        assert_eq!((at, w.valid_until), (START + 35, START + 60));
     }
 
     #[test]
@@ -142,10 +128,10 @@ mod tests {
     #[test]
     fn a_short_period_reads_ahead_less_than_one_window() {
         let (at, w) = CodeWindow::touch_read(START + 2, 5);
-        assert_eq!((at, w.valid_until), (START + 3, Some(START + 5)));
+        assert_eq!((at, w.valid_until), (START + 3, START + 5));
         assert_eq!(w.left(START + 2).0, 3);
         let (at, w) = CodeWindow::touch_read(START + 4, 5);
-        assert_eq!((at, w.valid_until), (START + 5, Some(START + 10)));
+        assert_eq!((at, w.valid_until), (START + 5, START + 10));
         assert_eq!(w.wait(START + 4), Some(1));
         for t in START..START + 5 {
             let (_, w) = CodeWindow::touch_read(t, 5);
@@ -161,24 +147,22 @@ mod tests {
     #[test]
     fn a_code_for_a_known_time_lasts_until_that_windows_end() {
         let w = CodeWindow::for_time(START + 7, 30);
-        assert_eq!(w.valid_until, Some(START + 30));
+        assert_eq!(w.valid_until, START + 30);
         assert_eq!((w.left(START + 7).0, w.wait(START + 7)), (23, None));
         assert!(w.expired(START + 30));
         // A 60 s credential.
-        assert_eq!(
-            CodeWindow::for_time(START, 60).valid_until,
-            Some(START + 60)
-        );
+        assert_eq!(CodeWindow::for_time(START, 60).valid_until, START + 60);
     }
 
+    /// A listed code still on screen in the next window (its re-read waits
+    /// for another job) has run out: it doesn't count that window down.
     #[test]
-    fn a_listed_code_follows_the_current_window_and_never_expires() {
-        let w = CodeWindow::listed(30);
-        assert_eq!(w.left(START + 25).0, 5);
-        assert_eq!(w.wait(START + 25), None);
-        assert!(w.shown_at(u64::MAX));
-        assert_eq!(w.valid_until, None);
+    fn a_code_never_takes_on_the_next_windows_countdown() {
+        let w = CodeWindow::for_time(START + 28, 30);
+        assert_eq!(w.left(START + 28).0, 2);
+        assert_eq!(w.left(START + 32), (0, 0.0));
+        assert!(w.expired(START + 32));
         // A period of 0 can't divide by zero.
-        assert_eq!(CodeWindow::listed(0).left(START).0, 1);
+        assert_eq!(CodeWindow::for_time(START, 0).left(START).0, 1);
     }
 }

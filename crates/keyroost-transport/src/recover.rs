@@ -82,6 +82,50 @@ pub(crate) fn release(card: Card) {
     let _ = card.disconnect(pcsc::Disposition::LeaveCard);
 }
 
+/// How often [`keep_transaction_while`] asks for the card's status: well
+/// inside the five seconds after which Windows resets an idle card.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Run `wait` (something that waits for the person, such as a question or
+/// a PIN prompt) while the session on `card` keeps its PC/SC transaction.
+///
+/// Windows resets a card whose transaction sees no call for more than five
+/// seconds (`SCardBeginTransaction`), and the next command then fails with
+/// `SCARD_W_RESET_CARD`. Seen on a YubiKey 5 at `openpgp kdf enable`'s
+/// question. Asking for the card's status (`SCardStatus`) every two
+/// seconds counts as a call there and sends nothing to the card. Other
+/// PC/SC stacks don't reset an idle card; the status calls are harmless
+/// there.
+pub(crate) fn keep_transaction_while<T>(card: &Card, wait: impl FnOnce() -> T) -> T {
+    keep_alive_while(
+        || {
+            let _ = card.status2_len();
+        },
+        KEEPALIVE_INTERVAL,
+        wait,
+    )
+}
+
+/// [`keep_transaction_while`] with the call and its interval given: `tick`
+/// runs on another thread every `interval` until `wait` returns (or
+/// panics).
+fn keep_alive_while<T>(tick: impl Fn() + Sync, interval: Duration, wait: impl FnOnce() -> T) -> T {
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    let tick = &tick;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                stopped.recv_timeout(interval)
+            {
+                tick();
+            }
+        });
+        let out = wait();
+        drop(stop);
+        out
+    })
+}
+
 /// One session's opening, retried once if it finds the card just reset.
 ///
 /// The caller loops over connect, begin transaction and SELECT, handing each
@@ -182,6 +226,37 @@ mod tests {
         ] {
             assert!(!is_card_reset_or_absent(&e), "{e:?}");
         }
+    }
+
+    #[test]
+    fn the_keepalive_ticks_while_waiting_and_stops_after() {
+        let ticks = std::sync::atomic::AtomicU32::new(0);
+        let out = keep_alive_while(
+            || {
+                ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+            Duration::from_millis(10),
+            || {
+                std::thread::sleep(Duration::from_millis(100));
+                7
+            },
+        );
+        assert_eq!(out, 7);
+        let seen = ticks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(seen >= 3, "ticked {seen} times");
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            ticks.load(std::sync::atomic::Ordering::Relaxed),
+            seen,
+            "no tick once the wait is over"
+        );
+    }
+
+    #[test]
+    fn a_quick_wait_returns_without_waiting_for_a_tick() {
+        let start = Instant::now();
+        keep_alive_while(|| {}, Duration::from_secs(60), || ());
+        assert!(start.elapsed() < Duration::from_secs(5));
     }
 
     #[test]

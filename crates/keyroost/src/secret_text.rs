@@ -90,6 +90,12 @@ pub(crate) fn secret_id(name: &'static str) -> egui::Id {
     egui::Id::unique(("keyroost-secret-box", name))
 }
 
+/// Where egui's memory keeps whether the secret box `id` shows its text, and
+/// the frame it was last drawn in.
+pub(crate) fn reveal_key(id: egui::Id) -> egui::Id {
+    id.with("pin_reveal")
+}
+
 /// The id of a labeled secret row in a dialog: the dialog's ui, the row's
 /// kind and label, and its buffer (labels repeat within a dialog, e.g.
 /// "Repeat"). Not its position, which a conditional row above it can hand
@@ -186,6 +192,7 @@ pub(crate) fn scrub_scopes(ctx: &egui::Context, scopes: &[SecretScope]) {
     let focused = ctx.memory(|m| m.focused());
     for id in ids {
         clear_edit_undo(ctx, id);
+        ctx.data_mut(|d| d.remove::<(bool, u64)>(reveal_key(id)));
         if focused == Some(id) {
             ctx.memory_mut(|m| m.surrender_focus(id));
         }
@@ -308,6 +315,24 @@ impl<'t> SecretEdit<'t> {
         }
         guard(&ctx, &resp);
         mark_drawn(&ctx, id, scope);
+        resp
+    }
+
+    /// [`Self::show`] with a show/hide eye inside the box's right edge, for
+    /// a box that keeps no reveal flag of its own. It starts hidden, and is
+    /// hidden again once the box wasn't drawn for a frame (its card or
+    /// dialog went away) or its scope was torn down ([`scrub_scopes`]).
+    pub(crate) fn show_with_eye(self, ui: &mut egui::Ui, p: &crate::Palette) -> egui::Response {
+        let id = self.id;
+        let now = ui.ctx().cumulative_frame_nr();
+        let mut revealed = crate::pin_field_revealed(ui.ctx(), id, now);
+        let resp = self
+            .masked(!revealed)
+            .style(|e| e.margin(crate::EYE_TEXT_MARGIN))
+            .show(ui);
+        crate::reveal_eye(ui, p, &resp, &mut revealed);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(reveal_key(id), (revealed, now)));
         resp
     }
 }
@@ -585,6 +610,56 @@ mod tests {
         assert_eq!(kb.ctx.memory(|m| m.focused()), Some(id));
         let held = egui::TextEdit::load_state(&kb.ctx, id).unwrap();
         assert!(!edit_state_needs_scrub(&held));
+    }
+
+    /// A box drawn with [`SecretEdit::show_with_eye`]: hidden at first, shown
+    /// by its eye, and hidden again after a frame without it and after its
+    /// scope's teardown, which can redraw it at once for another key.
+    #[test]
+    fn the_eye_shows_a_box_until_it_goes_away_or_its_scope_does() {
+        use crate::key_usage_tests::{chrome_frame, click_events, eye_of, shows};
+        let ctx = egui::Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let p = crate::list_filter::test_support::palette();
+        let id = secret_id("test-eye");
+        let mut buf = String::from("864213");
+        let mut frame = |events: Vec<egui::Event>, open: bool| {
+            chrome_frame(&ctx, events, |ui| {
+                if open {
+                    SecretEdit::singleline(&mut buf, id)
+                        .sized([220.0, 32.0])
+                        .show_with_eye(ui, &p);
+                }
+            })
+            .0
+        };
+        let reveal =
+            |frame: &mut dyn FnMut(Vec<egui::Event>, bool) -> Vec<(String, egui::Rect)>| {
+                for events in click_events(eye_of(&ctx, id)) {
+                    frame(events, true);
+                }
+                assert!(
+                    shows(&frame(Vec::new(), true), "864213"),
+                    "the eye shows it"
+                );
+            };
+        frame(Vec::new(), true);
+        assert!(!shows(&frame(Vec::new(), true), "864213"), "starts hidden");
+        reveal(&mut frame);
+        frame(Vec::new(), false);
+        frame(Vec::new(), false);
+        assert!(
+            !shows(&frame(Vec::new(), true), "864213"),
+            "hidden when back"
+        );
+        reveal(&mut frame);
+        scrub_scopes(&ctx, &[SecretScope::Vault]);
+        assert!(shows(&frame(Vec::new(), true), "864213"), "another scope's");
+        scrub_scopes(&ctx, &[SecretScope::Key]);
+        assert!(
+            !shows(&frame(Vec::new(), true), "864213"),
+            "its own scope's"
+        );
     }
 
     /// Every text box outside this module that is not a secret: (file,
