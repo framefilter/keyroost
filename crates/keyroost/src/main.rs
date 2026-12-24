@@ -11068,7 +11068,7 @@ impl App {
                         p,
                         "Secret",
                         &mut self.oath.add.secret,
-                        "base32 (behind the QR code)",
+                        "base32 (in the QR code)",
                         96.0,
                         300.0,
                     );
@@ -45854,7 +45854,7 @@ mod key_usage_tests {
             }
             texts
                 .iter()
-                .find(|(t, _)| t == "base32 (behind the QR code)")
+                .find(|(t, _)| t == "base32 (in the QR code)")
                 .map(|(_, r)| r.center())
                 .expect("the Secret hint is drawn")
         };

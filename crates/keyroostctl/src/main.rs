@@ -11733,8 +11733,8 @@ fn reset_code_cli_error(e: keyroost_transport::TransportError) -> Box<dyn std::e
         }
         E::OpenPgpResetCodeRefused { .. } => "The card refused this reset code without counting a \
              try. If the code was removed, or KDF was turned on or off after it was set, it no \
-             longer works: unblock with the admin PIN instead (`keyroostctl openpgp pin unblock`), then set a \
-             new reset code (`keyroostctl openpgp reset-code set`)."
+             longer works: unblock with the admin PIN instead (`keyroostctl openpgp pin unblock`), \
+             then set a new reset code (`keyroostctl openpgp reset-code set`)."
             .to_string(),
         other => return other.into(),
     };

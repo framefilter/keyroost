@@ -13,4 +13,4 @@
   for its status every two seconds, which sends nothing to the card; another
   program still waits for the card until the command ends. Library API
   (`keyroost-transport`): new `OpenPgpSession::keep_while` and
-  `CanoKeyAdminSession::keep_while`.
+  `CanoKeyAdminSession::keep_while`. ([#331], [#333])
