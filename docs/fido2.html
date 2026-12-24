@@ -146,9 +146,10 @@ keyroostctl fido credential list --unlock auto --pin env:KR_PIN   # the finger, 
     <p><code>--unlock fingerprint</code> takes no PIN, so adding <code>--pin</code> is an
       error. <code>--unlock auto</code> uses the finger when the key offers it, and
       otherwise, or when the finger is refused, the PIN given by <code>--pin</code>; it never
-      asks for a PIN, and it says which one unlocked the key. Every command that takes the
-      FIDO2 PIN takes <code>--unlock</code>, apart from <code>fido pin change</code>, which
-      needs the current PIN itself. <code>fido credential compare</code> asks each key for
+      asks for a PIN, and it says which one unlocked the key. Every <code>fido</code> command that takes
+      the PIN takes <code>--unlock</code>, apart from <code>fido pin change</code>, which
+      needs the current PIN itself; so do <code>name set</code> and <code>name clear</code>.
+      The <code>trustkey</code> commands take only the PIN. <code>fido credential compare</code> asks each key for
       its own touch.</p>
     <p>Managing fingerprints and changing settings with a finger work only on keys that
       allow it in their <code>getInfo</code> (<code>uvBioEnroll</code>,
@@ -185,6 +186,8 @@ keyroostctl fido credential list --unlock auto --pin env:KR_PIN   # the finger, 
       (<a href="fingerprint.html">see Fingerprints</a>), and <strong>Storage</strong> for
       the key's largeBlob area (<a href="storage.html">see Storage</a>) — a key that
       doesn't advertise one of those simply gets no tab for it.
+      A list with more than 8 entries has a filter box above it;
+      Ctrl+F (Cmd+F on macOS) jumps to it and Esc clears it.
       <strong>Settings</strong> is always present on a CTAP2 key: it carries the FIDO2
       reset (a baseline CTAP2 command) as well as the security-policy controls such as
       Always require user verification and minimum PIN length, which appear only when

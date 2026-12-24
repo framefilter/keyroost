@@ -226,7 +226,9 @@ keyroostctl openpgp key expiry --set never --public alice.pub.asc --backup alice
         SHA-1), <strong>decrypt</strong>, and <strong>authenticate</strong> (client/SSH
         signature with the Authentication key); set cardholder name / URL; record each key's
         fingerprint and creation time when it is written, so GnuPG recognizes it; <strong>change the user or admin PIN</strong> and <strong>unblock a
-        locked PIN</strong> (via the admin PIN / PW3); and factory-reset the applet. The
+        locked user PIN</strong> (with the admin PIN / PW3, or a <a href="#reset-code">reset
+        code</a>); set or remove a reset code; turn the <a href="#kdf">KDF setting</a> on or
+        off; and factory-reset the applet. The
         output of <code>sign</code>/<code>authenticate</code> is the card's raw signature:
         PKCS#1 for RSA, <code>r||s</code> (not DER) for ECDSA, <code>R||S</code> for
         Ed25519.</p>
@@ -250,7 +252,7 @@ keyroostctl openpgp key generate --slot sign --algorithm ed25519 --yes --admin-p
       OpenPGP Card spec (APDU + BER-TLV); the host-side key generation, backup reading and
       writing, and key-file parsing use a small set of vetted cryptographic libraries. Local
       signature verification is not offered.</p>
-    <h3>Reset code</h3>
+    <h3 id="reset-code">Reset code</h3>
     <p>A <strong>reset code</strong> is an optional code that unblocks a blocked user PIN
       without the admin PIN. It helps when someone else, such as IT, keeps the admin PIN.
       In the OpenPGP tab, the PINs row has <strong>Set reset code&hellip;</strong> (it reads
@@ -264,7 +266,18 @@ keyroostctl openpgp pin unblock --reset-code env:RESET_CODE --device my-yubikey<
     <p class="kr-muted">Some cards don't allow removing a reset code. A YubiKey refuses, but you
       can replace it with a new one; an OpenPGP factory reset removes it too, along with the
       keys. A Nitrokey 3 removes it. Turning KDF on or off ends a reset code, so set a new one
-      afterward. <code>openpgp info</code> shows whether the card has one.</p>
+      afterward. <code>openpgp info</code> shows how many tries the reset code has
+      left; at 0 the card has none, or it is blocked. A Token2 PIN+ still shows one as set
+      after it is removed.</p>
+    <h3 id="kdf">KDF setting</h3>
+    <p>With KDF on, the computer hashes a PIN before sending it, so the card never receives
+      the PIN as typed. In the OpenPGP tab, the PINs row has <strong>Turn KDF
+      on&hellip;</strong> or <strong>Turn KDF off&hellip;</strong>. The change needs the admin
+      PIN and the user PIN, and keeps both. A YubiKey only allows it with no keys on the card.
+      If the change is interrupted, run it again to finish. Cards keyroost hasn't been tested
+      with are marked Experimental.</p>
+<pre><code>keyroostctl openpgp kdf enable --device my-yubikey
+keyroostctl openpgp kdf disable --device my-yubikey</code></pre>
   </section>
 
   <section class="kr-section kr-res-section">

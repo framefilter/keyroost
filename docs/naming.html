@@ -176,7 +176,9 @@ keyroostctl name clear signing-yubikey              # remove it, wherever it is 
       physical keys.</p>
     <p>macOS doesn't report where a device sits. There, and on Windows when the device tree
       can't be read, keyroost asks each side of the key for the identity it reports (a YubiKey's serial, a Solo 2's ID, a Token2 key's
-      serial) and joins the two only when they match. These reads change nothing on the key.
+      serial) and joins the two when they match. If a side doesn't answer
+      and only one key and one reader of that make are connected, it joins those. These reads
+      change nothing on the key.
       If two keys of the same make are connected and one doesn't answer, it is shown as two
       entries rather than guessed at.</p>
     <p>Some keys report the same serial on every unit (the OnlyKey, for example). keyroost

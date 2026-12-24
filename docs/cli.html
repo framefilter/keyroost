@@ -162,7 +162,8 @@ keyroostctl openpgp info       # includes the PIN tries left
 keyroostctl otp pin status</code></pre>
     <p>A blocked certificate PIN can be unblocked with the PUK
       (<code>keyroostctl piv pin unblock</code>), and a blocked OpenPGP user PIN with the admin PIN
-      (<code>keyroostctl openpgp pin unblock</code>). For a forgotten passkey PIN or code
+      (<code>keyroostctl openpgp pin unblock</code>) or, if you set one, a reset code (add
+      <code>--reset-code stdin</code>). For a forgotten passkey PIN or code
       password, the way back is a <a href="#resetting">reset</a>.</p>
     <p>On a key with a fingerprint enrolled, the FIDO2 commands that ask for the PIN
       (all but <code>fido pin change</code>) also take <code>--unlock fingerprint</code>,
@@ -258,6 +259,8 @@ Holds 32 codes; 3 on the key; 2 will be added, 0 replaced, 1 left as is, 1 skipp
       repeat it for more).</p>
     <p>Other keys work the same way:</p>
 <pre><code>keyroostctl otp import --in aegis-export.json                # a Token2 key's code storage
+keyroostctl feitian import --in aegis-export.json            # a Feitian key's code storage
+keyroostctl trustkey import --in aegis-export.json           # a TrustKey B210H's code storage
 keyroostctl molto import --in codes.txt --slot 10            # a Molto2, from slot #10 on</code></pre>
     <p>On a Molto2, slots that are already in use are replaced, and the preview says so.
       Prefer the app? Drop the file onto the keyroost window. More in
@@ -351,7 +354,7 @@ keyroostctl fido ssh export --out id_ed25519_sk-cert.pub</code></pre>
     <p>A reset puts one part of the key back to factory condition. It erases everything
       in that part, and can't be undone. It is also the way back from a forgotten PIN or
       password.</p>
-<pre><code>keyroostctl fido reset      # all passkeys and the FIDO PIN (also notes and an on-key name)
+<pre><code>keyroostctl fido reset      # all passkeys and the FIDO PIN (also notes, an on-key name and any password vault)
 keyroostctl oath reset      # all authenticator codes and the code password
 keyroostctl piv reset       # all certificates, PIV keys and PINs
 keyroostctl openpgp reset   # all OpenPGP keys; PINs back to 123456 / 12345678
@@ -392,7 +395,8 @@ keyroostctl fido pin status --json</code></pre>
 }</code></pre>
     <p>keyroostctl exits with <strong>0</strong> when the command worked, <strong>1</strong>
       when it failed, and <strong>2</strong> when the command itself was mistyped (an unknown
-      command or flag). Error messages go to standard error, results to standard output.</p>
+      command or flag). Results go to standard output; error messages and
+      notes, such as how long a code is valid, go to standard error.</p>
   </section>
 
   <section class="kr-section" id="troubleshooting">

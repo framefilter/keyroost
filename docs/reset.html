@@ -75,7 +75,8 @@
       slate because the command finished.</p>
     <ul>
       <li><strong>FIDO2</strong> — erases all resident credentials/passkeys, clears the
-        PIN, and wipes the large-blob storage, including a name stored on the key. Any account relying solely on this key for sign-in is locked out until you
+        PIN, and wipes the large-blob storage, including a name stored on the key and any
+        password vault. Any account relying solely on this key for sign-in is locked out until you
         register a replacement. <a href="fido2.html">FIDO2 →</a></li>
       <li><strong>OATH</strong> — removes all stored TOTP/HOTP seeds and clears the applet
         password. It needs no password to run, which makes it the only way back from a
@@ -108,6 +109,10 @@
         applet, after a touch on the key; keyroost then checks that all three slots read
         empty. On its own: <code>keyroostctl feitian reset</code>.
         <a href="otp.html#feitian">Feitian keys →</a></li>
+      <li><strong>TrustKey OTP</strong> — keyroost has no reset for the codes on a TrustKey
+        B210H, and a whole-key reset has no step for them. Delete them one at a time with
+        <code>keyroostctl trustkey delete</code>.
+        <a href="otp.html">On-device OTP →</a></li>
       <li><strong>Token2 Molto2</strong> — factory reset wipes loaded slots and restores the
         default customer key; the token asks you to confirm with its own button.
         <a href="molto2.html#customer-key">Molto2 →</a></li>

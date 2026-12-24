@@ -119,7 +119,9 @@
         Lose a changed key and no admin changes are possible until a full applet reset. On
         the command line, <code>--mgmt-key default</code> uses the card's factory default
         when keyroost knows it for that card, and <code>piv mgmt-key change --new-mgmt-key
-        default</code> sets it back to that default; in the app, the change dialog's
+        default</code> sets it back to that default (on a YubiKey before firmware 5.4, add
+        <code>--algorithm 3des</code>: those keys don't take the command's AES-192 default);
+        in the app, the change dialog's
         <strong>Use the factory default</strong> link does the same.</p>
     </div>
   </section>
@@ -139,7 +141,9 @@
         key with its certificate from a .p12/.pfx file, changes the PIN,
         PUK, retry counts and management key, moves a key between slots, clears a slot's
         certificate or key, tests that a slot's key still works, writes a fresh CHUID, and
-        resets the applet. The same controls are in the desktop app's PIV pane.</p>
+        resets the applet. Before it stores a certificate or returns a request the card
+        signed, keyroost checks the signature against the slot's public key, and stops with
+        an error if it doesn't match. The same controls are in the desktop app's PIV pane.</p>
     </div>
     <p><strong>Importing a key from a file.</strong> <code>piv key import --slot 9a --in
       FILE</code> (in the app, <strong>Import key from file…</strong>) writes a private key

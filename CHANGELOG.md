@@ -171,7 +171,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **PIV recognizes YubiKey 4 and NEO ATR identities.** `fingerprint::classify`
   now matches `Yubikey4`, `YubikeyNEO`, and `YubikeyNEOr3` in addition to
   `YubiKey`, so YubiKey 4 and NEO devices fingerprint as `YubiKey` and reach
-  the OTP serial fallback from #306. Verified on a YubiKey 4 (firmware 4.3.7).
+  the OTP serial fallback from #306. They now also follow the YubiKey support
+  list: moving or deleting a key, and key types their firmware doesn't have,
+  are refused, and `factory-reset` blocks the PIN and PUK if the first PIV
+  reset is refused. Verified on a YubiKey 4 (firmware 4.3.7).
   Contributed by @plaflamme. ([#309])
 - **The app's layout holds together at large text sizes and in wide
   windows.** Buttons that wrap onto a second line keep their left-to-right

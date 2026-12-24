@@ -94,8 +94,20 @@
       <tr><td><code>piv mgmt-key change</code> to an AES key on a YubiKey 4,
           a NEO, or a YubiKey 5 before firmware 5.4: sent, and the key
           refused</td>
-        <td>Refused before anything is sent, naming 3DES as the algorithm to
-          pass; <code>--force</code> sends it anyway.</td></tr>
+        <td>Refused before the change is sent, naming 3DES as the algorithm to
+          pass; <code>--force</code> sends it anyway. AES-192 is the command's
+          default, so on these keys add <code>--algorithm 3des</code>.</td></tr>
+      <tr><td><code>piv key move</code>, <code>piv key delete</code>, and
+          generating or importing an RSA-3072, RSA-4096, Ed25519, X25519 or
+          P-521 key on a YubiKey 4 or NEO: sent, with a warning</td>
+        <td>Refused before anything is written, as Yubico documents these from
+          firmware 5.7 (P-521 on none); <code>--force</code> sends it anyway,
+          except for <code>piv key import</code>, which has no
+          <code>--force</code>.</td></tr>
+      <tr><td><code>factory-reset</code> on a YubiKey 4 or NEO: PIV got one
+          reset command, and nothing was blocked</td>
+        <td>As on a YubiKey 5: if the key refuses the reset, keyroost blocks
+          the PIN and PUK and resets again.</td></tr>
     </table>
     </div>
     <h3>JSON output</h3>

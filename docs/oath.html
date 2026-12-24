@@ -142,7 +142,11 @@ keyroostctl oath import -i export.json  # add every code in an authenticator exp
       it then. The code stays on screen until its time is up.
       <code>keyroostctl oath code</code> reads it the same way and prints the code, then
       on stderr how long it is valid: <code>valid for 24s</code>, or
-      <code>valid in 4s, for 30s</code> for the next window's code.</p>
+      <code>valid in 4s, for 30s</code> for the next window's code. If you touch the key only
+      after that code's time has ended, keyroost shows no code and asks you to read it
+      again.</p>
+    <p>A list with more than 8 entries has a filter box above it;
+      Ctrl+F (Cmd+F on macOS) jumps to it and Esc clears it.</p>
   </section>
 
   <section class="kr-section" id="import">

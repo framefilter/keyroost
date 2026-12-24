@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>On-device OTP &amp; HID-HOTP — keyroost</title>
-<meta name="description" content="TOTP/HOTP codes stored on a Token2 key's own OTP applet, plus HID-HOTP that types a code as keyboard input on touch.">
+<meta name="description" content="TOTP/HOTP codes stored on a Token2, Feitian or TrustKey key itself, plus HID-HOTP that types a code as keyboard input on touch.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="keyroost">
 <meta property="og:title" content="On-device OTP &amp; HID-HOTP — keyroost">
-<meta property="og:description" content="TOTP/HOTP codes stored on a Token2 key's own OTP applet, plus HID-HOTP that types a code as keyboard input on touch.">
+<meta property="og:description" content="TOTP/HOTP codes stored on a Token2, Feitian or TrustKey key itself, plus HID-HOTP that types a code as keyboard input on touch.">
 <meta property="og:url" content="https://framefilter.github.io/keyroost/otp.html">
 <meta property="og:image" content="https://framefilter.github.io/keyroost/assets/og-cover.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="On-device OTP &amp; HID-HOTP — keyroost">
-<meta name="twitter:description" content="TOTP/HOTP codes stored on a Token2 key's own OTP applet, plus HID-HOTP that types a code as keyboard input on touch.">
+<meta name="twitter:description" content="TOTP/HOTP codes stored on a Token2, Feitian or TrustKey key itself, plus HID-HOTP that types a code as keyboard input on touch.">
 <meta name="twitter:image" content="https://framefilter.github.io/keyroost/assets/og-cover.png">
 
 <link rel="icon" type="image/png" href="assets/keyroost-logo.png">
@@ -86,7 +86,8 @@
       window's code, in gray with <strong>wait</strong> until it begins (see
       <a href="oath.html#touch-codes">Codes that need a touch</a>).
       <code>keyroostctl otp code</code> reads it the same way and prints the code, then on
-      stderr how long it is valid.</p>
+      stderr how long it is valid. A list with more than 8 entries has
+      a filter box above it; Ctrl+F (Cmd+F on macOS) jumps to it and Esc clears it.</p>
   </section>
 
   <section class="kr-section" id="import">
@@ -238,7 +239,9 @@ keyroostctl feitian reset                                 # every account; asks 
       on a short touch (TrustKey Manager's Configure Touch), with <code>keyroostctl trustkey</code> or the app's
       <strong>TrustKey OTP</strong> tab. Accounts are SHA-1, 6 to 8 digits and 30 seconds,
       the settings TrustKey Manager offers. The key computes a code for the time keyroost
-      sends, with no touch: the app shows a TOTP code until its time window ends, and
+      sends, with no touch: the app shows TOTP codes with a countdown and
+      reads new ones when their time window ends, and an HOTP account shows a
+      <strong>Read code</strong> button;
       <code>keyroostctl trustkey code</code> says on stderr how long it is valid.</p>
 <pre><code>keyroostctl trustkey info                                  # firmware and serial; no PIN
 keyroostctl trustkey list                                  # asks for the FIDO2 PIN (hidden)
