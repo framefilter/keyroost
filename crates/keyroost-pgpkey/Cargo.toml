@@ -14,10 +14,10 @@ workspace = true
 # Scoped crypto exception (see CLAUDE.md): key generation and signing are
 # not something to hand-roll. Everything here except k256 was already in the
 # workspace for keyroost-pivtest / keyroost-ctap.
-keyroost-proto = { path = "../keyroost-proto", version = "0.17.0" }
-keyroost-openpgp = { path = "../keyroost-openpgp", version = "0.17.0" }
+keyroost-proto = { path = "../keyroost-proto", version = "0.18.0" }
+keyroost-openpgp = { path = "../keyroost-openpgp", version = "0.18.0" }
 # Only with the `card` feature: the restore-onto-a-card glue.
-keyroost-transport = { path = "../keyroost-transport", version = "0.17.0", optional = true }
+keyroost-transport = { path = "../keyroost-transport", version = "0.18.0", optional = true }
 # `pkcs1v15` for signing; `getrandom` blinds the signing operation with the
 # OS RNG. Key encodings are not needed.
 rsa = { version = "0.10", default-features = false, features = ["getrandom", "pkcs1v15"] }

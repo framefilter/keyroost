@@ -6,6 +6,264 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-24
+
+### Added
+- **Turn an OpenPGP card's KDF setting on or off.** `openpgp kdf enable` /
+  `disable` and the OpenPGP tab's "Turn KDF on…" / "Turn KDF off…" change
+  the setting and keep your PINs: keyroost sets them back in the new form,
+  checks each step, and stops at the first unexpected answer, saying where
+  the card is. Running the same command again finishes a change that was
+  interrupted. If the card has a reset code (an optional code that unlocks a
+  blocked user PIN), it stops working and can be set again afterward. A
+  YubiKey only allows the change with no keys on it. Checked on a YubiKey
+  5.7, a Nitrokey 3 and a Token2 PIN+; other cards are marked Experimental.
+  ([#310])
+- **Set, change, remove and use an OpenPGP card's reset code.** A reset
+  code is an optional code that unblocks a blocked user PIN without the admin
+  PIN, for example when IT keeps the admin PIN. `openpgp reset-code set` /
+  `clear`, `openpgp pin unblock --reset-code` and the OpenPGP tab's "Set reset
+  code…", "Remove reset code…" and "With the reset code" do it, and
+  `openpgp info` shows whether the card has one. A reset code needs at least
+  8 characters. A YubiKey doesn't allow removing one (replace it, or an
+  OpenPGP factory reset removes it along with the keys); a Nitrokey 3 does.
+  Turning KDF on or off ends a reset code, and keyroost's KDF messages now
+  say where to set a new one. ([#311])
+- **A removed reset code is refused in words on a Token2 PIN+.** The card
+  answers `6985` to a reset code it no longer has, and keyroost showed that
+  status word; it now says the card refused the code without counting a
+  try, as it does for a YubiKey's `6A80`, and that a removed code or a KDF
+  change ends it. A Token2 PIN+ keeps reporting 3 reset-code tries after the
+  code is removed, so `openpgp info` still reads "set" there. ([#311])
+- **A compatibility report for device-support issues.** `keyroostctl doctor
+  --report` and the app's "Create compatibility report…" button show what a
+  key is and what it answers, read-only and without a PIN or touch: USB IDs,
+  the FIDO2 details and model, the OATH, OpenPGP and PIV versions, and which
+  vendor features answer. Serial numbers are shortened, and names, accounts,
+  passkeys and certificate details are left out. The app shows the report
+  before you copy it. `fido info` also lists the key's signing algorithms.
+  ([#321])
+- **The programmable token page scrolls in short windows** and gets the
+  one-line header the other pages use there; before, the bottom of its form
+  could be cut off. ([#321])
+- Library API (`keyroost-ctap`): `AuthenticatorInfo` gains a public
+  `algorithms` field, so code that builds it without
+  `..Default::default()` needs the new field. ([#321])
+- Library API (`keyroost-transport`): new `Session::close_leaving_card` and
+  the same on `Token2ProgSession` (close without resetting the card),
+  `reader_atr` and `reader_usb_device` (they send nothing to the card),
+  `PivSession::retired_slots()` and `PivSession::applet_identity()`. ([#321])
+- Library API (`keyroost-resolve`): new `report` module, and the FIDO
+  metadata and `fido info` row helpers moved here from the CLI; now depends
+  on `keyroost-piv`. ([#321])
+- Library API (`keyroost-transport`): `OpenPgpStatus` gains a public
+  `pw1_valid_multiple`, whether the card keeps the signing PIN valid for
+  more than one signature (`false` when it asks for the PIN before every
+  signature). Contributed by @plaflamme. ([#324])
+- **TrustKey B210H: the codes stored on the key.** `keyroostctl trustkey`
+  shows the key's firmware and serial, lists its TOTP and HOTP accounts,
+  reads, adds (6, 7 or 8 digits), imports and deletes them, and sets which
+  HOTP account a short touch types (`trustkey button set|clear`, TrustKey
+  Manager's Configure Touch). The app has a matching "TrustKey OTP" tab,
+  an Overview card and TrustKey as an import destination. keyroost sends
+  only the commands and settings seen in TrustKey Manager's own traffic,
+  and only to a key identified as a B210H by both its USB IDs and its
+  AAGUID. `list` and `list --json` (`key_serial`) also show the key's own
+  serial, and the compatibility report gains a TrustKey OTP block.
+  Requests are signed over the subcommand and its parameters, as the key
+  accepted. Tested on a B210H by @Ephemera42, who also supplied the USB
+  captures: adding, importing, listing, TOTP and HOTP codes, setting and
+  clearing HOTP-on-touch, and deleting with the CLI; accounts and codes in
+  the app. ([#326], [#332])
+- Library API (`keyroost-ctap`): new `trustkey` module (B210H request
+  builders and answer parsers). The `--debug` CTAP trace now hides the
+  payload of vendor commands `0xBE` and `0xBF` on every device. ([#326])
+- Library API (`keyroost-transport`): new `TrustKeySession`,
+  `TrustKeyError`, `TrustKeyListing`, `ProbeReport`, `ProbeStep`,
+  `ProbeOutcome`, `CalculateSkip`, `identity::trustkey_serial`,
+  `import::read_trustkey_existing` and `import::TrustKeyImportStore`.
+  ([#326], [#332])
+- Library API (`keyroost-resolve`): new `Caps::TRUSTKEY_OTP`,
+  `report::TrustKeyOtpFacts` and `KeyFacts::trustkey_otp`. Breaking: new
+  variant `Need::TrustKeyOtp`, new public fields `Device::key_serial` and
+  `Identities::trustkey`; `-d` also matches a key's own serial. ([#326])
+- Library API (`keyroost-import`): new `Note::ReplacesSeveral` and the
+  TrustKey helpers (`TRUSTKEY_UNCONFIRMED`, `trustkey_refusal`,
+  `trustkey_name`, `trustkey_account`, `trustkey_checked_name`). Breaking:
+  new variants `Store::TrustKeyOtp` and `StoredName::TrustKey`. ([#326])
+- **A filter box above a key's long lists in the app.** FIDO2 passkeys,
+  Molto2 slots, Authenticator, On-device OTP, Feitian OTP, TrustKey OTP and
+  Vault lists with more than 8 entries get a box that narrows the list to
+  what you type (case-insensitive, matching what a row shows), with an
+  "N of M" count and a × to clear it. Ctrl+F (Cmd+F on macOS) jumps to it
+  and Esc clears it. The filter is kept per list and per key in memory
+  only, and is cleared when another key is selected. Codes hidden by the
+  filter keep counting down and expiring as before. ([#327])
+
+### Changed
+- **Dialogs share one look and dim the page behind them.** Delete and reset
+  confirmations and the import dialogs now match the app's other dialogs,
+  with a close button, and Esc closes them; the delete or reset button is
+  red. A click on the dimmed page no longer reaches the page or closes the
+  dialog, so a half-typed form isn't lost, and Tab stays inside the dialog.
+  Changing or unblocking an OpenPGP PIN now asks for the new PIN twice, and
+  every PIN, password and secret field in a dialog has a show/hide eye that
+  goes back to hidden when the dialog closes. The Change management key and
+  New CHUID dialogs line up, also at large text. ([#313])
+- **The app's pages read like one app.** The On-device OTP and Feitian OTP
+  tabs show codes the way the Authenticator tab does (large code, countdown,
+  copy and delete icons, "Read code" for entries that need a touch), and
+  their "Erase all"/"Reset" moved into a red card with a help dot. In short
+  windows the key header shrinks to one line and the tabs stay in view. Cards
+  fill the page and line up with the header, the scroll bar sits in the
+  margin (the Molto2 page's was hidden in smaller windows), OpenPGP's "Set
+  name…"/"Set URL…" sit next to their fields, and PIV slot tabs switch to
+  short labels instead of wrapping. The FIDO2 reset card and button now
+  read "Reset FIDO2", every reset card has a help dot, and the reset help
+  says only what each reset asks for. ([#320])
+- **The FIDO2 reset dialog now says a reset erases the key's storage**,
+  including a name stored on the key and a password vault; it used to say
+  the storage was kept. ([#320])
+- **`oath code`, `otp code` and `feitian code` say how long a TOTP code is
+  valid.** The code stays alone on stdout; a line on stderr follows it,
+  such as `valid for 24s`. A code that waits for a touch is read up to 10
+  seconds ahead, as the app reads it, so near the end of a time window it
+  is the next window's code: `valid in 4s, for 30s`. If the touch comes
+  after that code's window ended, the command prints no code and says to
+  read it again (`feitian code` already did); this holds with `--json`
+  too. A code read without a touch whose window rolls over during the read
+  is read again instead. `otp code` now reads the entry list first over
+  USB too, to know whether the entry waits for a touch; if the list can't
+  be read, the code is read for the current time. The `--json` fields are
+  unchanged. ([#325])
+- Library API (`keyroost-proto`): new `code_window` module (`CodeWindow`,
+  `TOUCH_READ_AHEAD_SECS`, `WINDOW_ENDED_DURING_TOUCH`), the code lifetime
+  the CLI and the app share. (`keyroost-token2otp`): new
+  `entry::totp_period_secs` and `Entry::period_secs`. ([#325])
+- The shipped lockfile moves `serde` to 1.0.230; 1.0.229 was yanked from
+  crates.io. keyroost behaves the same. ([#332])
+- **The device list names the Identiv / Hirsch uTrust FIDO2.** PIV works on
+  firmware 3.33; on firmware 3.30 the key's PIV application signs a SHA-1
+  hash it computes itself rather than the data it is sent, so keyroost's
+  slot test fails there and no certificate or request signed on it is
+  stored or returned. Measured by @bcorob on two of their keys with
+  @Snrat's scripts, and analyzed by @Snrat.
+  ([#332])
+- **Every PIN, password and passphrase box in the app has the show/hide
+  eye**, not only those in dialogs: unlocking FIDO2, the vault, the
+  Authenticator, On-device OTP and TrustKey OTP tabs, setting an OTP PIN,
+  the PIN asked for when renaming a key, and vault backup passphrases. The
+  text is hidden again when the box goes away or another key is selected.
+  ([#333])
+
+### Fixed
+- **PIV shows the serial of a YubiKey 4 or NEO.** Their PIV applet
+  predates Yubico's serial request (firmware 5), so `piv info` and the
+  app's PIV tab had no serial for them. keyroost now reads it from the
+  key's OTP applet, as Yubico's own tools do for these keys; a YubiKey 5
+  still answers over PIV and never reaches the OTP applet. Checked on a
+  YubiKey 4 (firmware 4.3.7). Contributed by @plaflamme. ([#306])
+- **PIV offers AES management keys only on YubiKey firmware 5.4 and newer.**
+  keyroost offered them on every YubiKey, but Yubico documents them from
+  firmware 5.4, so a YubiKey 4 or NEO, or a YubiKey 5 before 5.4, refused
+  the change. These keys now get the same refusal as other keys that don't
+  take AES, naming 3DES as the algorithm to pass instead. ([#309])
+- **PIV recognizes YubiKey 4 and NEO ATR identities.** `fingerprint::classify`
+  now matches `Yubikey4`, `YubikeyNEO`, and `YubikeyNEOr3` in addition to
+  `YubiKey`, so YubiKey 4 and NEO devices fingerprint as `YubiKey` and reach
+  the OTP serial fallback from #306. Verified on a YubiKey 4 (firmware 4.3.7).
+  Contributed by @plaflamme. ([#309])
+- **The app's layout holds together at large text sizes and in wide
+  windows.** Buttons that wrap onto a second line keep their left-to-right
+  order, and each row's label lines up with its buttons. At large text
+  sizes the top bar is no longer twice as tall as it should be, and
+  On-device OTP codes and countdowns stay on one line instead of running
+  over the account name. In very wide windows the page stays one centered
+  column, the Molto2 view included. Field labels line up on the left, the
+  key's details at the top of the Overview start their values in one
+  column, and the Overview's cards are evenly spaced. ([#312])
+- **Codes read with a touch run out on time in the On-device OTP and
+  Feitian OTP tabs.** An On-device OTP code read with "Read code" stayed on
+  screen with no countdown long after it stopped working. Both tabs now
+  read a touch code the way the Authenticator tab does: 10 seconds ahead,
+  shown in gray with "wait" when that lands in the next time window, with
+  a countdown to the end of its own window, after which "Read code" comes
+  back. A code with a period under 30 seconds is read a third of its
+  period ahead at most, so it is never two windows ahead. If the touch
+  comes after the code's window ended, the On-device OTP and Authenticator
+  tabs now say so, as the Feitian OTP tab does, instead of dropping the
+  code unseen. The On-device OTP list's own refresh at the end of a window
+  is no longer skipped when another read is running at that moment.
+  ([#325])
+- **A code past its time window no longer looks fresh.** When the Token2 or
+  Authenticator list couldn't be read again right away, because another
+  account's read was waiting for a touch, its old codes stayed on screen
+  with the next window's full countdown. They now turn gray at "0s" until
+  the new codes are read. ([#325])
+- Library API (`keyroost-transport`): new
+  `FeitianOtpSession::calculate_totp_in_window`, which reads a code for a
+  given time, a later window included, and refuses one whose window ended
+  while the key waited for the touch. ([#325])
+- **A PIV certificate or request the card signed is checked before it is
+  stored or returned.** `piv cert generate`, `piv cert request` and the
+  app's PIV tab verify the card's signature against the slot's public key
+  first; one that does not verify now stops with an error, where a
+  certificate that fails its own signature check used to be stored.
+  Contributed by @Snrat. ([#330])
+- Library API (`keyroost-pivtest`, `keyroost-transport`): new
+  `keyroost_pivtest::verify_signature`, and
+  `TransportError::PivSignatureNotVerified` with `PivSignedObject`, which
+  `PivSession::generate_csr` and `PivSession::self_signed_certificate`
+  return when the card's signature does not verify. ([#330])
+- **OpenPGP sessions now hold a PC/SC transaction for their full lifetime.**
+  `OpenPgpSession::open` and `OpenPgpSession::open_traced` acquire a PC/SC
+  transaction before `SELECT`, preventing other processes from interleaving
+  commands, switching applets, or acting on an already-verified PIN while the
+  session is open. Contributed by @plaflamme. ([#331])
+- **A question or PIN prompt no longer loses the card on Windows.** Windows
+  resets a card whose transaction sees no call for more than five seconds,
+  so `openpgp kdf enable`/`disable`, `openpgp reset-code clear` and
+  `openpgp pin unblock --reset-code`, which keep their session open while
+  they ask, failed with "The smart card has been reset" once the person took
+  longer than that to answer. Those commands, and a CanoKey factory reset's
+  question, now keep the card's transaction alive while they wait by asking
+  for its status every two seconds, which sends nothing to the card; another
+  program still waits for the card until the command ends. Library API
+  (`keyroost-transport`): new `OpenPgpSession::keep_while` and
+  `CanoKeyAdminSession::keep_while`. ([#331], [#333])
+- **The Authenticator tab's "New credential" dialog closes when its key is
+  unplugged or another key is selected.** Only the typed secret was cleared:
+  the dialog stayed open over the next key, so a credential meant for one key
+  could be added to another. ([#333])
+
+### Security
+- **The RSA library moved to `rsa` 0.10, which closes the "Marvin" timing
+  advisory (RUSTSEC-2023-0071).** keyroost was never exposed to it: the
+  weakness is in RSA decryption on the computer, and keyroost only reads RSA
+  key files, makes and signs OpenPGP key sets, and checks a key's results
+  against its public key; any decryption happens on the security key. RSA
+  key files, backups and `.p12` files that loaded before still load, keys with
+  unevenly sized primes included. `serde_json` moved to 1.0.157 for
+  RUSTSEC-2026-0649 and RUSTSEC-2026-0650, which need its `raw_value` feature;
+  keyroost doesn't use it. ([#315])
+- **A secret typed into the app can no longer be brought back with Ctrl+Z.**
+  egui keeps an undo history for every text box, including masked ones,
+  and some ways a secret box could close (a dialog closed by the app, a
+  key unplugged or switched, the vault locking after an error) left that
+  history in place, so Ctrl+Z in the reopened box could restore, for
+  example, a vault backup passphrase. Every secret box in the app (PINs,
+  PUKs, management keys, passwords, seeds, otpauth:// links, backup
+  passphrases, vault entries) now goes through one shared box that wipes
+  its history whenever it closes, empties or is torn down, and a test
+  fails if a new secret box skips it. Ctrl+Z also no longer restores a
+  secret box you emptied yourself. ([#329])
+- **The P-521 library moved to `p521` 0.14.1 with `ecdsa` 0.17.1, which
+  closes RUSTSEC-2026-0662.** keyroost was not exposed to it: the weakness
+  needs deterministic P-521 signing over a prehash of 66 bytes or more, and
+  keyroost signs OpenPGP P-521 keys over a 64-byte SHA-512 digest, which the
+  advisory lists as unaffected; P-521 keys made with keyroost don't need to
+  be replaced. ([#329])
+
 ## [0.17.0] - 2026-11-29
 
 ### Added
@@ -2837,7 +3095,26 @@ multi-vendor hardware-security-key manager, then took its neutral name. Highligh
 [#297]: https://github.com/framefilter/keyroost/issues/297
 [#299]: https://github.com/framefilter/keyroost/issues/299
 [#300]: https://github.com/framefilter/keyroost/issues/300
-[Unreleased]: https://github.com/framefilter/keyroost/compare/v0.17.0...HEAD
+[#306]: https://github.com/framefilter/keyroost/issues/306
+[#309]: https://github.com/framefilter/keyroost/issues/309
+[#310]: https://github.com/framefilter/keyroost/issues/310
+[#311]: https://github.com/framefilter/keyroost/issues/311
+[#312]: https://github.com/framefilter/keyroost/issues/312
+[#313]: https://github.com/framefilter/keyroost/issues/313
+[#315]: https://github.com/framefilter/keyroost/issues/315
+[#320]: https://github.com/framefilter/keyroost/issues/320
+[#321]: https://github.com/framefilter/keyroost/issues/321
+[#324]: https://github.com/framefilter/keyroost/issues/324
+[#325]: https://github.com/framefilter/keyroost/issues/325
+[#326]: https://github.com/framefilter/keyroost/issues/326
+[#327]: https://github.com/framefilter/keyroost/issues/327
+[#329]: https://github.com/framefilter/keyroost/issues/329
+[#330]: https://github.com/framefilter/keyroost/issues/330
+[#331]: https://github.com/framefilter/keyroost/issues/331
+[#332]: https://github.com/framefilter/keyroost/issues/332
+[#333]: https://github.com/framefilter/keyroost/issues/333
+[Unreleased]: https://github.com/framefilter/keyroost/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/framefilter/keyroost/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/framefilter/keyroost/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/framefilter/keyroost/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/framefilter/keyroost/compare/v0.14.0...v0.15.0
