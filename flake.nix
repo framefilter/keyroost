@@ -84,6 +84,7 @@
           keyroostExtraBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux (
             with pkgs;
             [
+              fontconfig
               libGL
               libx11
               libxcb

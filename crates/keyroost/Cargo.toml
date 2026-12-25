@@ -43,7 +43,11 @@ keyroost-pgpkey = { path = "../keyroost-pgpkey", version = "0.18.0", features = 
 # The FIDO2 password vault's data model (entries, backups) for the Vault tab;
 # the key-side flows come through keyroost-transport's `vault` module.
 keyroost-vault = { path = "../keyroost-vault", version = "0.18.0" }
-eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+# `system_fonts` borrows an installed font for a character the bundled ones
+# lack: names on a key are in the user's own language, and Chinese, Japanese or
+# Arabic ones showed as empty boxes without it. On Linux it loads fontconfig at
+# run time, and the app runs without it (the boxes come back).
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "links", "system_fonts", "wayland", "x11"] }
 # egui 0.37 moved its two emoji fonts out of `default_fonts` into a feature of
 # their own. The app draws three glyphs only they have (the narrow top bar's
 # menu button, the fingerprint dialog's pointing hand, the key on the empty
