@@ -6223,6 +6223,8 @@ fn main() -> eframe::Result<()> {
                 .with_min_inner_size(WINDOW_MIN_SIZE)
                 .with_title("keyroost")
                 .with_icon(window_icon()),
+            // `ui::system_fonts` installs its own, guarded one.
+            system_font_fallback: false,
             ..Default::default()
         };
         if let Some(r) = renderer {
@@ -6235,6 +6237,7 @@ fn main() -> eframe::Result<()> {
                 // Register IBM Plex Sans + JetBrains Mono so the redesign's type
                 // weights resolve. (Vendored under assets/.)
                 theme::install_fonts(&cc.egui_ctx);
+                ui::system_fonts::install(&cc.egui_ctx);
                 cc.egui_ctx.add_plugin(NoPrimarySelection);
                 // Restore the persisted UI preferences (theme mode + accent +
                 // colorblind + zoom) from our own settings.json, defaulting to the
