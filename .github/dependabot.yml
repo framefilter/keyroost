@@ -96,6 +96,8 @@ updates:
         versions: ['>=0.38']
       - dependency-name: egui
         versions: ['>=0.38']
+      - dependency-name: egui_system_font_provider
+        versions: ['>=0.38']
       # The Windows-only direct wgpu dep only picks backends; its version must
       # stay the one eframe 0.37's egui-wgpu uses, so it moves with eframe.
       - dependency-name: wgpu

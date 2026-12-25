@@ -16,6 +16,7 @@ pub mod date;
 pub mod device;
 pub mod help;
 pub mod mds;
+pub mod system_fonts;
 pub mod theme;
 
 use theme::{f_bold, f_reg, Palette};

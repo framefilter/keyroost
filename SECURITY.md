@@ -125,7 +125,7 @@ What keyroost does **not** defend against:
   directly; `windows-sys` on Windows; `libc` on Unix for the CLI's Ctrl+C
   erase of a shown password), the interface boundary (`clap` and
   `clap_complete`/`clap_mangen`; `rpassword` for the hidden terminal
-  prompt; `eframe`/`egui` with `arboard`, `rfd`,
+  prompt; `eframe`/`egui` with `egui_system_font_provider`, `arboard`, `rfd`,
   `pollster`, `png`, Linux's `x11rb`/`ashpd` and Windows' `wgpu`
   (DirectX 12 backend only); `serde`/`serde_json` and
   `base64`), and cryptography that would be irresponsible to hand-roll

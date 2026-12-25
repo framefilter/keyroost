@@ -49,6 +49,12 @@ eframe = { version = "0.37", default-features = false, features = ["clipboard", 
 # menu button, the fingerprint dialog's pointing hand, the key on the empty
 # state), which showed as empty boxes without it.
 egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+# Borrows an installed font for a character the bundled ones lack: names on a
+# key are in the user's own language, and Chinese, Japanese or Arabic ones
+# showed as empty boxes without it. This is what eframe's `system_fonts` feature
+# installs; it is used directly so `ui/system_fonts.rs` can guard it. On Linux it
+# loads fontconfig at run time, and the app runs without it (the boxes come back).
+egui_system_font_provider = "0.37"
 # Already in the tree via eframe/egui-winit's clipboard integration; direct
 # use lets the OTP auto-clear check the clipboard still holds *our* code
 # before wiping it, instead of clobbering whatever the user copied since.
