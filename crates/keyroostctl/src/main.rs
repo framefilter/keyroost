@@ -8566,6 +8566,30 @@ fn reinsert_settled(found: &ReinsertMatch, candidates: &[Candidate<'_>]) -> bool
     }
 }
 
+/// Whether an unsettled post-replug look is worth a second one with identity
+/// reads. Where the system gives no USB position (macOS), some keys' FIDO and
+/// card sides are joined only by those reads, or a FIDO row has its serial
+/// only from them: without them the pinned serial sits on a card row, or on
+/// none, beside a FIDO row with no reader, however long the wait.
+///
+/// `last_look` is the final one before the deadline. A card row carrying the
+/// pinned serial is asked about at once; with that serial nowhere yet, the
+/// card side may only be slow, so the keys are asked on the last look alone.
+fn identity_look_due(
+    found: &ReinsertMatch,
+    present: &[keyroost_resolve::Device],
+    last_look: bool,
+) -> bool {
+    let unpaired = present
+        .iter()
+        .any(|d| d.hid_path.is_some() && d.reader.is_none());
+    match found {
+        ReinsertMatch::Found(_) => unpaired,
+        ReinsertMatch::NotPresent => unpaired && last_look,
+        ReinsertMatch::Ambiguous => false,
+    }
+}
+
 /// Refuse a FIDO2 reset over USB of a key with no serial while anything else
 /// is connected ([`keyroost_resolve::serial_less_reset_blockers`]): after the
 /// replug, [`reinserted_serial_less_target`] would refuse it anyway, so say so
@@ -8841,17 +8865,25 @@ fn fido_reset_after_replug(
     const REINSERT_POLL: std::time::Duration = std::time::Duration::from_millis(300);
     let deadline = std::time::Instant::now() + REINSERT_DEADLINE;
 
-    // No identity reads here: the just-replugged key is exactly the kind of
-    // unmatched node they would target, and an unanswered one would spend
-    // the post-power-up window the reset has to land in.
-    let mut present = crate::target::enumerate_without_identity_reads()?;
-    let (mut found, mut settled) =
-        match_reinsert(expected_serial, expected_model, expected_ids, &present);
-    while !settled && std::time::Instant::now() + REINSERT_POLL < deadline {
+    // No identity reads at first: the just-replugged key is exactly the kind
+    // of unmatched node they would target, and an unanswered one would spend
+    // the post-power-up window the reset has to land in. They are made only
+    // when nothing else can settle it (see `identity_look_due`).
+    let (present, found) = loop {
+        let mut present = crate::target::enumerate_without_identity_reads()?;
+        let (mut found, mut settled) =
+            match_reinsert(expected_serial, expected_model, expected_ids, &present);
+        let last_look = std::time::Instant::now() + REINSERT_POLL >= deadline;
+        if !settled && !serial_less && identity_look_due(&found, &present, last_look) {
+            present = crate::target::enumerate_with_identity_reads_only()?;
+            (found, settled) =
+                match_reinsert(expected_serial, expected_model, expected_ids, &present);
+        }
+        if settled || last_look {
+            break (present, found);
+        }
         std::thread::sleep(REINSERT_POLL);
-        present = crate::target::enumerate_without_identity_reads()?;
-        (found, settled) = match_reinsert(expected_serial, expected_model, expected_ids, &present);
-    }
+    };
     // Only keys that expose a FIDO interface can be the one we are waiting for,
     // so only their serials decide whether this is a swap or a key that has not
     // identified itself yet. A CCID-only device — a Molto2 sitting in another
@@ -23858,6 +23890,40 @@ mod cli_tests {
             ),
             ReinsertMatch::NotPresent
         );
+    }
+
+    /// A key joined only by identity reads (macOS, #334) comes back as a card
+    /// row with the pinned serial and a FIDO row without one: the second look
+    /// is made at once. With the serial nowhere, only the last look asks; a
+    /// key still arriving, or two with that serial, are never asked.
+    #[test]
+    fn a_key_whose_sides_only_identity_joins_gets_the_second_look() {
+        let mut card = test_device("00004876");
+        card.reader = Some("FS FIDO CCID KB".into());
+        card.hid_path = None;
+        let mut fido = test_device("");
+        fido.reader = None;
+        fido.hid_path = Some("DevSrvsID:1".into());
+        let mut whole = fido.clone();
+        whole.reader = Some("Other reader".into());
+        let found = ReinsertMatch::Found(0);
+        let split = [card.clone(), fido.clone()];
+        assert!(identity_look_due(&found, &split, false));
+        assert!(
+            !identity_look_due(&found, &[card.clone()], true),
+            "no FIDO side yet"
+        );
+        assert!(
+            !identity_look_due(&found, &[card, whole], true),
+            "another key's FIDO side"
+        );
+        assert!(!identity_look_due(
+            &ReinsertMatch::NotPresent,
+            &[fido.clone()],
+            false
+        ));
+        assert!(identity_look_due(&ReinsertMatch::NotPresent, &[fido], true));
+        assert!(!identity_look_due(&ReinsertMatch::Ambiguous, &split, true));
     }
 
     #[test]

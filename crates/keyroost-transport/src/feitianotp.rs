@@ -377,6 +377,9 @@ impl FeitianOtpSession {
 /// How long [`feitian_otp_value_hid`] waits for one answer: a SELECT needs no
 /// touch, and an identity read must not stall a scan.
 const VALUE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+/// How long the FIDO applet's SELECT waits after a value read that failed: a
+/// key that did not answer one SELECT gets the other, but not as much time.
+const RESELECT_AFTER_FAILURE: std::time::Duration = std::time::Duration::from_millis(300);
 
 fn value_note(debug: bool, shown: &str, body: &str) {
     trace::line(debug, || {
@@ -391,7 +394,7 @@ fn value_note(debug: bool, shown: &str, body: &str) {
 /// The applet's own value for this key ([`fotp::SelectInfo::key_value`])
 /// over the FIDO HID interface at `path`, for matching the interface to the
 /// key's reader (#334). Selects the OTP applet, then the FIDO applet again.
-/// Only the outcome is traced, never the value.
+/// The trace here gives the outcome only.
 pub fn feitian_otp_value_hid(path: &std::path::Path, debug: bool) -> KeyAnswer<[u8; 8]> {
     let shown = path.display().to_string();
     let mut hid = match CtapHidDevice::open(path) {
@@ -411,6 +414,7 @@ pub fn feitian_otp_value_hid(path: &std::path::Path, debug: bool) -> KeyAnswer<[
         }
         Err(e) => {
             value_note(debug, &shown, &format!("failed: {e}"));
+            link.0.set_timeout(RESELECT_AFTER_FAILURE);
             crate::identity::ctaphid_error_answer(&e)
         }
     }
@@ -679,12 +683,11 @@ fn slot_answer(label: &'static str, slot: fotp::Slot, sw: u16) -> Result<(), Tra
 ///
 /// Commands: PUT (09) holds the seed in the clear; DELETE (08) and CALCULATE
 /// (A2) name an account. Responses: LIST (17) lists account names, CALCULATE
-/// carries a code. The SELECT exchange stays visible: its version is what a
-/// bug report needs.
+/// carries a code, SELECT the key's own value. The status words stay visible.
 fn trace_sensitivity(apdu: &[u8]) -> (bool, bool) {
     let ins = apdu.get(1).copied();
     let cmd = matches!(ins, Some(0x08 | 0x09 | 0xA2));
-    let resp = matches!(ins, Some(0x17 | 0xA2));
+    let resp = matches!(ins, Some(0x17 | 0xA2 | 0xA4));
     (cmd, resp)
 }
 
@@ -1022,7 +1025,7 @@ mod tests {
             digits: 6,
         };
         let cases: [(&str, Vec<u8>, bool, bool); 8] = [
-            ("select", fotp::select(), false, false),
+            ("select", fotp::select(), false, true),
             ("get response", fotp::get_response(), false, false),
             ("list", fotp::list(slot), false, true),
             ("list legacy", fotp::list_legacy(), false, true),

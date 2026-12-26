@@ -3919,12 +3919,16 @@ mod tests {
         assert_eq!(one.len(), 1, "one key, one row");
         assert_eq!(one[0].reader.as_deref(), Some(READER));
         assert!(one[0].hid_path.is_some());
-        assert_eq!(one[0].serial, "00004876", "the value is never a serial");
+        assert_eq!(one[0].serial, "00004876");
+        assert_eq!(one[0].hid_serial, None, "the value is never a serial");
         assert_eq!(
             one[0].cap_badges(),
             vec!["FIDO2", "PGP", "PIV", "FEITIAN-OTP"]
         );
-        assert_eq!(join("ffeeddccbbaa9988").len(), 2, "two keys, two rows");
+        let two = join("ffeeddccbbaa9988");
+        assert_eq!(two.len(), 2, "two keys, two rows");
+        let fido = two.iter().find(|d| d.hid_path.is_some()).unwrap();
+        assert_eq!((fido.serial.as_str(), &fido.hid_serial), ("", &None));
     }
 
     #[test]
