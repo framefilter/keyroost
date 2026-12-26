@@ -12267,10 +12267,8 @@ impl App {
     /// Separated from [`Self::arm_fido_reset`] so it can be unit-tested without
     /// enumerating hardware. Enumeration is not free of side effects off Linux:
     /// `keyroost_hid::enumerate` reads sysfs there, but goes through `hidapi`
-    /// on macOS and Windows, and on macOS that means IOKit from whatever thread
-    /// the test harness happens to be on — which aborted the whole test process
-    /// with SIGTRAP. A unit test also has no business depending on what is
-    /// physically plugged into the machine running it.
+    /// on macOS and Windows. A unit test also has no business depending on what
+    /// is physically plugged into the machine running it.
     fn arm_fido_reset_with(&mut self, devices: Vec<FidoHid>) {
         let target_path = self.selected_fido_hid_path();
         let target = target_path

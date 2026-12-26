@@ -178,20 +178,22 @@ pub fn enumerate() -> Result<Vec<HidDevice>, HidError> {
 /// degrades gracefully to serial/identity matching.
 #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
 fn enumerate_hidapi() -> Result<Vec<HidDevice>, HidError> {
-    let api = hid_api().map_err(HidError::Backend)?;
-    let mut devices: Vec<HidDevice> = api
-        .device_list()
-        .map(|info| HidDevice {
-            path: PathBuf::from(info.path().to_string_lossy().into_owned()),
-            vendor_id: info.vendor_id(),
-            product_id: info.product_id(),
-            product_name: info.product_string().unwrap_or_default().to_string(),
-            usage_page: info.usage_page(),
-            usage: info.usage(),
-            serial_number: info.serial_number().and_then(nonempty_serial),
-            usb_device: None,
-        })
-        .collect();
+    let mut devices: Vec<HidDevice> = with_hidapi(|api| {
+        Ok(api
+            .device_list()
+            .map(|info| HidDevice {
+                path: PathBuf::from(info.path().to_string_lossy().into_owned()),
+                vendor_id: info.vendor_id(),
+                product_id: info.product_id(),
+                product_name: info.product_string().unwrap_or_default().to_string(),
+                usage_page: info.usage_page(),
+                usage: info.usage(),
+                serial_number: info.serial_number().and_then(nonempty_serial),
+                usb_device: None,
+            })
+            .collect())
+    })
+    .map_err(HidError::Backend)?;
     #[cfg(windows)]
     for d in &mut devices {
         let path = d.path.to_string_lossy().into_owned();
@@ -204,57 +206,75 @@ fn enumerate_hidapi() -> Result<Vec<HidDevice>, HidError> {
     Ok(devices)
 }
 
-/// A hidapi context with a fresh device list. Every use of hidapi in the
-/// workspace gets its context here, never from `HidApi::new` directly: on
-/// macOS that is only safe on one thread (the crate-private `hid_thread`).
-/// Opening a device from the returned context is fine on any thread.
+/// Open a HID device by the path [`enumerate`] gave it. Every open through
+/// hidapi in the workspace comes here, never from `HidApi` directly: on macOS
+/// that is only safe on one thread (the crate-private `hid_thread`). The
+/// opened device can be used on any thread.
 #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
-pub fn hid_api() -> Result<hidapi::HidApi, String> {
+pub fn open_hidapi(path: &std::path::Path) -> Result<hidapi::HidDevice, String> {
+    let path = std::ffi::CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| "device path contained a NUL byte".to_string())?;
+    with_hidapi(move |api| api.open_path(&path).map_err(|e| e.to_string()))
+}
+
+/// Run `f` with a hidapi context holding a fresh device list.
+#[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
+fn with_hidapi<T: Send + 'static>(
+    f: impl FnOnce(&hidapi::HidApi) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let job = move || f(&hidapi::HidApi::new().map_err(|e| e.to_string())?);
     #[cfg(target_os = "macos")]
     {
-        hid_thread::hid_api()
+        hid_thread::run(job)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        hidapi::HidApi::new().map_err(|e| e.to_string())
+        job()
     }
 }
 
-/// The one thread that lists HID devices on macOS.
+/// The one thread that lists and opens HID devices on macOS.
 ///
 /// hidapi's IOKit backend keeps one device manager for the whole process and
 /// attaches it to the run loop of the thread that made it, which macOS frees
 /// when that thread ends. The next listing, from any thread, then hands the
-/// freed run loop back to macOS and the process is killed: `doctor --report`,
-/// which lists the keys on a short-lived thread first, died that way on every
-/// Mac (re #334). A thread that lives as long as the process keeps the run
-/// loop valid, and is the one whose device events each listing handles.
+/// freed run loop back to macOS, which can kill the process: `doctor
+/// --report`, which lists the keys on a short-lived thread first, died that
+/// way on Intel Macs (re #334). A thread that lives as long as the process keeps the run loop
+/// valid, and is the one whose device events each listing handles.
+///
+/// Opens run here too: a listing and an open both replace hidapi's one global
+/// error text, without a lock, so side by side they could free it twice.
 #[cfg(target_os = "macos")]
 mod hid_thread {
-    use hidapi::HidApi;
     use std::sync::{mpsc, OnceLock};
 
-    type Reply = mpsc::Sender<Result<HidApi, String>>;
+    type Job = Box<dyn FnOnce() + Send>;
 
     /// `None` when the thread could not be started.
-    static REQUESTS: OnceLock<Option<mpsc::Sender<Reply>>> = OnceLock::new();
+    static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
-    pub(super) fn hid_api() -> Result<HidApi, String> {
-        const GONE: &str = "the thread that lists HID devices is not running";
-        let requests = REQUESTS.get_or_init(start).as_ref().ok_or(GONE)?;
+    pub(super) fn run<T: Send + 'static>(
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        const GONE: &str = "the thread that talks to HID devices is not running";
+        let jobs = JOBS.get_or_init(start).as_ref().ok_or(GONE)?;
         let (reply, answer) = mpsc::channel();
-        requests.send(reply).map_err(|_| GONE)?;
+        jobs.send(Box::new(move || {
+            let _ = reply.send(f());
+        }))
+        .map_err(|_| GONE)?;
         answer.recv().map_err(|_| GONE)?
     }
 
-    fn start() -> Option<mpsc::Sender<Reply>> {
-        let (tx, rx) = mpsc::channel::<Reply>();
+    fn start() -> Option<mpsc::Sender<Job>> {
+        let (tx, rx) = mpsc::channel::<Job>();
         std::thread::Builder::new()
             .name("keyroost-hid".into())
             .spawn(move || {
-                // `REQUESTS` holds the sender, so this ends with the process.
-                for reply in rx {
-                    let _ = reply.send(HidApi::new().map_err(|e| e.to_string()));
+                // `JOBS` holds the sender, so this ends with the process.
+                for job in rx {
+                    job();
                 }
             })
             .ok()?;
@@ -637,8 +657,8 @@ fn parse_top_usage(desc: &[u8]) -> Option<(u16, u16)> {
 mod tests {
     use super::*;
 
-    /// On macOS a second listing killed the process once the thread that made
-    /// the first had ended (re #334).
+    /// On macOS a second listing could kill the process once the thread that
+    /// made the first had ended (re #334).
     #[test]
     fn listing_again_after_the_first_listing_thread_ended() {
         for _ in 0..5 {
@@ -648,6 +668,25 @@ mod tests {
                 .unwrap();
         }
         enumerate().unwrap();
+    }
+
+    /// Failed opens beside listings: both write hidapi's one error text.
+    #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
+    #[test]
+    fn opening_a_device_that_is_not_there_while_listing() {
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    for _ in 0..10 {
+                        assert!(
+                            open_hidapi(std::path::Path::new("/nonexistent/keyroost-test"))
+                                .is_err()
+                        );
+                        enumerate().unwrap();
+                    }
+                });
+            }
+        });
     }
 
     #[test]
