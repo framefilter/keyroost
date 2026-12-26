@@ -445,13 +445,8 @@ impl HidOtpTransport {
 
     #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
     fn open_io(path: &Path) -> Result<HidIo, OtpTransportError> {
-        let api = hidapi::HidApi::new()
-            .map_err(|e| OtpTransportError::TransportUnavailable(e.to_string()))?;
-        let cpath = std::ffi::CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| OtpTransportError::TransportUnavailable("device path had a NUL".into()))?;
-        let dev = api
-            .open_path(&cpath)
-            .map_err(|e| OtpTransportError::TransportUnavailable(e.to_string()))?;
+        let dev =
+            keyroost_hid::open_hidapi(path).map_err(OtpTransportError::TransportUnavailable)?;
         Ok(HidIo::Hidapi(dev))
     }
 

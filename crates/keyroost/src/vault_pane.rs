@@ -5521,10 +5521,6 @@ mod tests {
         assert_eq!(app.unlock_pin().err(), Some("PIN is empty"));
     }
 
-    // Linux only: the follow-on unlock reaches a HID open (of a path that
-    // doesn't exist), which on Linux is a plain file open; elsewhere hidapi
-    // misbehaves in a test process.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_typed_vault_pin_unlocks_the_fido2_tab_too() {
         let mut key = FakeKey::new();
@@ -11900,8 +11896,6 @@ mod tests {
     /// opens the key (a path that doesn't exist here, so it says that
     /// failed), and the FIDO2 tab is never unlocked. A PIN typed into the
     /// box first is wiped rather than kept.
-    // Linux only: the job reaches a HID open, a plain file open on Linux.
-    #[cfg(target_os = "linux")]
     #[test]
     fn touch_fingerprint_unlocks_only_the_vault() {
         let mut app = App {

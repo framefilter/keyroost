@@ -4598,10 +4598,7 @@ mod tests {
     }
 
     /// The name read's failed open settles the model step too, so the key
-    /// isn't opened twice in one pass. Linux only: on macOS a second test
-    /// opening a HID path (through hidapi) in one test process crashed the
-    /// CI jobs with SIGTRAP.
-    #[cfg(target_os = "linux")]
+    /// isn't opened twice in one pass.
     #[test]
     fn a_failed_info_read_settles_the_model() {
         let path = "/nonexistent/keyroost-test/model-not-read";

@@ -652,9 +652,6 @@ mod tests {
         );
     }
 
-    // Every test that tries to open a HID path lives here, so no two run at
-    // once: in the macOS nix build, two tests opening HID paths in parallel
-    // crashed the test binary.
     #[test]
     fn unreachable_hid_paths_get_no_answer_and_are_traced() {
         let p = std::path::Path::new("/nonexistent/keyroost-identity-test");
