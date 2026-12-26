@@ -1895,8 +1895,6 @@ pub fn enumerate() -> Result<Vec<Device>, String> {
     enumerate_with(&EnumerateOptions::default())
 }
 
-/// Feitian's USB vendor id.
-
 /// One applet-reset step in a whole-device factory reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResetStep {

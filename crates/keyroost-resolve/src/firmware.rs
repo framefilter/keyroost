@@ -45,9 +45,6 @@ const SOLO2_PID: u16 = 0xbeee;
 /// Token2's USB vendor ID.
 const TOKEN2_VID: u16 = keyroost_proto::USB_VID;
 
-/// Feitian's USB vendor ID.
-use crate::identity::VID_FEITIAN as FEITIAN_VID;
-
 /// Identiv's USB vendor ID, which uTrust FIDO2 keys carry under both the
 /// Identiv and the Hirsch name.
 const IDENTIV_VID: u16 = 0x04e6;
@@ -92,7 +89,7 @@ pub fn key_firmware(
         };
         return release.map(str::to_owned);
     }
-    if vendor_id == FEITIAN_VID {
+    if vendor_id == crate::identity::VID_FEITIAN {
         let cos = reader.and_then(|r| keyroost_transport::identity::feitian_cos_version(r, debug));
         return read_or_init_bytes(cos, version);
     }
@@ -123,7 +120,11 @@ fn read_or_init_bytes(read: Option<String>, version: (u8, u8, u8)) -> Option<Str
 /// the caller asks the key another way.
 pub fn init_firmware(vendor_id: u16, product_id: u16, version: (u8, u8, u8)) -> Option<String> {
     let (major, minor, build) = version;
-    if matches!(vendor_id, TOKEN2_VID | FEITIAN_VID | IDENTIV_VID) || version == (0, 0, 0) {
+    if matches!(
+        vendor_id,
+        TOKEN2_VID | crate::identity::VID_FEITIAN | IDENTIV_VID
+    ) || version == (0, 0, 0)
+    {
         return None;
     }
     if (vendor_id, product_id) == (SOLOKEYS_VID, SOLO2_PID) {
