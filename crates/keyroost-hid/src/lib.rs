@@ -178,7 +178,7 @@ pub fn enumerate() -> Result<Vec<HidDevice>, HidError> {
 /// degrades gracefully to serial/identity matching.
 #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
 fn enumerate_hidapi() -> Result<Vec<HidDevice>, HidError> {
-    let api = hidapi::HidApi::new().map_err(|e| HidError::Backend(e.to_string()))?;
+    let api = hid_api().map_err(HidError::Backend)?;
     let mut devices: Vec<HidDevice> = api
         .device_list()
         .map(|info| HidDevice {
@@ -202,6 +202,64 @@ fn enumerate_hidapi() -> Result<Vec<HidDevice>, HidError> {
     }
     devices.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(devices)
+}
+
+/// A hidapi context with a fresh device list. Every use of hidapi in the
+/// workspace gets its context here, never from `HidApi::new` directly: on
+/// macOS that is only safe on one thread (the crate-private `hid_thread`).
+/// Opening a device from the returned context is fine on any thread.
+#[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
+pub fn hid_api() -> Result<hidapi::HidApi, String> {
+    #[cfg(target_os = "macos")]
+    {
+        hid_thread::hid_api()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        hidapi::HidApi::new().map_err(|e| e.to_string())
+    }
+}
+
+/// The one thread that lists HID devices on macOS.
+///
+/// hidapi's IOKit backend keeps one device manager for the whole process and
+/// attaches it to the run loop of the thread that made it, which macOS frees
+/// when that thread ends. The next listing, from any thread, then hands the
+/// freed run loop back to macOS and the process is killed: `doctor --report`,
+/// which lists the keys on a short-lived thread first, died that way on every
+/// Mac (re #334). A thread that lives as long as the process keeps the run
+/// loop valid, and is the one whose device events each listing handles.
+#[cfg(target_os = "macos")]
+mod hid_thread {
+    use hidapi::HidApi;
+    use std::sync::{mpsc, OnceLock};
+
+    type Reply = mpsc::Sender<Result<HidApi, String>>;
+
+    /// `None` when the thread could not be started.
+    static REQUESTS: OnceLock<Option<mpsc::Sender<Reply>>> = OnceLock::new();
+
+    pub(super) fn hid_api() -> Result<HidApi, String> {
+        const GONE: &str = "the thread that lists HID devices is not running";
+        let requests = REQUESTS.get_or_init(start).as_ref().ok_or(GONE)?;
+        let (reply, answer) = mpsc::channel();
+        requests.send(reply).map_err(|_| GONE)?;
+        answer.recv().map_err(|_| GONE)?
+    }
+
+    fn start() -> Option<mpsc::Sender<Reply>> {
+        let (tx, rx) = mpsc::channel::<Reply>();
+        std::thread::Builder::new()
+            .name("keyroost-hid".into())
+            .spawn(move || {
+                // `REQUESTS` holds the sender, so this ends with the process.
+                for reply in rx {
+                    let _ = reply.send(HidApi::new().map_err(|e| e.to_string()));
+                }
+            })
+            .ok()?;
+        Some(tx)
+    }
 }
 
 /// Poll interval, in milliseconds, for bounded reads on the hidapi backend —
@@ -578,6 +636,19 @@ fn parse_top_usage(desc: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On macOS a second listing killed the process once the thread that made
+    /// the first had ended (re #334).
+    #[test]
+    fn listing_again_after_the_first_listing_thread_ended() {
+        for _ in 0..5 {
+            std::thread::spawn(|| enumerate().map(|_| ()))
+                .join()
+                .unwrap()
+                .unwrap();
+        }
+        enumerate().unwrap();
+    }
 
     #[test]
     fn hid_id_field_parses_8_char_hex() {

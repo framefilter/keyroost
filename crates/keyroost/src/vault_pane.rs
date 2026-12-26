@@ -5521,10 +5521,6 @@ mod tests {
         assert_eq!(app.unlock_pin().err(), Some("PIN is empty"));
     }
 
-    // Linux only: the follow-on unlock reaches a HID open (of a path that
-    // doesn't exist), which on Linux is a plain file open; elsewhere hidapi
-    // misbehaves in a test process.
-    #[cfg(target_os = "linux")]
     #[test]
     fn a_typed_vault_pin_unlocks_the_fido2_tab_too() {
         let mut key = FakeKey::new();

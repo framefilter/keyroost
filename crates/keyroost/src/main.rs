@@ -36760,9 +36760,6 @@ mod tests {
 
     /// The app copies what the CLI's builder writes for the same key, the
     /// program named `keyroost`, and the key's name never in it.
-    // Linux only: building the report enumerates HID devices, which on
-    // Linux reads sysfs; elsewhere hidapi misbehaves in a test process.
-    #[cfg(target_os = "linux")]
     #[test]
     fn compat_report_is_the_cli_builders_text_without_the_keys_name() {
         use keyroost_resolve::report::{
@@ -43144,8 +43141,6 @@ mod tests {
     /// Apply still needs the typed PIN; Touch fingerprint applies with the
     /// finger, so an empty PIN box doesn't stop it (the job runs, here
     /// failing to open a key that isn't there), and wipes what was typed.
-    // Linux only: the job reaches a HID open, a plain file open on Linux.
-    #[cfg(target_os = "linux")]
     #[test]
     fn touch_fingerprint_applies_a_setting_without_the_pin() {
         let pin_needed = "Enter the device PIN to apply this change.";

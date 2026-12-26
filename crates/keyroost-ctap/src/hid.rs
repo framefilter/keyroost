@@ -354,7 +354,7 @@ impl CtapHidDevice {
     /// hidapi backend (macOS / Windows): open by the platform device path.
     #[cfg(any(not(target_os = "linux"), feature = "hidapi-backend"))]
     fn open_io(path: &Path) -> Result<HidIo, HidTransportError> {
-        let api = hidapi::HidApi::new().map_err(|e| HidTransportError::Backend(e.to_string()))?;
+        let api = keyroost_hid::hid_api().map_err(HidTransportError::Backend)?;
         let cpath = std::ffi::CString::new(path.to_string_lossy().as_bytes())
             .map_err(|_| HidTransportError::Backend("device path contained a NUL byte".into()))?;
         let dev = api
