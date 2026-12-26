@@ -46,7 +46,7 @@ const SOLO2_PID: u16 = 0xbeee;
 const TOKEN2_VID: u16 = keyroost_proto::USB_VID;
 
 /// Feitian's USB vendor ID.
-const FEITIAN_VID: u16 = 0x096e;
+use crate::identity::VID_FEITIAN as FEITIAN_VID;
 
 /// Identiv's USB vendor ID, which uTrust FIDO2 keys carry under both the
 /// Identiv and the Hirsch name.

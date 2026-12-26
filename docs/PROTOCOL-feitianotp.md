@@ -97,6 +97,11 @@ values from each other: one answered its value on 2026-11-18 and on
 SELECTs and card resets and, on that second key, a RESET of the applet.
 *(Measured.)*
 
+Where the system gives no USB position for a key's two interfaces (macOS),
+keyroost reads this value over FIDO HID and through the reader, and shows the
+two as one key when they are equal. A value that is not eight bytes, or is
+eight equal bytes, is not used for that.
+
 These keys do not host the Yubico OATH applet. A SELECT of its AID
 (`A0 00 00 05 27 21 01`) is answered `6700` by Key A and `6D00` by Key B, not
 `6A82`. *(Measured.)*

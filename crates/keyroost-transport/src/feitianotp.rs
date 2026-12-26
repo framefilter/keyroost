@@ -9,11 +9,14 @@
 //! Not here, because nothing has run them on hardware: the slot access
 //! codes. A slot that answers `6982` is reported, never unlocked.
 
+use crate::identity::KeyAnswer;
 use crate::recover::{self, FirstContact};
+use crate::trace;
 use crate::TransportError;
 use keyroost_ctap::hid::{CtapHidDevice, CTAPHID_MSG};
 use keyroost_feitianotp as fotp;
 use keyroost_proto::code_window::CodeWindow;
+use keyroost_proto::trace::{format_line, Dir};
 use pcsc::Card;
 use zeroize::Zeroizing;
 
@@ -371,6 +374,87 @@ impl FeitianOtpSession {
     }
 }
 
+/// How long [`feitian_otp_value_hid`] waits for one answer: a SELECT needs no
+/// touch, and an identity read must not stall a scan.
+const VALUE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn value_note(debug: bool, shown: &str, body: &str) {
+    trace::line(debug, || {
+        format_line(
+            Dir::Note,
+            "identity",
+            &format!("{shown} feitian otp value: {body}"),
+        )
+    });
+}
+
+/// The applet's own value for this key ([`fotp::SelectInfo::key_value`])
+/// over the FIDO HID interface at `path`, for matching the interface to the
+/// key's reader (#334). Selects the OTP applet, then the FIDO applet again.
+/// Only the outcome is traced, never the value.
+pub fn feitian_otp_value_hid(path: &std::path::Path, debug: bool) -> KeyAnswer<[u8; 8]> {
+    let shown = path.display().to_string();
+    let mut hid = match CtapHidDevice::open(path) {
+        Ok((hid, _)) => hid,
+        Err(e) => {
+            value_note(debug, &shown, &format!("open failed: {e}"));
+            return KeyAnswer::NoAnswer;
+        }
+    };
+    hid.set_timeout(VALUE_READ_TIMEOUT);
+    let mut link = HidLink(Box::new(hid));
+    match link.0.transact_private(CTAPHID_MSG, &fotp::select()) {
+        Ok(answer) => {
+            let value = value_in_answer(&answer);
+            value_note(debug, &shown, &value_outcome(&answer, value.is_some()));
+            value.map_or(KeyAnswer::Declined, KeyAnswer::Reply)
+        }
+        Err(e) => {
+            value_note(debug, &shown, &format!("failed: {e}"));
+            crate::identity::ctaphid_error_answer(&e)
+        }
+    }
+}
+
+/// [`feitian_otp_value_hid`]'s value from the card in `reader`.
+pub fn feitian_otp_value_ccid(reader: &str, debug: bool) -> Option<[u8; 8]> {
+    if keyroost_proto::is_molto2_reader(reader) {
+        return None;
+    }
+    let shown = keyroost_proto::trace::reader_name(reader);
+    let ctx = crate::establish_context().ok()?;
+    let name = std::ffi::CString::new(reader).ok()?;
+    let card = crate::connect_shared(&ctx, &name)
+        .inspect_err(|e| value_note(debug, &shown, &format!("connect failed: {e}")))
+        .ok()?;
+    let answer = crate::exchange_apdu(&card, &fotp::select(), fotp::SW_MORE_DATA, || {
+        fotp::get_response()
+    });
+    // LeaveCard: never reset a card another session may hold.
+    let _ = card.disconnect(pcsc::Disposition::LeaveCard);
+    let (mut data, sw) = answer
+        .inspect_err(|e| value_note(debug, &shown, &format!("failed: {e}")))
+        .ok()?;
+    data.extend_from_slice(&sw.to_be_bytes());
+    let value = value_in_answer(&data);
+    value_note(debug, &shown, &value_outcome(&data, value.is_some()));
+    value
+}
+
+/// The key's value in a SELECT answer that ends with its status word.
+fn value_in_answer(answer: &[u8]) -> Option<[u8; 8]> {
+    let data = answer.strip_suffix(&fotp::SW_OK.to_be_bytes())?;
+    fotp::parse_select(data).ok()?.key_value()
+}
+
+/// What a SELECT answer gave, for the trace: its size and status word.
+fn value_outcome(answer: &[u8], usable: bool) -> String {
+    let (data, sw) = answer.split_at(answer.len().saturating_sub(2));
+    let sw: String = sw.iter().map(|b| format!("{b:02X}")).collect();
+    let end = if usable { "read" } else { "not usable" };
+    format!("[{} bytes] {sw}, {end}", data.len())
+}
+
 /// A HID failure as this session's error.
 fn hid_error(e: keyroost_ctap::hid::HidTransportError) -> TransportError {
     TransportError::FeitianOtpHid(e.to_string())
@@ -607,6 +691,31 @@ fn trace_sensitivity(apdu: &[u8]) -> (bool, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A SELECT answer gives a value only when the key accepted the SELECT,
+    /// and the trace line never holds it.
+    #[test]
+    fn a_keys_value_is_read_from_an_accepted_select_only() {
+        let mut answer = vec![0x59, 0x03, 0x01, 0x00, 0x02, 0x51, 0x08];
+        answer.extend_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28]);
+        answer.extend_from_slice(&[0x7B, 0x01, 0x00, 0x90, 0x00]);
+        assert_eq!(
+            value_in_answer(&answer),
+            Some([0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6, 0x17, 0x28])
+        );
+        assert_eq!(value_outcome(&answer, true), "[18 bytes] 9000, read");
+        let end = answer.len() - 2;
+        answer[end..].copy_from_slice(&[0x6A, 0x82]);
+        assert_eq!(value_in_answer(&answer), None);
+        for refused in [&[0x6A, 0x82][..], &[0x90, 0x00], &[0x90], &[]] {
+            assert_eq!(value_in_answer(refused), None);
+        }
+        assert_eq!(
+            value_outcome(&[0x6A, 0x82], false),
+            "[0 bytes] 6A82, not usable"
+        );
+        assert_eq!(value_outcome(&[], false), "[0 bytes] , not usable");
+    }
 
     /// A TOTP code is kept only while the window it was asked for lasts: a
     /// touch that comes after the window ended gets a refusal, not a code

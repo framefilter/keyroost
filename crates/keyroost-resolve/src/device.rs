@@ -1035,7 +1035,7 @@ pub fn correlate_with(
                 caps.insert(Caps::OTP);
                 unverified.insert(Caps::OTP);
             }
-            if hid.vendor_id == FEITIAN_VID {
+            if hid.vendor_id == crate::identity::VID_FEITIAN {
                 // The same for a Feitian key with no reader bound: its OTP
                 // applet answers through the FIDO HID interface too, so the
                 // surface is offered, unverified. A key with a reader is left
@@ -1896,7 +1896,6 @@ pub fn enumerate() -> Result<Vec<Device>, String> {
 }
 
 /// Feitian's USB vendor id.
-const FEITIAN_VID: u16 = 0x096e;
 
 /// One applet-reset step in a whole-device factory reset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3891,6 +3890,43 @@ mod tests {
             Some(std::path::Path::new("/dev/hidraw17"))
         );
         assert_eq!(two.reader.as_deref(), Some(YK1));
+    }
+
+    /// One Feitian key on macOS (#334): neither side has a USB position and
+    /// the reader's name has no "Feitian" in it, so only the value both sides
+    /// report can join them. Different values stay two rows.
+    #[test]
+    fn a_feitian_keys_halves_join_on_the_value_both_report() {
+        const READER: &str = "FS FIDO CCID KB";
+        const F: IdScheme = IdScheme::FeitianOtpValue;
+        let hids = [hid(0x096e, 0x0853, "DevSrvsID:1", None, None, None)];
+        let mut card = probe(READER, false, false, true, true, None, None, None);
+        card.has_feitian_otp = true;
+        card.serial = Some("00004876".into());
+        let probes = [card];
+        let join = |on_card: &str| {
+            let ids = ids(
+                &[("DevSrvsID:1", F, "a1b2c3d4e5f61728")],
+                &[(READER, F, on_card)],
+            );
+            correlate_with(
+                &hids,
+                &probes,
+                &Keyring::default(),
+                &ids,
+                &MatchOptions::default(),
+            )
+        };
+        let one = join("a1b2c3d4e5f61728");
+        assert_eq!(one.len(), 1, "one key, one row");
+        assert_eq!(one[0].reader.as_deref(), Some(READER));
+        assert!(one[0].hid_path.is_some());
+        assert_eq!(one[0].serial, "00004876", "the value is never a serial");
+        assert_eq!(
+            one[0].cap_badges(),
+            vec!["FIDO2", "PGP", "PIV", "FEITIAN-OTP"]
+        );
+        assert_eq!(join("ffeeddccbbaa9988").len(), 2, "two keys, two rows");
     }
 
     #[test]
