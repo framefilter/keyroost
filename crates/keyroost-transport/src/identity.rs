@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::trace;
 use keyroost_proto::trace::{format_line, Dir};
 
+pub use crate::feitianotp::{feitian_otp_value_ccid, feitian_otp_value_hid};
 pub use crate::token2otp::token2_serial_reply_hid;
 
 /// Yubico management READ CONFIG over CTAPHID (vendor 0x42, init bit set) —

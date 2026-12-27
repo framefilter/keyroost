@@ -182,6 +182,7 @@ two encodings whose relation no real key has confirmed are never equated.
 | Yubico | management READ CONFIG over CTAPHID (vendor command `0xC2`, config page 0, as yubikit sends it); serial is TLV tag `0x02` (not sent to a YubiKey NEO, which doesn't answer it) | the serial already read by the reader probe (no extra traffic) | decimal serial |
 | Solo 2 | USB `iSerialNumber` (the device UUID); fallback: admin UUID over CTAPHID (vendor command `0xE2`) | SELECT the admin applet `A0000008470000 0001`, then `00 62 00 00` → 16-byte UUID | lowercase hex UUID |
 | Token2 | GET_INFO serial request (§6.10 of Token2's public OTP-on-FIDO protocol document) over HID, reply `D1 len …` | the same request after selecting the FIDO applet; if that fails, the OTP applet's reply, which is plain ASCII decimal | the FIDO-format reply with the FIDO-format reply only; the OTP-applet form only with itself |
+| Feitian (keys with the OTP applet) | SELECT of the Feitian OTP applet in a `CTAPHID_MSG`, then of the FIDO applet again; the value under tag `51` | the same SELECT through the reader | lowercase hex of the eight bytes |
 
 **Evidence.** YubiKey 5 (fw 5.7) and Solo 2 (fw 2.964) were matched by
 identity alone on hardware: with USB-position matching switched off in a test
@@ -191,7 +192,11 @@ configuration unchanged; Solo 2 returned its UUID, keys unchanged). Token2 is
 implemented from its public protocol document; how the FIDO-format and
 OTP-applet encodings relate is not yet confirmed on a real key, so they are
 compared only like-for-like until it is. The identity reads ran on Windows
-in the v0.16 test rounds (a YubiKey 5 and a Token2 PIN+ R3.4).
+in the v0.16 test rounds (a YubiKey 5 and a Token2 PIN+ R3.4). A Feitian
+ePass FIDO-NFC (USB `096E:0853`, OTP applet 1.0.2) gave the same value on both
+sides on macOS and was matched by it; its U2F VERSION answer came back after
+the FIDO applet was selected again
+([#334](https://github.com/framefilter/keyroost/issues/334)).
 The single-profile programmable tokens are never sent an identity read. A
 Molto2 is sent its own keyless `get info` for the serial printed on it, on
 a shared connection released without a reset: in the app once per plug-in

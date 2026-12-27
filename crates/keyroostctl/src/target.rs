@@ -146,6 +146,19 @@ pub(crate) fn enumerate_without_identity_reads() -> Result<Vec<Device>, Box<dyn 
     })?)
 }
 
+/// [`enumerate_without_identity_reads`] with the identity reads, and nothing
+/// else more: the FIDO reset's second look after the replug, for a key whose
+/// FIDO and card sides only those reads join.
+pub(crate) fn enumerate_with_identity_reads_only() -> Result<Vec<Device>, Box<dyn Error>> {
+    Ok(keyroost_resolve::enumerate_with(&EnumerateOptions {
+        debug: debug_on(),
+        skip_identity_reads: false,
+        skip_key_names: true,
+        skip_protocol_asks: true,
+        skip_molto2_reads: true,
+    })?)
+}
+
 /// `→ <name or model> · serial <S> · <reader | path>` (serial omitted when
 /// unknown; reader or path chosen by what `need` opens).
 pub(crate) fn announce_line(d: &Device, need: Need) -> String {

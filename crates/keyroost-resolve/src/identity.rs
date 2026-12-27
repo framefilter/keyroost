@@ -32,6 +32,10 @@ pub enum IdScheme {
     /// Not compared with [`Self::Token2Fido`] until a real key confirms
     /// how the two encodings relate.
     Token2Otp,
+    /// The value a Feitian key's OTP applet answers SELECT with (tag `51`),
+    /// lowercase hex. Each measured key has its own; it is not a serial, so
+    /// it is never shown as one.
+    FeitianOtpValue,
 }
 
 /// One canonicalised device-reported identity.
@@ -48,7 +52,7 @@ impl CanonicalId {
     pub fn row_serial(&self) -> Option<String> {
         match self.scheme {
             IdScheme::YubicoSerial | IdScheme::Token2Fido => Some(self.value.clone()),
-            IdScheme::Solo2Uuid | IdScheme::Token2Otp => None,
+            IdScheme::Solo2Uuid | IdScheme::Token2Otp | IdScheme::FeitianOtpValue => None,
         }
     }
 
@@ -162,6 +166,8 @@ pub trait IdentityReader: Sync {
     }
 }
 
+/// Feitian's USB vendor ID.
+pub const VID_FEITIAN: u16 = 0x096E;
 pub const SOLO2_VID: u16 = 0x1209;
 pub const SOLO2_PID: u16 = 0xBEEE;
 
@@ -300,9 +306,46 @@ fn token2_lax_fido_select(p: &ReaderProbe) -> bool {
     p.has_otp || p.reader_name.to_ascii_lowercase().contains("token2")
 }
 
+/// The value a Feitian key's OTP applet reported.
+fn feitian_from_otp_value(value: [u8; 8]) -> CanonicalId {
+    CanonicalId {
+        scheme: IdScheme::FeitianOtpValue,
+        value: value.iter().map(|b| format!("{b:02x}")).collect(),
+    }
+}
+
+/// Feitian: the OTP applet's own value on both sides (#334). The USB side
+/// has no serial and a reader's name need not say Feitian ("FS FIDO CCID
+/// KB"), so without this a key's halves stay two rows where USB topology is
+/// unavailable.
+pub struct FeitianIdentity;
+impl IdentityReader for FeitianIdentity {
+    fn vendor(&self) -> &'static str {
+        "Feitian"
+    }
+    fn claims_hid(&self, h: &HidDevice) -> bool {
+        h.vendor_id == VID_FEITIAN
+    }
+    fn claims_reader(&self, p: &ReaderProbe) -> bool {
+        p.has_feitian_otp
+    }
+    fn read_hid(&self, h: &HidDevice, debug: bool) -> KeyAnswer<CanonicalId> {
+        keyroost_transport::identity::feitian_otp_value_hid(&h.path, debug)
+            .and_then(|v| Some(feitian_from_otp_value(v)))
+    }
+    fn read_ccid(&self, p: &ReaderProbe, debug: bool) -> Option<CanonicalId> {
+        keyroost_transport::identity::feitian_otp_value_ccid(&p.reader_name, debug)
+            .map(feitian_from_otp_value)
+    }
+}
+
 /// Every vendor that can be matched by identity.
-pub static IDENTITY_READERS: &[&dyn IdentityReader] =
-    &[&YubicoIdentity, &Solo2Identity, &Token2Identity];
+pub static IDENTITY_READERS: &[&dyn IdentityReader] = &[
+    &YubicoIdentity,
+    &Solo2Identity,
+    &Token2Identity,
+    &FeitianIdentity,
+];
 
 /// What to read: `(registry index, HID path)` and `(registry index, reader)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -797,6 +840,7 @@ mod tests {
 
     const YK0: &str = "Yubico YubiKey OTP+FIDO+CCID 00 00";
     const YK1: &str = "Yubico YubiKey OTP+FIDO+CCID 01 00";
+    const FEITIAN: &str = "FS FIDO CCID KB";
     const SOLO: &str = "SoloKeys Solo 2 [CCID/ICCD Interface] 02 00";
 
     #[test]
@@ -937,6 +981,36 @@ mod tests {
         // No reader is ever asked; the YubiKey is asked for its row's serial.
         assert!(plan.ccid.is_empty());
         assert_eq!(plan.hid, vec![(0, "/dev/hidraw17".into())]);
+    }
+
+    /// A Feitian key with no USB position on either side (macOS): both are
+    /// asked for the OTP applet's value. A Feitian FIDO key is not asked
+    /// when no reader has that applet, nor is such a reader when no Feitian
+    /// key is there.
+    #[test]
+    fn a_feitian_key_is_asked_only_beside_a_reader_with_its_otp_applet() {
+        let hids = [hid(0x096E, 0x0853, MAC_PATH, None, None, None)];
+        let mut card = reader(FEITIAN, None, None, None);
+        card.has_feitian_otp = true;
+        let i = IDENTITY_READERS
+            .iter()
+            .position(|r| r.vendor() == "Feitian")
+            .unwrap();
+        let plan = plan_identity_reads(&hids, std::slice::from_ref(&card), IDENTITY_READERS);
+        assert_eq!(plan.hid, vec![(i, MAC_PATH.into())]);
+        assert_eq!(plan.ccid, vec![(i, FEITIAN.to_string())]);
+
+        let other = [hid(SOLO2_VID, 0x0001, MAC_PATH, None, None, None)];
+        let probes = [card.clone()];
+        assert_eq!(
+            plan_identity_reads(&other, &probes, IDENTITY_READERS),
+            IdentityPlan::default()
+        );
+        card.has_feitian_otp = false;
+        assert_eq!(
+            plan_identity_reads(&hids, &[card], IDENTITY_READERS),
+            IdentityPlan::default()
+        );
     }
 
     #[test]

@@ -854,6 +854,15 @@ impl SelectInfo {
         }
     }
 
+    /// The value under tag `51` where it can tell one key from another:
+    /// eight bytes that are not all the same. The same key answers the same
+    /// value over PC/SC and over its FIDO HID interface.
+    #[must_use]
+    pub fn key_value(&self) -> Option<[u8; 8]> {
+        let value: [u8; 8] = self.challenge[..].try_into().ok()?;
+        value.iter().any(|b| *b != value[0]).then_some(value)
+    }
+
     /// Whether the access byte marks `slot` as having an access code.
     /// `None` when the answer carried no access byte.
     #[must_use]
@@ -1286,6 +1295,25 @@ mod tests {
         // Unknown tags are ignored; an empty access TLV is no access byte.
         let info = parse_select(&[0x99, 0x01, 0xAA, 0x7B, 0x00]).unwrap();
         assert_eq!(info.access, None);
+    }
+
+    #[test]
+    fn only_eight_differing_bytes_tell_a_key_apart() {
+        let value = |v: &[u8]| {
+            let mut answer = vec![0x51, v.len() as u8];
+            answer.extend_from_slice(v);
+            parse_select(&answer).unwrap().key_value()
+        };
+        assert_eq!(
+            value(&[1, 2, 3, 4, 5, 6, 7, 8]),
+            Some([1, 2, 3, 4, 5, 6, 7, 8])
+        );
+        assert_eq!(value(&[0; 8]), None, "a blank value is no identity");
+        assert_eq!(value(&[0xFF; 8]), None);
+        assert_eq!(value(&[1, 2, 3, 4, 5, 6, 7]), None);
+        assert_eq!(value(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), None);
+        assert_eq!(value(&[]), None);
+        assert_eq!(parse_select(&[]).unwrap().key_value(), None);
     }
 
     #[test]
