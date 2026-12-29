@@ -22621,6 +22621,7 @@ mod cli_tests {
             user_id: user_id.to_vec(),
             user_name: name.map(str::to_owned),
             user_display_name: None,
+            credential_id: Vec::new(),
         }
     }
 
@@ -22645,6 +22646,7 @@ mod cli_tests {
             user_id: b"key-a".to_vec(),
             user_name: Some("openssh".into()),
             user_display_name: Some("openssh".into()),
+            credential_id: Vec::new(),
         };
         let mut ssh_b = ssh_a.clone();
         ssh_b.user_id = b"key-b".to_vec();

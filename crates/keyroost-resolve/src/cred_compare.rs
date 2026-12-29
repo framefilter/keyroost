@@ -11,7 +11,8 @@ use crate::Device;
 /// One resident credential as `fido credential compare` compares it: the
 /// identity the two keys are matched on (relying-party ID and user handle)
 /// plus the human labels for display. Credential IDs always differ between
-/// keys, so they are not compared and not carried.
+/// keys, so they are not compared; one found on both sides means the same key
+/// was read twice ([`same_key_read_twice`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompareCred {
     pub rp_id: String,
@@ -19,6 +20,7 @@ pub struct CompareCred {
     pub user_id: Vec<u8>,
     pub user_name: Option<String>,
     pub user_display_name: Option<String>,
+    pub credential_id: Vec<u8>,
 }
 
 /// The relying party keyroost's password vault credentials live under
@@ -70,6 +72,15 @@ impl CompareCred {
 /// USB HID path. A key is never compared with itself.
 pub fn same_physical(a: &Device, b: &Device) -> bool {
     a.id == b.id || (a.hid_path.is_some() && a.hid_path == b.hid_path)
+}
+
+/// Whether both lists came from one physical key: every passkey has a
+/// credential ID of its own (WebAuthn), so two keys don't share one. Catches
+/// a key listed as two rows that [`same_physical`] can't join.
+pub fn same_key_read_twice(a: &[CompareCred], b: &[CompareCred]) -> bool {
+    a.iter()
+        .filter(|c| !c.credential_id.is_empty())
+        .any(|c| b.iter().any(|o| o.credential_id == c.credential_id))
 }
 
 /// Split `a` and `b` into (only on A, only on B, on both), each sorted by
@@ -138,6 +149,7 @@ pub fn read_credentials<D: CtapTransport>(
                 user_id: c.user.id.clone(),
                 user_name: c.user.name.clone(),
                 user_display_name: c.user.display_name.clone(),
+                credential_id: c.credential_id.clone(),
             });
         }
     }
@@ -176,6 +188,7 @@ mod tests {
             user_id: user_id.to_vec(),
             user_name: name.map(str::to_owned),
             user_display_name: None,
+            credential_id: Vec::new(),
         }
     }
 
@@ -247,6 +260,19 @@ mod tests {
         )];
         let (only_a, only_b, on_both) = compare_creds(&a, &b);
         assert_eq!((only_a.len(), only_b.len(), on_both.len()), (1, 1, 0));
+    }
+
+    #[test]
+    fn one_key_read_twice_is_told_from_a_backup() {
+        let with_id = |id: &[u8]| CompareCred {
+            credential_id: id.to_vec(),
+            ..compare_cred("x.example", b"u", Some("n"))
+        };
+        assert!(same_key_read_twice(&[with_id(b"1")], &[with_id(b"1")]));
+        // The same account on a backup key: its own credential ID.
+        assert!(!same_key_read_twice(&[with_id(b"1")], &[with_id(b"2")]));
+        assert!(!same_key_read_twice(&[with_id(b"")], &[with_id(b"")]));
+        assert!(!same_key_read_twice(&[], &[]));
     }
 
     #[test]

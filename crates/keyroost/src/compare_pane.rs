@@ -11,19 +11,23 @@
 //! would read as "only on the other key". Nothing on either key is changed.
 
 use eframe::egui;
-use keyroost_ctap::client_pin::{built_in_uv, permissions, BuiltInUv, FingerAsk, PinUvAuthToken};
+use keyroost_ctap::client_pin::{
+    built_in_uv, get_token, permissions, uv_grants, BuiltInUv, PinUvAuthToken,
+};
 use keyroost_ctap::cred_mgmt::CredentialManager;
-use keyroost_ctap::AuthenticatorInfo;
+use keyroost_ctap::transport::CtapTransport;
+use keyroost_ctap::{AuthenticatorInfo, CtapError};
 use keyroost_resolve::cred_compare::{
-    compare_creds, read_credentials, same_physical, unavailable_parts, CompareCred,
+    compare_creds, read_credentials, same_key_read_twice, same_physical, unavailable_parts,
+    CompareCred,
 };
 use zeroize::Zeroizing;
 
 use crate::ui::device::{Caps, Device, DeviceId, DeviceView};
 use crate::ui::theme::{self, BtnKind, Palette};
 use crate::{
-    completion_still_valid, open_fido, pin_support, sanitize_shown, session_token, user_id_text,
-    wipe, with_session_token, App, CapTab, FidoSubview, FidoTarget, FingerPrompt, PinSupport,
+    completion_still_valid, open_fido, pin_support, sanitize_shown, session_permissions_for,
+    user_id_text, wipe, App, CapTab, FidoSubview, FidoTarget, FingerPrompt, PinSupport,
     SessionOpError, SessionUnlock, Severity, TypedSecrets,
 };
 
@@ -56,9 +60,31 @@ pub(crate) struct CompareDialog {
 struct KeyB {
     id: DeviceId,
     label: String,
-    /// What its own info said: whether a fingerprint can unlock it too, or
-    /// why it can't be compared. `None` until read.
-    ready: Option<Result<bool, String>>,
+    ready: Ready,
+}
+
+/// What key B's own info said, read when it is picked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Ready {
+    /// Not asked yet.
+    Ask,
+    /// Being read.
+    Asked,
+    /// It can be compared; `finger`: its sensor can unlock it, as well as
+    /// the PIN.
+    Yes { finger: bool, model: Model },
+    /// It can't be compared, or couldn't be read, and why.
+    No(String),
+}
+
+/// What a key says it is, without a PIN: AAGUID and firmware. A key swapped
+/// in at key B's place (a key with no serial is known only by where it is
+/// plugged in) must not get the PIN typed for key B. Two keys of one model
+/// and firmware can't be told apart this way.
+type Model = ([u8; 16], Option<u64>);
+
+fn model_of(info: &AuthenticatorInfo) -> Model {
+    (info.aaguid, info.firmware_version)
 }
 
 impl TypedSecrets for CompareDialog {
@@ -89,17 +115,20 @@ struct Comparison {
 type Read = (Vec<CompareCred>, usize);
 
 impl Comparison {
-    fn new(a: &Read, b: &Read) -> Self {
+    fn new(a: &Read, b: &Read) -> Result<Self, Failure> {
+        if same_key_read_twice(&a.0, &b.0) {
+            return Err(Failure::SameKey);
+        }
         let (only_a, only_b, on_both) = compare_creds(&a.0, &b.0);
         let owned = |v: Vec<&CompareCred>| v.into_iter().cloned().collect();
-        Comparison {
+        Ok(Comparison {
             only_a: owned(only_a),
             only_b: owned(only_b),
             on_both: on_both.len(),
             total_a: a.0.len(),
             total_b: b.0.len(),
             unavailable: unavailable_parts(a.1, b.1),
-        }
+        })
     }
 
     /// The one-line answer.
@@ -143,7 +172,12 @@ fn passkeys(n: usize) -> String {
 enum Failure {
     A(SessionOpError),
     B(String),
+    /// One key listed as two.
+    SameKey,
 }
+
+/// What a comparison of a key with itself says.
+const SAME_KEY: &str = "These are the same key, listed twice. Connect another key to compare.";
 
 /// Whether the key can be key B, by its own info: `Ok(true)` when a
 /// fingerprint can unlock it as well as the PIN, `Err` with what to say
@@ -157,7 +191,8 @@ fn readiness(info: &AuthenticatorInfo) -> Result<bool, String> {
     if info.force_pin_change == Some(true) {
         return Err("This key's PIN has to be changed first, on its FIDO2 tab.".into());
     }
-    let finger = built_in_uv(info) == BuiltInUv::Ready;
+    let finger = built_in_uv(info) == BuiltInUv::Ready
+        && uv_grants(info, permissions::CREDENTIAL_MANAGEMENT);
     if !finger && pin_support(Some(info)) != PinSupport::Set {
         return Err("This key has no FIDO2 PIN yet. Set one on its FIDO2 tab first.".into());
     }
@@ -182,29 +217,76 @@ fn candidates<'d>(devices: &'d [Device], a: &DeviceId) -> Vec<&'d Device> {
     };
     devices
         .iter()
-        .filter(|d| d.caps.has(Caps::FIDO2) && fido_target_of(d).is_some())
+        .filter(|d| d.caps.has(Caps::FIDO2) && !d.caps.has(Caps::U2F_ONLY))
+        .filter(|d| fido_target_of(d).is_some())
         .filter(|d| !same_physical(d, a))
         .collect()
 }
 
 /// A key as the dialog names it: its title, with its serial when another
-/// connected key has the same title.
+/// connected key has the same title, and where it is plugged in when that
+/// doesn't tell them apart either.
 fn key_label(devices: &[Device], d: &Device) -> String {
-    let title = d.title();
-    let shared = devices.iter().filter(|o| o.title() == title).count() > 1;
-    let label = if shared && !d.serial.is_empty() {
-        format!("{title} \u{b7} #{}", d.serial)
+    let title = |d: &Device| d.title().into_owned();
+    let with_serial = |d: &Device| match d.serial.as_str() {
+        "" => title(d),
+        serial => format!("{} \u{b7} #{serial}", title(d)),
+    };
+    let unique = |name: &dyn Fn(&Device) -> String| {
+        let own = name(d);
+        devices.iter().filter(|o| name(o) == own).count() <= 1
+    };
+    let label = if unique(&title) {
+        title(d)
+    } else if unique(&with_serial) {
+        with_serial(d)
     } else {
-        title.into_owned()
+        let place = match (&d.hid_path, &d.reader) {
+            (Some(path), _) => path.display().to_string(),
+            (None, Some(reader)) => reader.clone(),
+            (None, None) => String::new(),
+        };
+        format!("{} \u{b7} {place}", with_serial(d))
     };
     sanitize_shown(&label)
 }
 
-/// Read key B's passkeys, unlocking it for this read alone.
+/// A token from `unlock`. While the key waits for a finger the touch banner
+/// names it: with two keys connected "the fingerprint sensor" could be
+/// either's.
+fn token_on<D: CtapTransport>(
+    dev: &mut D,
+    info: &AuthenticatorInfo,
+    unlock: &SessionUnlock,
+    permissions: u32,
+    prompt: &FingerPrompt,
+    label: &str,
+) -> Result<PinUvAuthToken, CtapError> {
+    let set = |line: Option<String>| {
+        if let Ok(mut shown) = prompt.lock() {
+            *shown = line;
+        }
+    };
+    let mut ask = || {
+        set(Some(format!(
+            "Touch the fingerprint sensor on {label}\u{2026}"
+        )))
+    };
+    let out = get_token(dev, info, unlock.source(), permissions, None, &mut ask);
+    if matches!(unlock, SessionUnlock::Fingerprint) {
+        set(None);
+    }
+    out.map(|(token, _)| token)
+}
+
+/// Read key B's passkeys, unlocking it for this read alone. `model`: what
+/// it said it was when it was picked.
 fn read_b(
     target: &FidoTarget,
+    model: Model,
     unlock: &SessionUnlock,
     prompt: &FingerPrompt,
+    label: &str,
 ) -> Result<Read, String> {
     let (mut dev, cbor, _init) = open_fido(target)?;
     if !cbor {
@@ -212,33 +294,53 @@ fn read_b(
     }
     let info = keyroost_ctap::get_info(&mut dev).map_err(|e| e.to_string())?;
     readiness(&info)?;
-    let token = session_token(
+    if model_of(&info) != model {
+        return Err(
+            "another key is connected in its place, so the PIN was not sent. Close this and \
+                    open it again."
+                .into(),
+        );
+    }
+    let token = token_on(
         &mut dev,
         &info,
         unlock,
         permissions::CREDENTIAL_MANAGEMENT,
         prompt,
-        FingerAsk::Unlock,
+        label,
     )
     .map_err(|e| e.to_string())?;
     let mut mgr = CredentialManager::new(&mut dev, token, &info).map_err(|e| e.to_string())?;
     read_credentials(&mut mgr).map_err(|e| e.to_string())
 }
 
-/// Read key A's passkeys with its session. Returns the token that worked:
-/// a token another program ended is replaced once.
+/// Read key A's passkeys with its session. Returns the token that worked: a
+/// token another program ended (`0x33`) is replaced once, as
+/// `with_session_token` does.
 fn read_a(
     target: &FidoTarget,
     token: PinUvAuthToken,
     unlock: &SessionUnlock,
     prompt: &FingerPrompt,
+    label: &str,
 ) -> Result<(Read, PinUvAuthToken), SessionOpError> {
     let (mut dev, _cbor, _init) = open_fido(target).map_err(SessionOpError::msg)?;
     let info = keyroost_ctap::get_info(&mut dev).map_err(SessionOpError::from_ctap)?;
-    with_session_token(&mut dev, &info, token, unlock, prompt, |dev, token| {
+    let read = |dev: &mut Box<dyn CtapTransport>, token: &PinUvAuthToken| {
         read_credentials(&mut CredentialManager::new(dev, token.clone(), &info)?)
-    })
-    .map_err(SessionOpError::from_ctap)
+    };
+    match read(&mut dev, &token) {
+        Err(CtapError::StatusCode(0x33)) => {
+            let perms = session_permissions_for(&info, unlock);
+            let fresh = token_on(&mut dev, &info, unlock, perms, prompt, label)
+                .map_err(SessionOpError::from_ctap)?;
+            let out = read(&mut dev, &fresh).map_err(SessionOpError::from_ctap)?;
+            Ok((out, fresh))
+        }
+        other => other
+            .map(|out| (out, token))
+            .map_err(SessionOpError::from_ctap),
+    }
 }
 
 impl App {
@@ -290,11 +392,12 @@ impl App {
         d.b = Some(KeyB {
             id: id.clone(),
             label,
-            ready: None,
+            ready: Ready::Ask,
         });
     }
 
-    /// Ask key B's own info, which needs no PIN and no touch.
+    /// Ask key B's own info, which needs no PIN and no touch. Once per pick,
+    /// or per Try again.
     fn compare_check_b(&mut self) {
         if self.busy() {
             return; // the next frame asks again
@@ -316,14 +419,26 @@ impl App {
         let Some(target) = target else {
             return;
         };
+        if let Some(b) = self
+            .security_keys
+            .compare
+            .as_mut()
+            .and_then(|d| d.b.as_mut())
+        {
+            b.ready = Ready::Asked;
+        }
         self.spawn_job_on(Some(&id.clone()), "Reading key\u{2026}", move || {
-            let ready = open_fido(&target).and_then(|(mut dev, cbor, _init)| {
+            let read = open_fido(&target).and_then(|(mut dev, cbor, _init)| {
                 if !cbor {
                     return Err("This key is U2F-only: it holds no passkeys.".into());
                 }
                 let info = keyroost_ctap::get_info(&mut dev).map_err(|e| e.to_string())?;
-                readiness(&info)
+                Ok((readiness(&info)?, model_of(&info)))
             });
+            let ready = match read {
+                Ok((finger, model)) => Ready::Yes { finger, model },
+                Err(why) => Ready::No(why),
+            };
             Box::new(move |app: &mut App| {
                 if let Some(b) = app
                     .security_keys
@@ -332,7 +447,7 @@ impl App {
                     .and_then(|d| d.b.as_mut())
                     .filter(|b| b.id == id)
                 {
-                    b.ready = Some(ready);
+                    b.ready = ready;
                 }
             })
         });
@@ -355,9 +470,16 @@ impl App {
         let Some(d) = self.security_keys.compare.as_mut() else {
             return;
         };
-        let Some(b) = d.b.as_ref().map(|b| b.id.clone()) else {
+        let label_a = d.label_a.clone();
+        let Some(KeyB {
+            id: b,
+            label: label_b,
+            ready: Ready::Yes { model, .. },
+        }) = d.b.as_ref()
+        else {
             return;
         };
+        let (b, label_b, model) = (b.clone(), label_b.clone(), *model);
         let Some(target_b) = self
             .devices
             .iter()
@@ -379,14 +501,14 @@ impl App {
         let prompt = self.security_keys.finger_prompt.clone();
         self.spawn_job("Comparing passkeys\u{2026}", move || {
             // Key B first: a refused PIN ends it before key A is read.
-            let read_b = read_b(&target_b, &unlock_b, &prompt).map_err(Failure::B);
+            let read_b = read_b(&target_b, model, &unlock_b, &prompt, &label_b).map_err(Failure::B);
             drop(unlock_b);
             let mut fresh = None;
             let result = read_b.and_then(|read_b| {
                 let (read_a, token) =
-                    read_a(&target_a, token, &unlock_a, &prompt).map_err(Failure::A)?;
+                    read_a(&target_a, token, &unlock_a, &prompt, &label_a).map_err(Failure::A)?;
                 fresh = Some(token);
-                Ok(Comparison::new(&read_a, &read_b))
+                Comparison::new(&read_a, &read_b)
             });
             Box::new(move |app: &mut App| {
                 if let Some(token) = fresh {
@@ -424,6 +546,13 @@ impl App {
                     format!("FIDO2: comparing passkeys failed: key B: {e}"),
                 );
                 (Some(format!("Key B: {e}")), None)
+            }
+            Err(Failure::SameKey) => {
+                self.log(
+                    Severity::Warn,
+                    "Passkeys not compared: one key listed twice",
+                );
+                (Some(SAME_KEY.into()), None)
             }
         };
         if let Some(d) = self
@@ -487,24 +616,32 @@ impl App {
             .and_then(|d| d.b.as_ref())
             .map(|b| b.id.clone());
         if !busy && !keys.iter().any(|(id, _)| Some(id) == picked.as_ref()) {
-            match keys.first().map(|(id, _)| id.clone()) {
-                Some(first) => self.compare_pick(&first),
-                None => {
-                    if let Some(d) = self.security_keys.compare.as_mut() {
-                        wipe(&mut d.pin);
-                        d.b = None;
-                    }
-                }
+            // Said even when a comparison just failed: this is why.
+            let gone = self
+                .security_keys
+                .compare
+                .as_ref()
+                .and_then(|d| d.b.as_ref())
+                .map(|b| format!("{} was unplugged.", b.label));
+            if let Some((first, _)) = keys.first() {
+                self.compare_pick(first);
+            } else if let Some(d) = self.security_keys.compare.as_mut() {
+                wipe(&mut d.pin);
+                d.b = None;
+            }
+            if let (Some(gone), Some(d)) = (gone, self.security_keys.compare.as_mut()) {
+                d.error = Some(gone);
             }
         }
-        let unread = |d: &CompareDialog| d.b.as_ref().is_some_and(|b| b.ready.is_none());
+        let unread = |d: &CompareDialog| d.b.as_ref().is_some_and(|b| b.ready == Ready::Ask);
         if self.security_keys.compare.as_deref().is_some_and(unread) {
             self.compare_check_b();
         }
         let Some(d) = self.security_keys.compare.as_deref_mut() else {
             return true;
         };
-        let (mut pick, mut run, mut finger, mut cancel) = (None, false, false, false);
+        let (mut pick, mut run, mut finger, mut cancel, mut again) =
+            (None, false, false, false, false);
         let closed =
             Self::modal_window(ctx, p, "passkey_compare", "Compare passkeys", 340.0, |ui| {
                 let note = |ui: &mut egui::Ui, text: &str| {
@@ -519,6 +656,10 @@ impl App {
                 key_line(ui, p, "Key A", &d.label_a);
                 let Some(b) = d.b.as_ref() else {
                     ui.add_space(4.0);
+                    if let Some(e) = &d.error {
+                        ui.colored_label(p.err, e);
+                        ui.add_space(4.0);
+                    }
                     note(ui, NO_SECOND_KEY);
                     ui.add_space(8.0);
                     cancel = theme::button(ui, p, BtnKind::Default, "Cancel").clicked();
@@ -546,11 +687,15 @@ impl App {
                 ui.add_space(6.0);
                 let mut can_run = false;
                 match &b.ready {
-                    None => note(ui, "Reading key B\u{2026}"),
-                    Some(Err(why)) => {
+                    Ready::Ask | Ready::Asked => note(ui, "Reading key B\u{2026}"),
+                    Ready::No(why) => {
                         ui.colored_label(p.warn, format!("Key B: {why}"));
+                        ui.add_space(4.0);
+                        again = theme::button(ui, p, BtnKind::Default, "Try again").clicked();
                     }
-                    Some(Ok(by_finger)) => {
+                    Ready::Yes {
+                        finger: by_finger, ..
+                    } => {
                         crate::pin_field(ui, p, "Key B's PIN", &mut d.pin);
                         can_run = !d.pin.is_empty();
                         if *by_finger {
@@ -587,6 +732,16 @@ impl App {
                     theme::DialogChoice::None => {}
                 }
             });
+        if again {
+            if let Some(b) = self
+                .security_keys
+                .compare
+                .as_mut()
+                .and_then(|d| d.b.as_mut())
+            {
+                b.ready = Ready::Ask;
+            }
+        }
         if let Some(id) = pick {
             self.compare_pick(&id);
         } else if finger || run {
@@ -747,6 +902,7 @@ mod tests {
             user_id: id.to_vec(),
             user_name: Some("me".into()),
             user_display_name: None,
+            credential_id: Vec::new(),
         }
     }
 
@@ -773,7 +929,10 @@ mod tests {
 
     fn ready(app: &mut App) {
         let d = app.security_keys.compare.as_mut().unwrap();
-        d.b.as_mut().unwrap().ready = Some(Ok(false));
+        d.b.as_mut().unwrap().ready = Ready::Yes {
+            finger: false,
+            model: Model::default(),
+        };
     }
 
     fn dialog(app: &App) -> &CompareDialog {
@@ -784,11 +943,14 @@ mod tests {
     /// under whatever row, nor a token without FIDO2.
     #[test]
     fn key_b_is_another_fido2_key() {
+        let mut u2f = fido();
+        u2f.insert(Caps::U2F_ONLY);
         let devices = vec![
             key("AAA", "Daily", fido(), Some("/a")),
             key("alias", "Daily too", fido(), Some("/a")),
             key("BBB", "Backup", fido(), Some("/b")),
             key("card", "Unreachable", fido(), None),
+            key("u2f", "Old", u2f, Some("/u")),
             key("molto", "Token", Caps::default(), Some("/m")),
         ];
         let ids: Vec<&str> = candidates(&devices, &"AAA".into())
@@ -808,6 +970,30 @@ mod tests {
         ];
         assert_eq!(key_label(&devices, &devices[1]), "YubiKey \u{b7} #222");
         assert_eq!(key_label(&devices, &devices[2]), "Backup");
+        // No serial, or a shared one: where each is plugged in.
+        let mut bare = devices;
+        bare[0].serial.clear();
+        bare[1].serial.clear();
+        assert_eq!(key_label(&bare, &bare[0]), "YubiKey \u{b7} /a");
+        assert_eq!(key_label(&bare, &bare[1]), "YubiKey \u{b7} /b");
+    }
+
+    /// One key listed as two rows is never reported as its own backup.
+    #[test]
+    fn a_key_is_never_its_own_backup() {
+        let one = CompareCred {
+            credential_id: vec![7; 16],
+            ..cred("x", b"1")
+        };
+        let read: Read = (vec![one], 0);
+        assert!(matches!(
+            Comparison::new(&read, &read),
+            Err(Failure::SameKey)
+        ));
+        let mut app = app();
+        app.apply_compare(Some(&"AAA".into()), &"BBB".into(), Err(Failure::SameKey));
+        assert_eq!(dialog(&app).error.as_deref(), Some(SAME_KEY));
+        assert!(dialog(&app).result.is_none());
     }
 
     /// What stops key B is said before a PIN is asked for.
@@ -838,7 +1024,10 @@ mod tests {
         let (x, y, z) = (cred("x", b"1"), cred("y", b"2"), cred("z", b"3"));
         let new = |a: &[&CompareCred], ua, b: &[&CompareCred], ub| {
             let own = |v: &[&CompareCred]| v.iter().map(|c| (*c).clone()).collect();
-            Comparison::new(&(own(a), ua), &(own(b), ub))
+            match Comparison::new(&(own(a), ua), &(own(b), ub)) {
+                Ok(done) => done,
+                Err(_) => panic!("two keys"),
+            }
         };
         let r = new(&[&x, &y], 0, &[&y, &z], 0);
         assert_eq!((&r.only_a[..], &r.only_b[..]), (&[x.clone()][..], &[z][..]));
@@ -880,7 +1069,7 @@ mod tests {
         assert_eq!(dialog(&app).pin, "12345678", "the same key keeps it");
         app.compare_pick(&"CCC".into());
         assert_eq!(dialog(&app).pin, "");
-        assert!(dialog(&app).b.as_ref().unwrap().ready.is_none());
+        assert_eq!(dialog(&app).b.as_ref().unwrap().ready, Ready::Ask);
     }
 
     /// The PIN is one of the typed secrets the idle lock wipes, and a lock,
@@ -932,6 +1121,7 @@ mod tests {
             let b = dialog(&app).b.as_ref().map(|b| b.id.as_str());
             assert_eq!(b, next);
             assert_eq!(dialog(&app).pin, "");
+            assert!(dialog(&app).error.as_ref().unwrap().contains("unplugged"));
         }
     }
 
