@@ -28,6 +28,7 @@ use keyroost_resolve::report::{
     config_file_text, cose_algorithm_name, fido_info_rows, header_text, key_section,
     redact_device_text, run_part, Budget, KnownSerials, PartOutcome, ReportHeader, SharedReads,
 };
+use keyroost_resolve::cred_compare::{self, compare_creds, unavailable_parts, CompareCred};
 use keyroost_resolve::{ccid_readers_if_needed, ccid_serials_for, Need};
 
 /// `println!`, `print!` and `eprintln!` for the CLI's own text: on Windows,
@@ -17784,107 +17785,6 @@ fn run_fido_pin_retries(path: Option<&std::path::Path>) -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// One resident credential as `fido credential compare` compares it: the
-/// identity the two keys are matched on (relying-party ID and user handle)
-/// plus the human labels for display. Credential IDs always differ between
-/// keys, so they are not compared and not carried.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct CompareCred {
-    rp_id: String,
-    rp_name: Option<String>,
-    user_id: Vec<u8>,
-    user_name: Option<String>,
-    user_display_name: Option<String>,
-}
-
-/// The relying party keyroost's password vault credentials live under
-/// (`keyroost_vault::RP_ID`). keyroostctl doesn't depend on keyroost-vault,
-/// so the value is repeated here rather than adding that edge for one string.
-const VAULT_RP_ID: &str = "fido2-vault.token2";
-
-/// The identity two credentials match on: the relying party plus the RP's
-/// own user handle. The handle (not the login string) is what the RP keeps
-/// stable when an account is registered on a second key.
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct CompareKey<'a> {
-    rp_id: &'a str,
-    user: CompareUser<'a>,
-}
-
-/// Who a credential belongs to within its relying party.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum CompareUser<'a> {
-    /// The RP's user handle: the WebAuthn account identity.
-    Handle(&'a [u8]),
-    /// A vault's name. Each vault credential's handle is `0x01`, 8 random
-    /// bytes, then the name, so the same vault created on two keys never
-    /// shares a handle; the name is what the two copies have in common.
-    VaultName(String),
-}
-
-impl CompareCred {
-    fn compare_key(&self) -> CompareKey<'_> {
-        let vault_name = (self.rp_id == VAULT_RP_ID)
-            .then(|| {
-                // The name the handle carries, else the user name, as
-                // keyroost's vault code reads it.
-                keyroost_ctap::get_assertion::vault_name_from_user_id(&self.user_id)
-                    .or_else(|| self.user_name.clone())
-            })
-            .flatten();
-        CompareKey {
-            rp_id: &self.rp_id,
-            user: match vault_name {
-                Some(name) => CompareUser::VaultName(name),
-                None => CompareUser::Handle(&self.user_id),
-            },
-        }
-    }
-}
-
-/// Split `a` and `b` into (only on A, only on B, on both), each sorted by
-/// relying-party ID then user name. A side holding the same identity twice
-/// counts it once; for an identity on both keys the A side is shown.
-fn compare_creds<'a>(
-    a: &'a [CompareCred],
-    b: &'a [CompareCred],
-) -> (
-    Vec<&'a CompareCred>,
-    Vec<&'a CompareCred>,
-    Vec<&'a CompareCred>,
-) {
-    use std::collections::{HashMap, HashSet};
-    fn first_by_key<'c>(creds: &'c [CompareCred]) -> HashMap<CompareKey<'c>, &'c CompareCred> {
-        let mut map = HashMap::new();
-        for c in creds {
-            map.entry(c.compare_key()).or_insert(c);
-        }
-        map
-    }
-    fn sort_group(group: &mut Vec<&CompareCred>) {
-        group.sort_by(|x, y| {
-            x.rp_id.cmp(&y.rp_id).then_with(|| {
-                x.user_name
-                    .as_deref()
-                    .unwrap_or_default()
-                    .cmp(y.user_name.as_deref().unwrap_or_default())
-                    .then_with(|| x.user_id.cmp(&y.user_id))
-            })
-        });
-    }
-    let a_map = first_by_key(a);
-    let b_map = first_by_key(b);
-    let a_keys: HashSet<CompareKey<'_>> = a_map.keys().cloned().collect();
-    let b_keys: HashSet<CompareKey<'_>> = b_map.keys().cloned().collect();
-    let mut only_a: Vec<&CompareCred> = a_keys.difference(&b_keys).map(|k| a_map[k]).collect();
-    let mut only_b: Vec<&CompareCred> = b_keys.difference(&a_keys).map(|k| b_map[k]).collect();
-    let mut on_both: Vec<&CompareCred> = a_keys.intersection(&b_keys).map(|k| a_map[k]).collect();
-    sort_group(&mut only_a);
-    sort_group(&mut only_b);
-    sort_group(&mut on_both);
-    (only_a, only_b, on_both)
-}
-
 /// One `compare` line: the RP (sanitized — attacker-controlled, like in
 /// `list`) plus the user handle and names (debug-formatted, like in
 /// `list`). The handle always prints: two credentials can share RP, name
@@ -17925,49 +17825,8 @@ fn read_compare_side(
     let finger = format!("Touch the fingerprint sensor on {label}\u{2026}");
     let said = std::sync::atomic::AtomicBool::new(false);
     with_credential_manager_at(hid_path, unlock, &finger, &said, |mgr| {
-        let mut out = Vec::new();
-        let mut unavailable = 0;
-        for rp in mgr.list_relying_parties()? {
-            let creds = match rp.rp_id_hash {
-                Some(hash) => mgr.list_credentials(&hash)?,
-                None => {
-                    unavailable += 1;
-                    Vec::new()
-                }
-            };
-            for c in creds {
-                out.push(CompareCred {
-                    rp_id: rp.id.clone(),
-                    rp_name: rp.name.clone().filter(|n| !n.is_empty()),
-                    user_id: c.user.id.clone(),
-                    user_name: c.user.name.clone(),
-                    user_display_name: c.user.display_name.clone(),
-                });
-            }
-        }
-        Ok((out, unavailable))
+        Ok(cred_compare::read_credentials(mgr)?)
     })
-}
-
-/// One side of the unreadable-RP note: `None` when the side read clean, else
-/// `"1 relying party on key A"` / `"2 relying parties on key B"`.
-fn fmt_unavailable_side(count: usize, side: &str) -> Option<String> {
-    if count == 0 {
-        return None;
-    }
-    Some(format!(
-        "{count} relying {} on key {side}",
-        if count == 1 { "party" } else { "parties" },
-    ))
-}
-
-/// The unreadable-RP pieces for both sides, in A-then-B order. Empty when
-/// both keys read clean.
-fn unavailable_parts(a: usize, b: usize) -> Vec<String> {
-    [fmt_unavailable_side(a, "A"), fmt_unavailable_side(b, "B")]
-        .into_iter()
-        .flatten()
-        .collect()
 }
 
 /// The `fido credential compare` refusals issued before any device I/O: the
@@ -22766,113 +22625,6 @@ mod cli_tests {
     }
 
     #[test]
-    fn credential_compare_matches_on_rp_id_and_user_handle() {
-        // Same account, re-registered (and renamed) on the second key: the
-        // login string differs, but the RP's user handle is stable, so the
-        // credential counts as on both keys.
-        let a = vec![
-            compare_cred("github.com", b"uid-1", Some("alice@example.com")),
-            compare_cred("github.com", b"uid-2", Some("bob")),
-        ];
-        let b = vec![
-            compare_cred("github.com", b"uid-1", Some("alice-renamed@example.com")),
-            compare_cred("gitlab.com", b"uid-2", Some("bob")),
-        ];
-        let (only_a, only_b, on_both) = compare_creds(&a, &b);
-        assert_eq!(only_a, vec![&a[1]]);
-        assert_eq!(only_b, vec![&b[1]]);
-        // The A side is shown for a shared identity.
-        assert_eq!(on_both, vec![&a[0]]);
-    }
-
-    /// A vault credential's user handle: `0x01`, 8 random bytes, the name.
-    fn vault_handle(random: u8, name: &str) -> Vec<u8> {
-        let mut h = vec![0x01];
-        h.extend_from_slice(&[random; 8]);
-        h.extend_from_slice(name.as_bytes());
-        h
-    }
-
-    #[test]
-    fn credential_compare_matches_vaults_by_name() {
-        // The same vault on both keys: different random handle bytes, same
-        // name, so it is on both.
-        let a = vec![compare_cred(
-            VAULT_RP_ID,
-            &vault_handle(0x11, "Mail"),
-            Some("Mail"),
-        )];
-        let b = vec![compare_cred(
-            VAULT_RP_ID,
-            &vault_handle(0x22, "Mail"),
-            Some("Mail"),
-        )];
-        let (only_a, only_b, on_both) = compare_creds(&a, &b);
-        assert!(only_a.is_empty() && only_b.is_empty());
-        assert_eq!(on_both, vec![&a[0]]);
-        // Different names are different vaults: one only on each side.
-        let b = vec![compare_cred(
-            VAULT_RP_ID,
-            &vault_handle(0x22, "Bank"),
-            Some("Bank"),
-        )];
-        let (only_a, only_b, on_both) = compare_creds(&a, &b);
-        assert_eq!(only_a, vec![&a[0]]);
-        assert_eq!(only_b, vec![&b[0]]);
-        assert!(on_both.is_empty());
-        // Any other relying party still matches on the handle alone.
-        let a = vec![compare_cred(
-            "example.com",
-            &vault_handle(0x11, "x"),
-            Some("x"),
-        )];
-        let b = vec![compare_cred(
-            "example.com",
-            &vault_handle(0x22, "x"),
-            Some("x"),
-        )];
-        let (only_a, only_b, on_both) = compare_creds(&a, &b);
-        assert_eq!((only_a.len(), only_b.len(), on_both.len()), (1, 1, 0));
-    }
-
-    #[test]
-    fn credential_compare_groups_are_sorted_for_scanning() {
-        let a = vec![
-            compare_cred("z.example", b"u2", Some("x")),
-            compare_cred("a.example", b"u2", Some("x")),
-            compare_cred("a.example", b"u1", Some("x")),
-        ];
-        let (only_a, only_b, on_both) = compare_creds(&a, &[]);
-        assert!(only_b.is_empty() && on_both.is_empty());
-        assert_eq!(
-            only_a
-                .iter()
-                .map(|c| (c.rp_id.as_str(), c.user_id.as_slice()))
-                .collect::<Vec<_>>(),
-            vec![
-                ("a.example", b"u1".as_slice()),
-                ("a.example", b"u2".as_slice()),
-                ("z.example", b"u2".as_slice()),
-            ]
-        );
-    }
-
-    #[test]
-    fn credential_compare_empty_sides_count_once() {
-        // A duplicated identity on one side (re-registration leftovers)
-        // counts as one entry, not two.
-        let a = vec![
-            compare_cred("x.example", b"u", Some("n")),
-            compare_cred("x.example", b"u", Some("n")),
-        ];
-        let (only_a, only_b, on_both) = compare_creds(&a, &a);
-        assert!(only_a.is_empty() && only_b.is_empty());
-        assert_eq!(on_both.len(), 1);
-        let (only_a, only_b, on_both) = compare_creds(&[], &[]);
-        assert!(only_a.is_empty() && only_b.is_empty() && on_both.is_empty());
-    }
-
-    #[test]
     fn credential_compare_shows_handle_and_names_like_list() {
         // Same fields as `credential list`: the handle always prints, then
         // name and display name when present.
@@ -23080,26 +22832,6 @@ mod cli_tests {
         // Differing PINs are kept separate.
         let (a, b, _) = compare_pins(None, None, None, FakeIo::terminal().typing(&["12", "34"]));
         assert_eq!((a.as_str(), b.as_str()), ("12", "34"));
-    }
-
-    #[test]
-    fn credential_compare_unavailable_parts_name_each_side_once() {
-        assert!(unavailable_parts(0, 0).is_empty());
-        assert_eq!(
-            unavailable_parts(1, 0),
-            vec!["1 relying party on key A".to_string()]
-        );
-        assert_eq!(
-            unavailable_parts(0, 2),
-            vec!["2 relying parties on key B".to_string()]
-        );
-        assert_eq!(
-            unavailable_parts(1, 2),
-            vec![
-                "1 relying party on key A".to_string(),
-                "2 relying parties on key B".to_string(),
-            ]
-        );
     }
 
     #[test]
