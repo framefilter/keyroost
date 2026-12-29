@@ -24,11 +24,11 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use keyroost_keyring::Keyring;
+use keyroost_resolve::cred_compare::{self, compare_creds, unavailable_parts, CompareCred};
 use keyroost_resolve::report::{
     config_file_text, cose_algorithm_name, fido_info_rows, header_text, key_section,
     redact_device_text, run_part, Budget, KnownSerials, PartOutcome, ReportHeader, SharedReads,
 };
-use keyroost_resolve::cred_compare::{self, compare_creds, unavailable_parts, CompareCred};
 use keyroost_resolve::{ccid_readers_if_needed, ccid_serials_for, Need};
 
 /// `println!`, `print!` and `eprintln!` for the CLI's own text: on Windows,

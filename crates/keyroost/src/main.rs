@@ -7,6 +7,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod compare_pane;
 mod ftotp_pane;
 mod hid_watch;
 mod import_flow;
@@ -977,6 +978,8 @@ struct SecurityKeysState {
     /// The passkey whose Remove waits for its confirmation, bound to the
     /// key it was asked on (KEY-008).
     passkey_confirm_delete: Option<PasskeyDelete>,
+    /// "Compare with another key…", while its dialog is open.
+    compare: Option<Box<compare_pane::CompareDialog>>,
     /// Inline rename editor: (template_id, new-name buffer).
     fp_rename: Option<(Vec<u8>, String)>,
     /// Pending advanced-config action awaiting typed confirmation + PIN.
@@ -1673,6 +1676,9 @@ impl TypedSecrets for SecurityKeysState {
         let mut out = vec![&mut *self.pin_input];
         out.extend(self.change_pin.secrets_mut());
         if let Some(d) = self.advanced.as_mut() {
+            out.extend(d.secrets_mut());
+        }
+        if let Some(d) = self.compare.as_mut() {
             out.extend(d.secrets_mut());
         }
         out
@@ -6948,6 +6954,16 @@ fn passkey_label(rp_id: &str, user: &keyroost_ctap::cred_mgmt::CredentialUser) -
     }
 }
 
+/// A passkey's user ID as shown: text if printable ASCII, else hex (often a
+/// random blob).
+fn user_id_text(id: &[u8]) -> String {
+    if id.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
+        String::from_utf8_lossy(id).into_owned()
+    } else {
+        hex_full(id)
+    }
+}
+
 /// The passkeys the list draws for `needle`: a site whose RP ID or name
 /// matches keeps all its passkeys; otherwise only those whose user name or
 /// display name matches; sites left with none are dropped. Order kept.
@@ -8967,8 +8983,10 @@ impl App {
     fn lock_session(&mut self) {
         self.security_keys.session = None;
         self.security_keys.session_device = None;
-        // A passkey's delete question is about the list that just went.
+        // A passkey's delete question is about the list that just went, and
+        // so is a comparison.
         self.security_keys.passkey_confirm_delete = None;
+        self.security_keys.compare = None;
         wipe(&mut self.security_keys.pin_input);
     }
 
@@ -10291,16 +10309,7 @@ impl App {
     /// PC/SC reader name (NFC or contact). Prefers HID when both are present (a
     /// USB key that also exposes a CCID interface).
     fn selected_fido_target(&self) -> Option<FidoTarget> {
-        let d = self.selected_device()?;
-        if let Some(p) = d.hid_path.clone() {
-            return Some(FidoTarget::Hid(p));
-        }
-        if d.caps.has(Caps::FIDO2) {
-            if let Some(r) = d.reader.clone() {
-                return Some(FidoTarget::Pcsc(r));
-            }
-        }
-        None
+        compare_pane::fido_target_of(self.selected_device()?)
     }
 
     /// The selected key's USB-HID path, if any. Used only by the armed-reset
@@ -14730,6 +14739,7 @@ impl App {
         self.security_keys.fp_new_name.clear();
         self.security_keys.fp_confirm_delete = None;
         self.security_keys.passkey_confirm_delete = None;
+        self.security_keys.compare = None;
         self.security_keys.fp_rename = None;
         if let Some(p) = self.security_keys.fp_progress.take() {
             if let Ok(g) = p.lock() {
@@ -20484,6 +20494,7 @@ impl eframe::App for App {
             self.delete_credential(id);
         }
         ui::dialog_keys::set_job_running(ctx, self.busy());
+        self.render_compare_dialog(ctx, &p);
         self.render_oath_delete_confirm(ctx);
         self.render_oath_reset_confirm(ctx);
         self.render_factory_reset_confirm(ctx, &p);
@@ -24352,6 +24363,7 @@ impl App {
             // The largeBlob key is key material: carry it zeroizing from the
             // moment it leaves the credential listing.
             let mut save_cert: Option<(String, zeroize::Zeroizing<[u8; 32]>)> = None;
+            let mut compare = false;
             theme::card_frame(p).show(ui, |ui| {
                 self.adaptive_row(
                     ui,
@@ -24364,7 +24376,7 @@ impl App {
                         ui.add_space(6.0);
                         app.help_dot(ui, p, "passkeys");
                     },
-                    |_, _| {},
+                    |app, ui| compare |= app.compare_button(ui, p),
                 );
                 ui.add_space(8.0);
                 let session_info = self.security_keys.session.as_ref().map(|s| {
@@ -24528,21 +24540,7 @@ impl App {
                                                     ),
                                                     false,
                                                 );
-                                                // User ID: text if printable ASCII,
-                                                // else hex (often a random blob).
-                                                let uid = if c.user.id.is_empty() {
-                                                    String::new()
-                                                } else if c
-                                                    .user
-                                                    .id
-                                                    .iter()
-                                                    .all(|b| b.is_ascii_graphic() || *b == b' ')
-                                                {
-                                                    String::from_utf8_lossy(&c.user.id).into_owned()
-                                                } else {
-                                                    hex_full(&c.user.id)
-                                                };
-                                                row(ui, "User ID", uid, true);
+                                                row(ui, "User ID", user_id_text(&c.user.id), true);
                                                 row(
                                                     ui,
                                                     "Credential ID",
@@ -24574,6 +24572,9 @@ impl App {
                     });
                 }
             });
+            if compare {
+                self.open_compare();
+            }
             if let Some((credential_id, label, vault)) = ask_delete {
                 self.ask_delete_passkey(credential_id, label, vault);
             }

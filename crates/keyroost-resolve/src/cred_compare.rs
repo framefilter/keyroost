@@ -6,6 +6,8 @@ use keyroost_ctap::cred_mgmt::CredentialManager;
 use keyroost_ctap::transport::CtapTransport;
 use keyroost_ctap::CtapError;
 
+use crate::Device;
+
 /// One resident credential as `fido credential compare` compares it: the
 /// identity the two keys are matched on (relying-party ID and user handle)
 /// plus the human labels for display. Credential IDs always differ between
@@ -62,6 +64,12 @@ impl CompareCred {
             },
         }
     }
+}
+
+/// Two rows naming the same physical key: the same resolver id, or the same
+/// USB HID path. A key is never compared with itself.
+pub fn same_physical(a: &Device, b: &Device) -> bool {
+    a.id == b.id || (a.hid_path.is_some() && a.hid_path == b.hid_path)
 }
 
 /// Split `a` and `b` into (only on A, only on B, on both), each sorted by
