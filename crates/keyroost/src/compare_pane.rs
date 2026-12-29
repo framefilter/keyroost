@@ -396,6 +396,26 @@ impl App {
         });
     }
 
+    /// Name both keys as they are told apart now: another key with the same
+    /// title may have been plugged in since.
+    fn compare_relabel(&mut self) {
+        let Some(d) = self.security_keys.compare.as_mut() else {
+            return;
+        };
+        let label = |id: &DeviceId| {
+            let key = self.devices.iter().find(|k| &k.id == id)?;
+            Some(key_label(&self.devices, key))
+        };
+        if let Some(now) = label(&d.a) {
+            d.label_a = now;
+        }
+        if let Some(b) = d.b.as_mut() {
+            if let Some(now) = label(&b.id) {
+                b.label = now;
+            }
+        }
+    }
+
     /// Ask key B's own info, which needs no PIN and no touch. Once per pick,
     /// or per Try again.
     fn compare_check_b(&mut self) {
@@ -622,7 +642,7 @@ impl App {
                 .compare
                 .as_ref()
                 .and_then(|d| d.b.as_ref())
-                .map(|b| format!("{} was unplugged.", b.label));
+                .map(|b| format!("{} is no longer in the list of keys.", b.label));
             if let Some((first, _)) = keys.first() {
                 self.compare_pick(first);
             } else if let Some(d) = self.security_keys.compare.as_mut() {
@@ -633,6 +653,7 @@ impl App {
                 d.error = Some(gone);
             }
         }
+        self.compare_relabel();
         let unread = |d: &CompareDialog| d.b.as_ref().is_some_and(|b| b.ready == Ready::Ask);
         if self.security_keys.compare.as_deref().is_some_and(unread) {
             self.compare_check_b();
@@ -687,7 +708,14 @@ impl App {
                 ui.add_space(6.0);
                 let mut can_run = false;
                 match &b.ready {
-                    Ready::Ask | Ready::Asked => note(ui, "Reading key B\u{2026}"),
+                    Ready::Ask | Ready::Asked => {
+                        note(ui, "Reading key B\u{2026}");
+                        // The read ended without an answer.
+                        if b.ready == Ready::Asked && !busy {
+                            ui.add_space(4.0);
+                            again = theme::button(ui, p, BtnKind::Default, "Try again").clicked();
+                        }
+                    }
                     Ready::No(why) => {
                         ui.colored_label(p.warn, format!("Key B: {why}"));
                         ui.add_space(4.0);
@@ -1121,8 +1149,27 @@ mod tests {
             let b = dialog(&app).b.as_ref().map(|b| b.id.as_str());
             assert_eq!(b, next);
             assert_eq!(dialog(&app).pin, "");
-            assert!(dialog(&app).error.as_ref().unwrap().contains("unplugged"));
+            assert!(dialog(&app)
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("no longer in the list"));
         }
+    }
+
+    /// A key with the same title plugged in while the dialog is open.
+    #[test]
+    fn the_keys_stay_told_apart_while_it_is_open() {
+        let p = palette();
+        let mut app = app();
+        assert_eq!(dialog(&app).label_a, "Daily");
+        app.devices.push(key("DDD", "Daily", fido(), Some("/d")));
+        Keyboard::new().frame(vec![], |ui| {
+            let ctx = ui.ctx().clone();
+            app.render_compare_dialog(&ctx, &p);
+        });
+        assert_eq!(dialog(&app).label_a, "Daily \u{b7} #AAA");
+        assert_eq!(dialog(&app).b.as_ref().unwrap().label, "Backup");
     }
 
     /// The dialog opens in the PIN box. Enter on a blank one sends nothing.
