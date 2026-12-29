@@ -1423,7 +1423,7 @@ impl App {
         };
         let mut submit = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             // Span the pane like the entry list below it.
             ui.set_min_width(ui.available_width());
             let title = match kind {
@@ -1517,6 +1517,7 @@ impl App {
                 }
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         if cancel {
             self.otp.pin_dialog = None;
         } else if submit {
@@ -2574,7 +2575,7 @@ impl App {
         const PHRASE: &str = "change interface";
         let mut apply = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             let title = if enable {
                 "Enable HID-HOTP (keyboard interface)?"
@@ -2626,6 +2627,7 @@ impl App {
                 }
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         ui.add_space(10.0);
         if apply {
             self.otp.kbd_confirm = None;

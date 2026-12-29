@@ -1882,6 +1882,10 @@ struct OathAddDialog {
     result: Option<Result<(), String>>,
 }
 
+/// Under the New credential form when the typed name is already listed.
+const OATH_NAME_TAKEN: &str =
+    "This key already has an account with this name. Adding it again replaces its secret.";
+
 impl OathAddDialog {
     /// A freshly-opened dialog: empty fields, TOTP default, no in-flight op.
     /// (No `..Default::default()` — the `Drop` impl forbids struct-update.)
@@ -2713,9 +2717,26 @@ fn openpgp_cred_mismatch(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> Option<&'
     (!repeat.is_empty() && new != repeat).then_some(sentence)
 }
 
-/// A PIN-change or unblock dialog's action can go ahead: its new PIN typed
-/// twice the same. Every other dialog has no such rule here.
+/// The PIN or code the card checks for this dialog is typed. A blank one
+/// would be sent, and the card counts it as a wrong try.
+fn openpgp_auth_typed(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
+    match kind {
+        OpenPgpCredKind::ChangeUserPin => !pgp.user_pin_old.is_empty(),
+        OpenPgpCredKind::UnblockUserPin if pgp.unblock_with == UnblockWith::ResetCode => {
+            !pgp.reset_code.is_empty()
+        }
+        _ => !kind.needs_admin_pin() || pgp.use_default_admin || !pgp.admin_pin.is_empty(),
+    }
+}
+
+/// A dialog's action can go ahead: what the card checks is typed
+/// ([`openpgp_auth_typed`]), and a new PIN is typed twice the same.
 fn openpgp_cred_submit_ok(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
+    openpgp_auth_typed(pgp, kind) && openpgp_new_pins_ok(pgp, kind)
+}
+
+/// The new PIN of a PIN-change or unblock dialog is typed twice the same.
+fn openpgp_new_pins_ok(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
     openpgp_new_pin_pair(pgp, kind)
         .is_none_or(|(new, repeat, _)| !repeat.is_empty() && new == repeat)
 }
@@ -5105,14 +5126,17 @@ impl PivCredKind {
     }
 
     /// Whether this flow erases or replaces something on the key, given
-    /// what the slot holds: only a click does that, never Enter. Setting
-    /// the retry limits puts the PIN and PUK back to their factory values.
+    /// what the slot may hold (a slot keyroost can't vouch for as empty
+    /// counts as holding something): only a click does that, never Enter.
+    /// Setting the retry limits puts the PIN and PUK back to their factory
+    /// values; the management key can be deleted, or lost to a typo.
     fn replaces(self, slot_has_key: bool, slot_has_cert: bool) -> bool {
         match self {
             PivCredKind::DeleteCert
             | PivCredKind::DeleteKey
             | PivCredKind::MoveKey
             | PivCredKind::SetRetries
+            | PivCredKind::ChangeMgmtKey
             | PivCredKind::NewChuid => true,
             PivCredKind::GenerateKey | PivCredKind::ImportKey => slot_has_key || slot_has_cert,
             PivCredKind::ImportCert | PivCredKind::SelfSign => slot_has_cert,
@@ -5120,7 +5144,6 @@ impl PivCredKind {
             | PivCredKind::ChangePuk
             | PivCredKind::UnblockPin
             | PivCredKind::RequestCsr
-            | PivCredKind::ChangeMgmtKey
             | PivCredKind::SelfTest => false,
         }
     }
@@ -6633,9 +6656,12 @@ struct App {
     /// cleared by "Reattach"; the window's own close button clears this *and*
     /// `log_open` (collapsing the log). Only meaningful while `log_open` is true.
     log_detached: bool,
-    /// What had the keyboard at the end of the last frame: egui takes it
-    /// away on Esc before anything is drawn.
+    /// The text box that had the keyboard at the end of the last frame: egui
+    /// takes it away on Esc before anything is drawn.
     last_focus: Option<egui::Id>,
+    /// A dropdown, menu or calendar was open at the end of the last frame:
+    /// it closes itself on Esc while its form is drawn.
+    popup_was_open: bool,
     /// Open help topic id, or `None` when the popover is closed.
     help_open: Option<&'static str>,
     /// Anchor point (the clicked "?" button's left-bottom) for the popover.
@@ -11070,6 +11096,13 @@ impl App {
         let mut want_submit = false;
         let mut want_close = false;
 
+        let taken = {
+            let name = self.oath.add.name.trim();
+            self.oath.creds.iter().any(|c| c.name == name)
+        };
+        // Enter adds only when the name is known to be free.
+        let replaces = taken || !self.oath.loaded;
+
         let closed = Self::modal_window(ctx, p, "oath_add", "New credential", 300.0, |ui| {
             match &result {
                 Some(Ok(())) => {
@@ -11144,6 +11177,10 @@ impl App {
                         p,
                         "The secret is sent to the key, not written to disk by keyroost.",
                     );
+                    if taken && !busy {
+                        ui.add_space(6.0);
+                        ui.colored_label(p.warn, OATH_NAME_TAKEN);
+                    }
 
                     if let Some(Err(e)) = &result {
                         ui.add_space(6.0);
@@ -11160,13 +11197,14 @@ impl App {
                                     .color(p.txt2),
                             );
                         } else {
-                            if theme::submit_button(
-                                ui,
-                                p,
-                                BtnKind::Primary,
-                                "Add",
-                                waiting.as_deref(),
-                            ) {
+                            let (label, waiting) =
+                                (if taken { "Replace" } else { "Add" }, waiting.as_deref());
+                            let pressed = if replaces {
+                                theme::key_button(ui, p, BtnKind::Primary, label, waiting).clicked()
+                            } else {
+                                theme::submit_button(ui, p, BtnKind::Primary, label, waiting)
+                            };
+                            if pressed {
                                 want_submit = true;
                             }
                             ui.add_space(8.0);
@@ -13742,8 +13780,13 @@ impl App {
         if openpgp_cred_submit_ok(&self.openpgp, kind) {
             return false;
         }
-        let sentence =
-            openpgp_cred_mismatch(&self.openpgp, kind).unwrap_or("Type the new PIN a second time.");
+        let sentence = openpgp_cred_mismatch(&self.openpgp, kind).unwrap_or(
+            if openpgp_auth_typed(&self.openpgp, kind) {
+                "Type the new PIN a second time."
+            } else {
+                "Type every PIN first."
+            },
+        );
         if let Some(m) = self.openpgp.cred_modal.as_mut() {
             m.busy = false;
             m.result = Some(Err(sentence.to_string()));
@@ -16264,6 +16307,17 @@ impl App {
                 .status
                 .as_ref()
                 .is_some_and(|st| st.slots.iter().any(|s| s.slot == slot && s.cert_present))
+    }
+
+    /// Whether `slot` was read, so that [`Self::piv_has_cert`]'s no is one.
+    fn piv_cert_known(&self, slot: keyroost_piv::Slot) -> bool {
+        if matches!(slot, keyroost_piv::Slot::Retired(_)) {
+            return piv_retired_detail(self.piv.retired_detail.as_deref(), slot).is_some();
+        }
+        self.piv
+            .status
+            .as_ref()
+            .is_some_and(|st| st.slots.iter().any(|s| s.slot == slot))
     }
 
     /// The card's key answer for `slot`: the last status read for a standard
@@ -20529,7 +20583,10 @@ impl eframe::App for App {
             ctx.request_repaint_after(std::time::Duration::from_secs(1));
         }
         self.launch_file_dialogs(frame);
-        self.last_focus = ctx.memory(|m| m.focused());
+        self.last_focus = ctx
+            .memory(|m| m.focused())
+            .filter(|&id| egui::TextEdit::load_state(ctx, id).is_some());
+        self.popup_was_open = egui::Popup::is_any_open(ctx) || ui::date::calendar_showing(ctx);
     }
 }
 
@@ -25988,6 +26045,7 @@ impl App {
         !elsewhere
             && self.help_open.is_none()
             && !self.sidebar_overlay
+            && !self.popup_was_open
             && !Self::modal_showing(ctx)
             && !ui::date::calendar_showing(ctx)
             && !egui::Popup::is_any_open(ctx)
@@ -27085,6 +27143,10 @@ impl App {
         // and (set by its fields below) whether the file is open and this key
         // can take it, which enables Import.
         let selected_has_cert = self.piv_selected_test_target().1;
+        // What Enter must not replace: anything the slot isn't known to lack.
+        let may_hold_key = selected_occupancy != PivOccupancy::Empty;
+        let may_hold_cert =
+            selected_has_cert || !self.piv_cert_known(self.piv.selected_slot.to_slot());
         let cert_note = {
             let (fp, ver, fw_ver) = self.piv.status.as_ref().map_or(
                 (
@@ -27912,7 +27974,7 @@ impl App {
                                 // Enter never replaces or erases anything,
                                 // nor sends new PINs that differ.
                                 let click_only = mismatch.is_some()
-                                    || kind.replaces(selected_occupied, selected_has_cert);
+                                    || kind.replaces(may_hold_key, may_hold_cert);
                                 let waiting = waiting.as_deref();
                                 let pressed = if click_only {
                                     theme::key_button(ui, p, BtnKind::Primary, submit, waiting)
@@ -28569,13 +28631,17 @@ impl App {
                 } else {
                     if !ready {
                         theme::button_disabled(ui, p, kind.submit_label());
-                    } else if theme::submit_button(
+                    } else if theme::key_button(
                         ui,
                         p,
                         BtnKind::Primary,
                         kind.submit_label(),
                         waiting.as_deref(),
-                    ) {
+                    )
+                    // Not on Enter: it re-stores every PIN on the card, and
+                    // a reset code stops working.
+                    .clicked()
+                    {
                         want_submit = true;
                     }
                     ui.add_space(8.0);
@@ -29185,6 +29251,16 @@ impl App {
                                 self.openpgp_modal_admin_field(ui, p, kind);
                                 card_note(ui, p, "Each ticked key REPLACES the key in its slot.");
                             }
+                        }
+
+                        // The step that uses the card sends no blank PIN.
+                        if second {
+                            can_submit &= if kind == OpenPgpCredKind::ChangeExpiry {
+                                let f = &self.openpgp.expiry;
+                                f.with_backup || !f.user_pin.is_empty()
+                            } else {
+                                openpgp_auth_typed(&self.openpgp, kind)
+                            };
                         }
 
                         if let Some(Err(e)) = &result {
@@ -41462,6 +41538,10 @@ mod tests {
         ] {
             let mut pgp = OpenPgpState::default();
             pgp.unblock_with = with;
+            // What the card checks is typed; the new PIN is what's tested.
+            pgp.user_pin_old = "123456".into();
+            pgp.admin_pin = "12345678".into();
+            pgp.reset_code = "87654321".into();
             let set = |pgp: &mut OpenPgpState, new: &str, repeat: &str| match kind {
                 ChangeUserPin => {
                     pgp.user_pin_new = new.into();
@@ -41505,7 +41585,8 @@ mod tests {
             );
         }
         // Dialogs without a new PIN have no such rule.
-        let pgp = OpenPgpState::default();
+        let mut pgp = OpenPgpState::default();
+        pgp.admin_pin = "12345678".into();
         for k in [SetName, SetUrl, GenerateKey, ImportKeyFile, Reset] {
             assert!(openpgp_cred_submit_ok(&pgp, k));
             assert!(openpgp_cred_mismatch(&pgp, k).is_none());
@@ -45700,11 +45781,127 @@ mod key_usage_tests {
         assert_eq!(app.piv.pin_new, "654321", "Enter moved to the next box");
     }
 
+    /// Enter doesn't generate over a slot keyroost can't vouch for as empty
+    /// (nothing read yet here): the press leaves the dialog as it was.
+    #[test]
+    fn enter_never_generates_into_a_slot_not_known_empty() {
+        let mut app = App::default();
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        app.piv.cred_modal = Some(PivCredModal::new(PivCredKind::GenerateKey));
+        app.piv.mgmt_key_input = "01".repeat(24);
+        let mut kb = crate::tests::Keyboard::new();
+        let enter = crate::tests::key_event(egui::Key::Enter, egui::Modifiers::NONE);
+        for events in [vec![], vec![], vec![], vec![enter], vec![]] {
+            kb.frame(events, |ui| {
+                let ctx = ui.ctx().clone();
+                app.render_piv_cred_modal(&ctx, &p);
+            });
+        }
+        let modal = app.piv.cred_modal.as_ref().expect("still open");
+        assert!(!modal.busy && modal.result.is_none() && app.piv.error.is_none());
+        assert!(
+            kb.ctx.memory(|m| m.focused()).is_some(),
+            "the box keeps the keyboard"
+        );
+    }
+
+    /// No OpenPGP dialog sends a blank PIN or code to the card.
+    #[test]
+    fn openpgp_dialogs_need_the_pin_the_card_checks() {
+        use OpenPgpCredKind::*;
+        let mut pgp = OpenPgpState::default();
+        for new in [
+            &mut pgp.user_pin_new,
+            &mut pgp.user_pin_repeat,
+            &mut pgp.admin_pin_new,
+            &mut pgp.admin_pin_repeat,
+            &mut pgp.unblock_new,
+            &mut pgp.unblock_repeat,
+        ] {
+            *new = "12345678".into();
+        }
+        for kind in [
+            ChangeUserPin,
+            ChangeAdminPin,
+            UnblockUserPin,
+            SetName,
+            SetUrl,
+        ] {
+            assert!(!openpgp_cred_submit_ok(&pgp, kind), "{}", kind.title());
+        }
+        pgp.user_pin_old = "123456".into();
+        pgp.admin_pin = "12345678".into();
+        for kind in [
+            ChangeUserPin,
+            ChangeAdminPin,
+            UnblockUserPin,
+            SetName,
+            SetUrl,
+        ] {
+            assert!(openpgp_cred_submit_ok(&pgp, kind), "{}", kind.title());
+        }
+        pgp.unblock_with = UnblockWith::ResetCode;
+        assert!(!openpgp_cred_submit_ok(&pgp, UnblockUserPin));
+        assert!(openpgp_cred_submit_ok(&pgp, Reset), "takes no PIN");
+    }
+
+    /// Enter adds an account under a free name only; a name already on the
+    /// key says so and needs a click.
+    #[test]
+    fn enter_never_replaces_an_oath_account() {
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        for (name, sends) in [("Demo:me", false), ("Demo:new", true)] {
+            let mut app = App::default();
+            app.oath.loaded = true;
+            app.oath.creds = vec![OathRow {
+                name: "Demo:me".into(),
+                code: None,
+                hotp: false,
+                period: 30,
+                touch: false,
+                window: None,
+            }];
+            app.oath.add = OathAddDialog::opened();
+            app.oath.add.name = name.into();
+            let mut kb = crate::tests::Keyboard::new();
+            let enter = || {
+                vec![crate::tests::key_event(
+                    egui::Key::Enter,
+                    egui::Modifiers::NONE,
+                )]
+            };
+            let release = || {
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }]
+            };
+            for events in [vec![], vec![], vec![], enter(), release(), enter()] {
+                kb.frame(events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.render_oath_add_modal(&ctx, &p);
+                });
+            }
+            // No key is selected, so a sent form comes back refused.
+            assert_eq!(app.oath.add.result.is_some(), sends, "{name}");
+        }
+    }
+
     /// What a slot already holds is replaced only by a click.
     #[test]
     fn piv_flows_that_replace_something_are_known() {
         use PivCredKind::*;
-        for kind in [DeleteCert, DeleteKey, MoveKey, SetRetries, NewChuid] {
+        for kind in [
+            DeleteCert,
+            DeleteKey,
+            MoveKey,
+            SetRetries,
+            ChangeMgmtKey,
+            NewChuid,
+        ] {
             assert!(kind.replaces(false, false), "{kind:?}");
         }
         for kind in [GenerateKey, ImportKey] {
@@ -45754,6 +45951,10 @@ mod key_usage_tests {
         frame(&mut app, esc(), false);
         assert!(app.otp.add.open, "from the list filter");
         app.last_focus = None;
+        app.popup_was_open = true;
+        frame(&mut app, esc(), false);
+        assert!(app.otp.add.open, "from an open dropdown");
+        app.popup_was_open = false;
         frame(&mut app, esc(), false);
         assert!(!app.otp.add.open, "meant for the form");
     }
