@@ -519,6 +519,28 @@ pub fn key_button(
     }
 }
 
+/// A dialog's action, ready to run: a [`key_button`] that Enter in the
+/// dialog's last text box presses too, except a Danger one. Returns whether
+/// it was pressed. Use [`key_button`] for an action that replaces something.
+pub fn submit_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    kind: BtnKind,
+    label: &str,
+    waiting: Option<&str>,
+) -> bool {
+    key_button(ui, p, kind, label, waiting).clicked()
+        || (waiting.is_none()
+            && !matches!(kind, BtnKind::Danger)
+            && super::dialog_keys::enter_submits(ui.ctx()))
+}
+
+/// The Done button of a dialog whose work is finished; Enter presses it.
+pub fn done_button(ui: &mut egui::Ui, p: &Palette) -> bool {
+    button(ui, p, BtnKind::Primary, "Done").clicked()
+        || super::dialog_keys::enter_dismisses(ui.ctx())
+}
+
 /// The hover of a key button waiting for `job` to finish.
 pub fn waiting_hover(job: &str) -> String {
     format!("Waiting for: {job}")
@@ -842,7 +864,8 @@ pub enum DialogChoice {
 /// the PIV dialog uses. The action is a
 /// [`key_button`] when `enabled` (disabled with the "Waiting for" hover while
 /// `waiting` names a running job), else a [`button_disabled`]. Cancel stays
-/// enabled while a job waits.
+/// enabled while a job waits. Enter in the last text box presses the action
+/// too, unless it is a Danger one ([`submit_button`]).
 pub fn dialog_buttons(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -856,7 +879,7 @@ pub fn dialog_buttons(
         // While a job runs the action is disabled by key_button with its
         // "Waiting for" hover, whether or not it would otherwise be armed.
         if enabled || waiting.is_some() {
-            if key_button(ui, p, kind, action, waiting).clicked() {
+            if submit_button(ui, p, kind, action, waiting) {
                 choice = DialogChoice::Act;
             }
         } else {

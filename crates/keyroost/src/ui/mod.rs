@@ -14,6 +14,7 @@
 
 pub mod date;
 pub mod device;
+pub mod dialog_keys;
 pub mod help;
 pub mod mds;
 pub mod system_fonts;

@@ -1576,7 +1576,7 @@ impl App {
         }
         let mut submit = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Add OTP account")
@@ -1667,6 +1667,7 @@ impl App {
                 }
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         ui.add_space(10.0);
         if submit {
             self.provision_tkotp();
@@ -1684,7 +1685,7 @@ impl App {
         let choices = TkHidHotpDialog::choices(&self.tkotp.rows);
         let mut submit = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
@@ -1728,6 +1729,7 @@ impl App {
                 }
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         ui.add_space(10.0);
         if submit {
             if self.refuse_if_busy() {

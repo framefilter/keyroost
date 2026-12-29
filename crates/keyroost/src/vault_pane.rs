@@ -2333,6 +2333,9 @@ impl App {
         if let Some(name) = new_name.as_mut() {
             ui.add_space(6.0);
             new_row = new_vault_row(ui, p, name, waiting.as_deref(), true);
+            new_row.cancel |= new_row
+                .row
+                .is_some_and(|row| self.esc_closes_form(ui.ctx(), row));
         }
         ui.add_space(6.0);
         let cap = &session.unlocked.capacity;
@@ -3172,7 +3175,7 @@ impl App {
             None => format!("Add entry to \"{name}\""),
         };
         const LABEL_W: f32 = 90.0;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new(heading)
@@ -3305,6 +3308,7 @@ impl App {
                 }
             });
         });
+        cancel |= !busy && self.esc_closes_form(ui.ctx(), card.response.rect);
         self.vault.gen = gen;
         self.vault.gen_open = gen_open;
         self.vault.form = Some(form);
@@ -3617,7 +3621,7 @@ impl App {
         };
         let (mut write, mut cancel) = (false, false);
         const LABEL_W: f32 = 90.0;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new(format!(
@@ -3678,6 +3682,7 @@ impl App {
                 }
             });
         });
+        cancel |= !busy && self.esc_closes_form(ui.ctx(), card.response.rect);
         if cancel {
             self.vault_export_cancel();
         } else if write {
@@ -4349,7 +4354,7 @@ impl App {
                     .color(p.txt2),
             )
         };
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Import backup")
@@ -4595,6 +4600,7 @@ impl App {
         if let Some(on) = tick_all {
             self.vault_import_tick_all(on);
         }
+        cancel |= !busy && self.esc_closes_form(ui.ctx(), card.response.rect);
         if cancel {
             self.vault_import_cancel();
         } else if open {
@@ -4723,6 +4729,8 @@ const COPIED_FLASH_SECS: f64 = 1.2;
 struct NewVaultClicks {
     create: bool,
     cancel: bool,
+    /// Where the row was drawn, for Esc.
+    row: Option<egui::Rect>,
 }
 
 /// The New vault row: the name box, Create vault (Enter too) and, when
@@ -4752,6 +4760,7 @@ fn new_vault_row(
             ui.add_space(6.0);
             clicks.cancel = theme::button(ui, p, BtnKind::Default, "Cancel").clicked();
         }
+        clicks.row = Some(ui.min_rect());
     });
     ui.add_space(4.0);
     ui.label(

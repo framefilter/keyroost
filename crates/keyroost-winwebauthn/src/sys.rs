@@ -345,6 +345,21 @@ pub(crate) fn relaunch_as_admin() -> Result<()> {
     }
 }
 
+/// See [`crate::attach_parent_console`].
+pub(crate) fn attach_parent_console() {
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+    };
+    // SAFETY: neither call takes a pointer. AttachConsole fails, changing
+    // nothing, when the parent has no console or this process has one.
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 /// Turn on VT processing for stdout's console; the mode it had before, or
 /// `None` when stdout is no console or the console refuses (the legacy
 /// console).

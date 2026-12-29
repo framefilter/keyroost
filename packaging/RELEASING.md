@@ -1,12 +1,46 @@
 # Release-day playbook
 
 The whole cut, in order, from a clean tree to every channel verified. Run it
-top to bottom; nothing here is optional unless marked so. Written after
-v0.7.5/v0.7.6 — the traps called out below all actually happened.
+top to bottom; nothing here is optional unless marked so, or skipped by the
+short path for a bug-fix release below. Written after v0.7.5/v0.7.6 — the traps called out below all actually happened.
 
 Conventions: the maintainer runs everything that signs or publishes; an agent
 may prepare branches and approve **build-only probe** gates, never a
 publishing gate. Version placeholder below: `vX.Y.Z`.
+
+## Bug-fix release: the short path
+
+For getting a fix out the same day. It may be used only when **all** of these
+hold for everything since the last tag, not just the urgent fix:
+
+- only bug fixes, security fixes and dependency updates: no new feature, and
+  no command, flag or output that works differently apart from the bug;
+- the semver check in §1 is clean, so the version is `X.Y.Z+1`.
+
+If `main` already holds anything else, either do a normal release, or branch
+from the last tag, cherry-pick the fix and its changelog fragment, and release
+from that branch. In that case:
+
+- open a draft pull request for it so CI runs (CI starts only for `main` and
+  pull requests), run both packaging probes on it, and neither merge it nor
+  push it to `main`;
+- in §3, `<sha>` is that branch's tip, wherever the step says `origin/main`;
+- afterwards, bring the changelog section and the version bump to `main`.
+
+**Skip:**
+
+- §2 screenshots, unless the fix changes what a published picture shows;
+- §2 semantic documentation audit of every file. Instead, search the docs for
+  what the fix changed and correct those pages;
+- the Windows test round, when no Windows code, dependency or packaging
+  changed.
+
+**Never skip:** the rest of §1 (packaging probe included), the full gates, the
+mechanical documentation checks, the metainfo validation and the second probe
+in §2, the delta review and the signed tag in §3, the approvals and the live
+check in §4, and §5 and §6.
+
+A release that replaces a bad one (§7) does not use the short path.
 
 ## 1. Pre-flight (no version bump yet)
 

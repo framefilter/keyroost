@@ -1862,10 +1862,10 @@ impl App {
                             egui::Id::unique(FILE_PASSWORD_ID),
                             crate::SecretScope::Import,
                         );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let can = !importing && !d.file_password.is_empty();
-                        if enabled_button(ui, p, BtnKind::Primary, "Open", can) || (enter && can) {
+                        if enabled_button(ui, p, BtnKind::Primary, "Open", can)
+                            || (can && crate::ui::dialog_keys::enter_in(ui.ctx(), resp.id))
+                        {
                             do_open = true;
                         }
                     });
@@ -2012,11 +2012,9 @@ impl App {
                                 egui::Id::unique(DEST_SECRET_ID),
                                 crate::SecretScope::Import,
                             );
-                            let enter =
-                                resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             let can = !busy && !d.dest_secret.is_empty();
                             if enabled_button(ui, p, BtnKind::Primary, "Unlock", can)
-                                || (enter && can)
+                                || (can && crate::ui::dialog_keys::enter_in(ui.ctx(), resp.id))
                             {
                                 do_unlock = true;
                             }
