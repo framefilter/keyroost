@@ -2274,14 +2274,14 @@ impl App {
     }
 
     /// The add-entry form, shown inline when `add.open`.
-    fn render_otp_add_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    pub(crate) fn render_otp_add_form(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let waiting = self.waiting_for().map(str::to_owned);
         if !self.otp.add.open {
             return;
         }
         let mut submit = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
                 egui::RichText::new("Add OTP entry")
@@ -2381,6 +2381,7 @@ impl App {
                 }
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         ui.add_space(10.0);
         if submit {
             self.otp.add.open = false;
@@ -2400,7 +2401,7 @@ impl App {
         let mut submit = false;
         let mut clear = false;
         let mut cancel = false;
-        theme::card_frame(p).show(ui, |ui| {
+        let card = theme::card_frame(p).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
@@ -2548,6 +2549,7 @@ impl App {
                 });
             });
         });
+        cancel |= self.esc_closes_form(ui.ctx(), card.response.rect);
         ui.add_space(10.0);
         if submit {
             self.otp.button_hotp.open = false;

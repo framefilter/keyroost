@@ -185,6 +185,15 @@ pub fn parse_detail_path(buf: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// Write this process's stdout to the terminal it was started from. A
+/// Windows app (the `windows` subsystem) starts without one. Does nothing
+/// when stdout already goes somewhere (a file, a pipe) or there is no such
+/// terminal. Windows only.
+#[cfg(windows)]
+pub fn attach_parent_console() {
+    sys::attach_parent_console();
+}
+
 /// Stdout's console with VT processing on, so escape sequences (moving the
 /// cursor, erasing a line) act instead of printing as text, as they do in
 /// the classic console (conhost) by default. Dropping it puts the console
