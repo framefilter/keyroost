@@ -25,6 +25,7 @@ use keyroost_transport::YubiKeyCcid;
 pub mod aaguid;
 pub mod blob_space;
 pub mod canokey;
+pub mod cred_compare;
 pub mod device;
 pub mod firmware;
 pub mod identity;

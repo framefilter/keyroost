@@ -188,7 +188,11 @@ keyroostctl fido credential list --unlock auto --pin env:KR_PIN   # the finger, 
       doesn't advertise one of those simply gets no tab for it.
       A list with more than 8 entries has a filter box above it;
       Ctrl+F (Cmd+F on macOS) jumps to it and Esc clears it.
-      <strong>Settings</strong> is always present on a CTAP2 key: it carries the FIDO2
+      With a second FIDO2 key connected, <strong>Compare with another key…</strong> on the
+      Passkeys view lists the passkeys found on only one of the two, which shows what a
+      backup key is missing. It asks for the second key's PIN and changes nothing. An
+      account that uses the key only as a second step stores nothing on it, so it isn't
+      listed. <strong>Settings</strong> is always present on a CTAP2 key: it carries the FIDO2
       reset (a baseline CTAP2 command) as well as the security-policy controls such as
       Always require user verification and minimum PIN length, which appear only when
       the key advertises <code>authnrCfg</code> and lists that setting in its

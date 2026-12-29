@@ -7,6 +7,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
+use keyroost_resolve::cred_compare::same_physical;
 use keyroost_resolve::{
     endpoint, list_number, resolve_target, resolve_target_reading, row_label,
     selection_needs_key_names, Caps, Choice, Device, DeviceKind, EnumerateOptions, Need, NoPicker,
@@ -483,13 +484,6 @@ pub(crate) fn select_fido_any(
         let bl = keyroost_hid::bootloader_device_present().map(|b| b.to_string());
         add_bootloader_hint(e, bl.as_deref())
     })
-}
-
-/// Two rows naming the same physical key: the same resolver id, or the same
-/// USB HID path. Used both to refuse `--a`/`--b` naming one key and to
-/// exclude the named side from the auto-pick candidates.
-fn same_physical(a: &Device, b: &Device) -> bool {
-    a.id == b.id || (a.hid_path.is_some() && a.hid_path == b.hid_path)
 }
 
 /// Refuse a pair naming the same physical key twice.
