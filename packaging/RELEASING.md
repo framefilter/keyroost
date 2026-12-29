@@ -21,8 +21,9 @@ If `main` already holds anything else, either do a normal release, or branch
 from the last tag, cherry-pick the fix and its changelog fragment, and release
 from that branch. In that case:
 
-- run CI and both packaging probes on that branch, and don't push it to
-  `main`;
+- open a draft pull request for it so CI runs (CI starts only for `main` and
+  pull requests), run both packaging probes on it, and neither merge it nor
+  push it to `main`;
 - in §3, `<sha>` is that branch's tip, wherever the step says `origin/main`;
 - afterwards, bring the changelog section and the version bump to `main`.
 
