@@ -2722,6 +2722,8 @@ fn openpgp_cred_mismatch(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> Option<&'
 fn openpgp_auth_typed(pgp: &OpenPgpState, kind: OpenPgpCredKind) -> bool {
     match kind {
         OpenPgpCredKind::ChangeUserPin => !pgp.user_pin_old.is_empty(),
+        // Its own Current PIN box, not the admin-PIN collector's.
+        OpenPgpCredKind::ChangeAdminPin => !pgp.admin_pin_old.is_empty(),
         OpenPgpCredKind::UnblockUserPin if pgp.unblock_with == UnblockWith::ResetCode => {
             !pgp.reset_code.is_empty()
         }
@@ -29179,11 +29181,10 @@ impl App {
                                         .color(p.txt),
                                     );
                                 }
-                                // A wrong admin PIN is the usual failure: ask again here.
-                                if matches!(result, Some(Err(_))) {
-                                    ui.add_space(6.0);
-                                    self.openpgp_modal_admin_field(ui, p, kind);
-                                }
+                                // Always shown: it may have been left blank in
+                                // step one, wiped by the idle lock since, or wrong.
+                                ui.add_space(6.0);
+                                self.openpgp_modal_admin_field(ui, p, kind);
                                 submit_label = "Load onto card";
                             }
                             (false, false) => {
@@ -41540,6 +41541,7 @@ mod tests {
             pgp.unblock_with = with;
             // What the card checks is typed; the new PIN is what's tested.
             pgp.user_pin_old = "123456".into();
+            pgp.admin_pin_old = "12345678".into();
             pgp.admin_pin = "12345678".into();
             pgp.reset_code = "87654321".into();
             let set = |pgp: &mut OpenPgpState, new: &str, repeat: &str| match kind {
@@ -45831,6 +45833,11 @@ mod key_usage_tests {
         }
         pgp.user_pin_old = "123456".into();
         pgp.admin_pin = "12345678".into();
+        assert!(
+            !openpgp_cred_submit_ok(&pgp, ChangeAdminPin),
+            "its own box is still blank"
+        );
+        pgp.admin_pin_old = "12345678".into();
         for kind in [
             ChangeUserPin,
             ChangeAdminPin,
@@ -45843,6 +45850,50 @@ mod key_usage_tests {
         pgp.unblock_with = UnblockWith::ResetCode;
         assert!(!openpgp_cred_submit_ok(&pgp, UnblockUserPin));
         assert!(openpgp_cred_submit_ok(&pgp, Reset), "takes no PIN");
+    }
+
+    /// Typed from the keyboard alone, box by box as drawn, each PIN dialog
+    /// ends up ready to send, and was not before its last box.
+    #[test]
+    fn openpgp_pin_dialogs_can_be_filled_from_the_keyboard() {
+        use OpenPgpCredKind::*;
+        let p = Palette::new(Mode::Dark, Palette::ACCENTS[0], false);
+        for kind in [ChangeUserPin, ChangeAdminPin, UnblockUserPin] {
+            let mut app = App::default();
+            app.openpgp.cred_modal = Some(OpenPgpCredModal::new(kind, None));
+            let mut kb = crate::tests::Keyboard::new();
+            let mut frame = |app: &mut App, events| {
+                kb.frame(events, |ui| {
+                    let ctx = ui.ctx().clone();
+                    app.render_openpgp_cred_modal(&ctx, &p);
+                });
+            };
+            for _ in 0..3 {
+                frame(&mut app, vec![]);
+            }
+            for (i, pin) in ["87654321", "12345678", "12345678"].iter().enumerate() {
+                assert!(
+                    !openpgp_cred_submit_ok(&app.openpgp, kind),
+                    "{} before box {i}",
+                    kind.title()
+                );
+                frame(&mut app, vec![egui::Event::Text((*pin).into())]);
+                if i < 2 {
+                    let enter = crate::tests::key_event(egui::Key::Enter, egui::Modifiers::NONE);
+                    let mut release = enter.clone();
+                    if let egui::Event::Key { pressed, .. } = &mut release {
+                        *pressed = false;
+                    }
+                    frame(&mut app, vec![enter]);
+                    frame(&mut app, vec![release]);
+                }
+            }
+            assert!(
+                openpgp_cred_submit_ok(&app.openpgp, kind),
+                "{} filled",
+                kind.title()
+            );
+        }
     }
 
     /// Enter adds an account under a free name only; a name already on the
