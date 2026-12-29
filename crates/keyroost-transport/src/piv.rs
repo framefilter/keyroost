@@ -1010,6 +1010,11 @@ pub struct PivSession<'tx> {
     /// [`Self::transmit_full`], which checks this first and issues the
     /// actual SELECT lazily, once, the first time it's `false`.
     applet_selected: bool,
+    /// A chained GENERAL AUTHENTICATE was refused, so the card may still be
+    /// holding the parts it took: `Self::ensure_selected` selects PIV again
+    /// before the next command ([`chain_left_open`]). Separate from
+    /// `applet_selected`, which [`Self::touched_card`] reports.
+    reselect: bool,
     /// Everything about this session that's expensive to resolve and safe to
     /// carry to a later session on the same card — see [`PivSessionState`].
     /// [`Self::with_transaction`]/[`Self::with_transaction_traced`] always
@@ -1653,6 +1658,7 @@ impl<'tx> PivSession<'tx> {
             traced,
             t0,
             applet_selected: false,
+            reselect: false,
             canokey_algorithm_ids: None,
             state: PivSessionState {
                 pcsc_identity: PcscIdentity {
@@ -2184,12 +2190,26 @@ impl<'tx> PivSession<'tx> {
     /// command pays for the SELECT on whichever call turns out to be first
     /// in a session's life, and every later one on the same connection is
     /// free. A caller that opens a session and never issues a real command
-    /// never pays for it at all.
+    /// never pays for it at all. The one exception is a refused chained
+    /// GENERAL AUTHENTICATE (`Self::reselect`), after which PIV is selected
+    /// once more; that drops a verified PIN, so it is never done between a
+    /// VERIFY and the command that needs it.
     fn ensure_selected(&mut self) -> Result<(), TransportError> {
-        if self.applet_selected {
+        if self.applet_selected && !self.reselect {
             return Ok(());
         }
-        self.select()
+        if self.reselect {
+            trace::line(self.traced, || {
+                format_line(
+                    Dir::Note,
+                    "piv",
+                    "selecting PIV again after a refused chained command",
+                )
+            });
+        }
+        self.select()?;
+        self.reselect = false;
+        Ok(())
     }
 
     /// The connected card's raw ATR (contact) or PC/SC-synthesised
@@ -5635,7 +5655,7 @@ impl<'tx> PivSession<'tx> {
                     &format!("command chaining up front ({reason})"),
                 )
             });
-            self.transmit_chain(label, chained)?
+            self.general_auth_chain(label, chained)?
         } else {
             let (data, sw) = self.transmit_full(single)?;
             if sw == piv::SW_OK || !uses_extended_length(single) {
@@ -5651,13 +5671,27 @@ impl<'tx> PivSession<'tx> {
                         ),
                     )
                 });
-                self.transmit_chain(label, chained)?
+                self.general_auth_chain(label, chained)?
             }
         };
         ok_or_write(label, sw)?;
         piv::parse_general_auth(&data, 0x82)
             .map(<[u8]>::to_vec)
             .map_err(TransportError::PivParse)
+    }
+
+    /// [`Self::transmit_chain`] for GENERAL AUTHENTICATE: a refusal has PIV
+    /// selected again before the next command ([`chain_left_open`]).
+    fn general_auth_chain(
+        &mut self,
+        label: &'static str,
+        chained: &[Vec<u8>],
+    ) -> Result<(Vec<u8>, u16), TransportError> {
+        let sent = self.transmit_chain(label, chained);
+        if chain_left_open(&sent) {
+            self.reselect = true;
+        }
+        sent
     }
 
     /// `slot`'s algorithm and public key as the card reports them right now
@@ -6611,6 +6645,15 @@ impl<'tx> PivSession<'tx> {
     ) -> Result<(Vec<u8>, u16), TransportError> {
         transmit_chain_with(label, chunks, &mut |apdu| self.transmit_full(apdu))
     }
+}
+
+/// Whether a chained GENERAL AUTHENTICATE may have left its parts in the
+/// card: any end but `9000`. Observed on an Identiv/Hirsch uTrust FIDO2 key
+/// (firmware 3.30, issue #194): after a chain refused `6A82` at its last
+/// command, the data of the next request was added to it and that request was
+/// refused too, until PIV was selected again.
+fn chain_left_open(sent: &Result<(Vec<u8>, u16), TransportError>) -> bool {
+    !matches!(sent, Ok((_, piv::SW_OK)))
 }
 
 /// [`PivSession::transmit_chain`] over any single-APDU `send`, so the
@@ -9965,6 +10008,22 @@ mod tests {
             modulus: vec![0xFF; 256],
             exponent: vec![0x01, 0x00, 0x01],
         }
+    }
+
+    /// Every refusal of a chained request counts, at its last command or an
+    /// earlier one; an answered one doesn't.
+    #[test]
+    fn a_refused_chain_is_left_open_and_an_answered_one_is_not() {
+        let run = |answers: &[u16]| {
+            let mut answers = answers.iter();
+            transmit_chain_with("piv sign", &[[0x10u8], [0x00]], &mut |_| {
+                Ok((Vec::new(), *answers.next().unwrap()))
+            })
+        };
+        assert!(!chain_left_open(&run(&[0x9000, 0x9000])));
+        assert!(chain_left_open(&run(&[0x9000, 0x6A82])));
+        assert!(chain_left_open(&run(&[0x6A86])));
+        assert!(chain_left_open(&Err(TransportError::NoPivApplet)));
     }
 
     #[test]
