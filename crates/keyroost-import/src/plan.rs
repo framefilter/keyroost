@@ -1084,6 +1084,14 @@ fn check_params(e: &ImportEntry, store: Store, lim: &Limits) -> Result<(), Skip>
     Ok(())
 }
 
+/// One entry on its own: the name `store` keeps it under, or why it can't
+/// take it. The same checks as a plan's, without what the key already holds.
+pub fn check_entry(e: &ImportEntry, store: Store) -> Result<StoredName, Skip> {
+    let lim = limits(store);
+    check_params(e, store, &lim)?;
+    name_for(e, store, &lim)
+}
+
 /// Step 3 (and 4 for OATH): the stored name, checked for length, ASCII and
 /// command fit. Molto2 names come later, with their slot.
 fn name_for(e: &ImportEntry, store: Store, lim: &Limits) -> Result<StoredName, Skip> {
