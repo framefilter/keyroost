@@ -124,6 +124,13 @@ impl OathFamily {
         }
     }
 
+    /// Why an account with this hash isn't added: the key would store it and
+    /// then never compute a code, or refuse it.
+    pub fn hash_refusal(self, hash: HashAlg) -> Option<String> {
+        let store = Store::Oath(self);
+        (!limits(store).hashes.contains(&hash)).then(|| Skip::Hash(hash).reason(store))
+    }
+
     /// Why `name` must not be sent to this family at all (past
     /// [`hard_name_limit`](Self::hard_name_limit)), worded once for the CLI
     /// and the GUI.
@@ -2163,6 +2170,19 @@ mod tests {
         assert!(!oath_put_fits(235, 15, false));
         assert!(oath_put_fits(229, 14, true));
         assert!(!oath_put_fits(230, 14, true));
+    }
+
+    #[test]
+    fn a_hash_the_key_cannot_compute_is_refused() {
+        for family in [OathFamily::Solo2, OathFamily::Nitrokey3] {
+            assert!(family.hash_refusal(HashAlg::Sha512).is_some());
+            assert_eq!(family.hash_refusal(HashAlg::Sha256), None);
+        }
+        let yubi = |version| OathFamily::YubiKey { version };
+        assert_eq!(yubi(None).hash_refusal(HashAlg::Sha512), None);
+        assert!(yubi(Some((4, 2, 0)))
+            .hash_refusal(HashAlg::Sha512)
+            .is_some());
     }
 
     #[test]

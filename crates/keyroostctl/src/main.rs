@@ -4121,6 +4121,14 @@ enum OathAlgoArg {
     Sha512,
 }
 impl OathAlgoArg {
+    fn to_hash(self) -> keyroost_import::HashAlg {
+        match self {
+            OathAlgoArg::Sha1 => keyroost_import::HashAlg::Sha1,
+            OathAlgoArg::Sha256 => keyroost_import::HashAlg::Sha256,
+            OathAlgoArg::Sha512 => keyroost_import::HashAlg::Sha512,
+        }
+    }
+
     fn to_oath(self) -> keyroost_oath::Algorithm {
         match self {
             OathAlgoArg::Sha1 => keyroost_oath::Algorithm::Sha1,
@@ -9545,7 +9553,12 @@ fn run_oath(cmd: &OathCmd, debug: bool) -> Result<(), Box<dyn std::error::Error>
             // YubiKey 4 firmware 4.0–4.3.4: a name that starts another one
             // on the key is refused before it is sent (as ykman does).
             let version = session.version();
-            if keyroost_import::plan::OathFamily::from_vendor(&dev.vendor, version).prefix_issue() {
+            let family = keyroost_import::plan::OathFamily::from_vendor(&dev.vendor, version);
+            // SHA-512 on a key that would store it and never compute a code.
+            if let Some(refusal) = family.hash_refusal(algorithm.to_hash()) {
+                return Err(refusal.into());
+            }
+            if family.prefix_issue() {
                 let listing = session.list()?;
                 let names = listing.credentials.iter().map(|c| c.name.as_str());
                 if let Some(refusal) = oath_prefix_refusal(&dev.vendor, version, name, names) {

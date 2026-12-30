@@ -1943,13 +1943,19 @@ impl OathAddDialog {
                     OtpKind::Totp { period } if period != 30 => format!("{period}/"),
                     _ => String::new(),
                 };
-                let why = format!("Type a name for this account: {}", skip.reason(store));
+                let after = if start.is_empty() {
+                    String::new()
+                } else {
+                    format!(" after {start}")
+                };
+                let why = format!("Type a name{after}: {}", skip.reason(store));
                 (start, Some(why))
             }
             Err(skip) => return Err(skip.reason(store)),
         };
+        let secret = keyroost_import::otpauth::secret_text(uri).ok_or("the code has no secret")?;
         wipe(&mut self.secret);
-        self.secret = uri_secret(uri);
+        self.secret.push_str(&secret);
         self.name = name;
         self.totp = matches!(entry.kind, OtpKind::Totp { .. });
         self.hash = entry.hash;
@@ -1965,8 +1971,15 @@ impl OathAddDialog {
         family: keyroost_import::plan::OathFamily,
     ) -> Result<(String, Vec<u8>), String> {
         let name = self.name.trim().to_owned();
-        if name.is_empty() {
+        // A bare period prefix (`60/`, as a scan leaves it) is no name yet.
+        let only_period = name
+            .strip_suffix('/')
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if name.is_empty() || only_period {
             return Err("credential name is required".into());
+        }
+        if let Some(refusal) = family.hash_refusal(self.hash) {
+            return Err(refusal);
         }
         // Past this length the key stops responding until it is unplugged,
         // so the name never reaches it (same check as `oath add`).
@@ -4931,22 +4944,6 @@ fn oath_effective_password(oath: &OathState) -> zeroize::Zeroizing<String> {
     oath.unlocked_password
         .clone()
         .unwrap_or_else(|| zeroize::Zeroizing::new(String::new()))
-}
-
-/// The base32 secret as an otpauth:// URI spells it, without padding; empty
-/// when it has none.
-#[cfg(any(test, feature = "qr"))]
-fn uri_secret(uri: &str) -> String {
-    let query = uri.split_once('?').map_or("", |(_, q)| q);
-    query
-        .split(['&', '#'])
-        .find_map(|kv| {
-            let (k, v) = kv.split_once('=')?;
-            k.eq_ignore_ascii_case("secret").then_some(v)
-        })
-        .and_then(|v| v.split(['=', '%']).next())
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// The shared "Scan QR" button: a Default button with the QR glyph painted into
@@ -10942,7 +10939,6 @@ impl App {
         });
     }
 
-    /// Provision the credential described by the add-dialog fields.
     /// The selected key's OATH family, as far as its row and the pane's last
     /// OATH session tell: `oath.canokey` names a CanoKey whose row doesn't.
     fn selected_oath_family(&self) -> keyroost_import::plan::OathFamily {
@@ -10952,6 +10948,7 @@ impl App {
         })
     }
 
+    /// Provision the credential described by the add-dialog fields.
     fn provision_oath(&mut self) {
         self.oath.error = None;
         let Some(name) = self.selected_oath_reader() else {
@@ -10972,7 +10969,8 @@ impl App {
         } else {
             keyroost_oath::OathType::Hotp
         };
-        let algorithm = match self.oath.add.hash {
+        let hash = self.oath.add.hash;
+        let algorithm = match hash {
             keyroost_import::HashAlg::Sha1 => keyroost_oath::Algorithm::Sha1,
             keyroost_import::HashAlg::Sha256 => keyroost_oath::Algorithm::Sha256,
             keyroost_import::HashAlg::Sha512 => keyroost_oath::Algorithm::Sha512,
@@ -11017,6 +11015,11 @@ impl App {
                     session.version(),
                     session.is_canokey(),
                 );
+                // The firmware is known now; the form's check went without it.
+                refused = family.hash_refusal(hash);
+                if refused.is_some() {
+                    return Self::oath_list_rows(&mut session, &touch);
+                }
                 if family.prefix_issue() {
                     let listing = session.list()?;
                     refused = family.prefix_refusal(
@@ -33018,7 +33021,9 @@ impl App {
     fn scan_qr_parsed(&mut self) -> Result<(String, keyroost_import::OtpAuth), String> {
         let uri = qrscan::scan_screens_for_otpauth()?;
         let parsed = parse_otpauth(&uri).map_err(|e| format!("QR parse failed: {e}"))?;
-        let secret = uri_secret(&uri);
+        let secret = keyroost_import::otpauth::secret_text(&uri)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         if secret.is_empty() {
             return Err("scanned QR has no secret".into());
         }
@@ -38625,6 +38630,24 @@ mod tests {
         assert!(why.starts_with("Type a name"), "{why}");
         assert_eq!((d.name.as_str(), d.digits), ("", 7));
         assert_eq!(d.secret, "JBSWY3DPEHPK3PXP");
+        // Its period stays in the name box, which alone is no name.
+        let why = d
+            .fill_from_uri(
+                "otpauth://totp/?secret=JBSWY3DP%20EHPK+3PXP&period=60",
+                yubi,
+            )
+            .unwrap_err();
+        assert!(why.starts_with("Type a name after 60/"), "{why}");
+        assert_eq!(d.name, "60/");
+        assert_eq!(d.validate(yubi).unwrap_err(), "credential name is required");
+        // Spaces in the secret are dropped, not a place to cut it.
+        assert_eq!(d.secret, "JBSWY3DPEHPK3PXP");
+
+        // SHA-512 picked by hand on a key that can't compute it.
+        d.name = "Acme:alice".into();
+        d.hash = HashAlg::Sha512;
+        assert!(d.validate(OathFamily::Solo2).is_err());
+        assert!(d.validate(yubi).is_ok());
     }
 
     #[test]

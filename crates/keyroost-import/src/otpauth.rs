@@ -223,6 +223,20 @@ pub fn parse_entry(uri: &str) -> Result<ImportEntry, Unusable> {
     parse_entry_labeled(uri).1
 }
 
+/// The base32 secret of an otpauth:// URI as text, for a form that shows it:
+/// decoded as [`parse_entry`] reads it, without spaces and padding.
+pub fn secret_text(uri: &str) -> Option<zeroize::Zeroizing<String>> {
+    let parts = split_uri(uri).ok()?;
+    let (_, v) = query_params(parts.query)
+        .filter(|(k, _)| *k == "secret")
+        .last()?;
+    let v = v.ok()?;
+    // Room for all of it up front: a regrown buffer would leave a copy.
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(v.len()));
+    text.extend(v.chars().filter(|c| !c.is_whitespace() && *c != '='));
+    (!text.is_empty()).then_some(text)
+}
+
 /// [`parse_entry`] plus the name the URI carries (`issuer:account`, or
 /// whichever half it has), even when the entry itself is unusable — so a
 /// list or a QR screenshot can say which account failed.
@@ -536,6 +550,26 @@ mod tests {
         let b32_ok = "A".repeat(101); // floor(63*8/5) chars -> 63 bytes
         let p = parse(&format!("otpauth://totp/x?secret={}", b32_ok)).unwrap();
         assert_eq!(p.secret.len(), 63);
+    }
+
+    /// The text a form shows is the secret that was parsed.
+    #[test]
+    fn secret_text_is_what_was_parsed() {
+        for q in [
+            "secret=JBSWY3DPEHPK3PXP",
+            "secret=JBSW%20Y3DP+EHPK%203PXP",
+            "secret=jbswy3dpehpk3pxp",
+            "secret=GEZDGNBVGY3TQOJQ&secret=JBSWY3DPEHPK3PXP",
+            "secret=JBSWY3DPEHPK3PXPME%3D%3D%3D%3D%3D%3D&digits=8",
+        ] {
+            let uri = format!("otpauth://totp/secret=x:a?{q}");
+            let text = secret_text(&uri).expect(q);
+            let bytes = keyroost_proto::codec::base32_decode(&text).expect(q);
+            assert_eq!(bytes, *parse_entry(&uri).expect(q).secret, "{q}");
+            assert_eq!(bytes, parse(&uri).expect(q).secret, "{q}");
+        }
+        assert!(secret_text("otpauth://totp/x?digits=6").is_none());
+        assert!(secret_text("otpauth://totp/x?SECRET=JBSWY3DP").is_none());
     }
 
     #[test]
