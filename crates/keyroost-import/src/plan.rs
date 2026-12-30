@@ -124,6 +124,13 @@ impl OathFamily {
         }
     }
 
+    /// Why an account with this hash isn't added: the key would store it and
+    /// then never compute a code, or refuse it.
+    pub fn hash_refusal(self, hash: HashAlg) -> Option<String> {
+        let store = Store::Oath(self);
+        (!limits(store).hashes.contains(&hash)).then(|| Skip::Hash(hash).reason(store))
+    }
+
     /// Why `name` must not be sent to this family at all (past
     /// [`hard_name_limit`](Self::hard_name_limit)), worded once for the CLI
     /// and the GUI.
@@ -704,8 +711,8 @@ pub fn limits(store: Store) -> Limits {
             // Trussed `ShortData` label, 128 bytes [S14][S19].
             name_max: Some(128),
             ascii_only: false,
-            // SHA-512 accepted at REGISTER but can't compute [S14]; the
-            // Nitrokey SDK refuses it [S23].
+            // SHA-512 accepted at REGISTER but can't compute [S14], seen on a
+            // key as SW 6A81 at CALCULATE; the Nitrokey SDK refuses it [S23].
             hashes: SHA1_256,
             digits: 6..=8,
             // The period isn't stored anywhere [S23][S24].
@@ -1082,6 +1089,14 @@ fn check_params(e: &ImportEntry, store: Store, lim: &Limits) -> Result<(), Skip>
         }
     }
     Ok(())
+}
+
+/// One entry on its own: the name `store` keeps it under, or why it can't
+/// take it. The same checks as a plan's, without what the key already holds.
+pub fn check_entry(e: &ImportEntry, store: Store) -> Result<StoredName, Skip> {
+    let lim = limits(store);
+    check_params(e, store, &lim)?;
+    name_for(e, store, &lim)
 }
 
 /// Step 3 (and 4 for OATH): the stored name, checked for length, ASCII and
@@ -2155,6 +2170,19 @@ mod tests {
         assert!(!oath_put_fits(235, 15, false));
         assert!(oath_put_fits(229, 14, true));
         assert!(!oath_put_fits(230, 14, true));
+    }
+
+    #[test]
+    fn a_hash_the_key_cannot_compute_is_refused() {
+        for family in [OathFamily::Solo2, OathFamily::Nitrokey3] {
+            assert!(family.hash_refusal(HashAlg::Sha512).is_some());
+            assert_eq!(family.hash_refusal(HashAlg::Sha256), None);
+        }
+        let yubi = |version| OathFamily::YubiKey { version };
+        assert_eq!(yubi(None).hash_refusal(HashAlg::Sha512), None);
+        assert!(yubi(Some((4, 2, 0)))
+            .hash_refusal(HashAlg::Sha512)
+            .is_some());
     }
 
     #[test]

@@ -1873,7 +1873,6 @@ impl OathRow {
 /// `busy` shows the spinner while `provision_oath`'s job is in flight; `result`
 /// is `None` until it completes, then `Ok(())` on success or `Err(message)` on
 /// failure — both shown in the modal.
-#[derive(Default)]
 struct OathAddDialog {
     open: bool,
     name: String,
@@ -1881,11 +1880,23 @@ struct OathAddDialog {
     secret: String,
     /// True = TOTP, false = HOTP.
     totp: bool,
+    hash: keyroost_import::HashAlg,
+    /// Code length, 6 to 8.
+    digits: u8,
     require_touch: bool,
     /// True while the provision op is in flight (spinner + Submit disabled).
     busy: bool,
     /// Outcome of the last provision op, shown in the modal.
     result: Option<Result<(), String>>,
+}
+
+/// Closed and empty.
+impl Default for OathAddDialog {
+    fn default() -> Self {
+        let mut d = Self::opened();
+        d.open = false;
+        d
+    }
 }
 
 /// Under the New credential form when the typed name is already listed.
@@ -1901,10 +1912,55 @@ impl OathAddDialog {
             name: String::new(),
             secret: String::new(),
             totp: true,
+            hash: keyroost_import::HashAlg::Sha1,
+            digits: 6,
             require_touch: false,
             busy: false,
             result: None,
         }
+    }
+
+    /// Fill the form from a scanned otpauth:// URI: everything the code
+    /// depends on, under the name an import gives it. A URI this key can't
+    /// take changes nothing. One with no usable name fills the rest and says
+    /// why a name is needed.
+    #[cfg(any(test, feature = "qr"))]
+    fn fill_from_uri(
+        &mut self,
+        uri: &str,
+        family: keyroost_import::plan::OathFamily,
+    ) -> Result<(), String> {
+        use keyroost_import::plan::{check_entry, Skip, Store, StoredName};
+        use keyroost_import::OtpKind;
+        let store = Store::Oath(family);
+        let entry = keyroost_import::otpauth::parse_entry(uri).map_err(|e| e.to_string())?;
+        let (name, problem) = match check_entry(&entry, store) {
+            Ok(StoredName::Oath(name)) => (name, None),
+            Ok(_) => return Err("internal error: not an OATH name".into()),
+            Err(skip @ (Skip::NoName | Skip::AmbiguousName | Skip::NameTooLong { .. })) => {
+                // The period lives in the name, so it stays for the typed one.
+                let start = match entry.kind {
+                    OtpKind::Totp { period } if period != 30 => format!("{period}/"),
+                    _ => String::new(),
+                };
+                let after = if start.is_empty() {
+                    String::new()
+                } else {
+                    format!(" after {start}")
+                };
+                let why = format!("Type a name{after}: {}", skip.reason(store));
+                (start, Some(why))
+            }
+            Err(skip) => return Err(skip.reason(store)),
+        };
+        let secret = keyroost_import::otpauth::secret_text(uri).ok_or("the code has no secret")?;
+        wipe(&mut self.secret);
+        self.secret.push_str(&secret);
+        self.name = name;
+        self.totp = matches!(entry.kind, OtpKind::Totp { .. });
+        self.hash = entry.hash;
+        self.digits = entry.digits;
+        problem.map_or(Ok(()), Err)
     }
 
     /// Client-side validation of the entered fields, mirroring the guards in
@@ -1915,8 +1971,15 @@ impl OathAddDialog {
         family: keyroost_import::plan::OathFamily,
     ) -> Result<(String, Vec<u8>), String> {
         let name = self.name.trim().to_owned();
-        if name.is_empty() {
+        // A bare period prefix (`60/`, as a scan leaves it) is no name yet.
+        let only_period = name
+            .strip_suffix('/')
+            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+        if name.is_empty() || only_period {
             return Err("credential name is required".into());
+        }
+        if let Some(refusal) = family.hash_refusal(self.hash) {
+            return Err(refusal);
         }
         // Past this length the key stops responding until it is unplugged,
         // so the name never reaches it (same check as `oath add`).
@@ -1938,6 +2001,8 @@ impl TypedSecrets for OathAddDialog {
             name: _,
             secret,
             totp: _,
+            hash: _,
+            digits: _,
             require_touch: _,
             busy: _,
             result: _,
@@ -10874,6 +10939,15 @@ impl App {
         });
     }
 
+    /// The selected key's OATH family, as far as its row and the pane's last
+    /// OATH session tell: `oath.canokey` names a CanoKey whose row doesn't.
+    fn selected_oath_family(&self) -> keyroost_import::plan::OathFamily {
+        use keyroost_import::plan::OathFamily;
+        self.selected_device().map_or(OathFamily::Other, |d| {
+            OathFamily::from_session(&d.vendor, None, self.oath.canokey)
+        })
+    }
+
     /// Provision the credential described by the add-dialog fields.
     fn provision_oath(&mut self) {
         self.oath.error = None;
@@ -10882,14 +10956,7 @@ impl App {
             return;
         };
         // Validate before dispatch; the modal surfaces the reason on failure.
-        // `oath.canokey` is what the pane's last OATH session found on this
-        // key; it names a CanoKey whose row doesn't.
-        let canokey = self.oath.canokey;
-        let family = self
-            .selected_device()
-            .map_or(keyroost_import::plan::OathFamily::Other, |d| {
-                keyroost_import::plan::OathFamily::from_session(&d.vendor, None, canokey)
-            });
+        let family = self.selected_oath_family();
         let (cred_name, secret) = match self.oath.add.validate(family) {
             Ok((n, s)) => (n, zeroize::Zeroizing::new(s)),
             Err(e) => {
@@ -10902,6 +10969,13 @@ impl App {
         } else {
             keyroost_oath::OathType::Hotp
         };
+        let hash = self.oath.add.hash;
+        let algorithm = match hash {
+            keyroost_import::HashAlg::Sha1 => keyroost_oath::Algorithm::Sha1,
+            keyroost_import::HashAlg::Sha256 => keyroost_oath::Algorithm::Sha256,
+            keyroost_import::HashAlg::Sha512 => keyroost_oath::Algorithm::Sha512,
+        };
+        let digits = self.oath.add.digits;
         let require_touch = self.oath.add.require_touch;
         let password = oath_effective_password(&self.oath);
         // A new touch account joins the rows left alone, so the listing after
@@ -10941,6 +11015,11 @@ impl App {
                     session.version(),
                     session.is_canokey(),
                 );
+                // The firmware is known now; the form's check went without it.
+                refused = family.hash_refusal(hash);
+                if refused.is_some() {
+                    return Self::oath_list_rows(&mut session, &touch);
+                }
                 if family.prefix_issue() {
                     let listing = session.list()?;
                     refused = family.prefix_refusal(
@@ -10956,8 +11035,8 @@ impl App {
                     name: &cred_name,
                     secret: &secret,
                     oath_type,
-                    algorithm: keyroost_oath::Algorithm::Sha1,
-                    digits: 6,
+                    algorithm,
+                    digits,
                     require_touch,
                     imf: 0,
                 })?;
@@ -11180,6 +11259,30 @@ impl App {
                         );
                         ui.selectable_value(&mut self.oath.add.totp, true, "TOTP");
                         ui.selectable_value(&mut self.oath.add.totp, false, "HOTP");
+                    });
+                    let row = |ui: &mut egui::Ui, text: &str| {
+                        fixed_label(
+                            ui,
+                            [96.0, 22.0],
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(theme::f_reg(13.0))
+                                    .color(p.txt2),
+                            ),
+                        );
+                    };
+                    ui.horizontal(|ui| {
+                        use keyroost_import::HashAlg;
+                        row(ui, "Algorithm");
+                        for h in [HashAlg::Sha1, HashAlg::Sha256, HashAlg::Sha512] {
+                            ui.selectable_value(&mut self.oath.add.hash, h, h.name());
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        row(ui, "Digits");
+                        for n in 6..=8u8 {
+                            ui.selectable_value(&mut self.oath.add.digits, n, n.to_string());
+                        }
                     });
                     ui.add_space(4.0);
                     ui.checkbox(&mut self.oath.add.require_touch, "Require touch");
@@ -32918,13 +33021,8 @@ impl App {
     fn scan_qr_parsed(&mut self) -> Result<(String, keyroost_import::OtpAuth), String> {
         let uri = qrscan::scan_screens_for_otpauth()?;
         let parsed = parse_otpauth(&uri).map_err(|e| format!("QR parse failed: {e}"))?;
-        let secret = uri
-            .find("secret=")
-            .map(|i| {
-                let rest = &uri[i + 7..];
-                let end = rest.find('&').unwrap_or(rest.len());
-                rest[..end].to_owned()
-            })
+        let secret = keyroost_import::otpauth::secret_text(&uri)
+            .map(|s| s.to_string())
             .unwrap_or_default();
         if secret.is_empty() {
             return Err("scanned QR has no secret".into());
@@ -32932,21 +33030,16 @@ impl App {
         Ok((secret, parsed))
     }
 
-    /// Fill the OATH "New credential" fields from a scanned screen QR.
+    /// Fill the OATH "New credential" fields from a scanned screen QR. What
+    /// stops it is said in the dialog.
     #[cfg(feature = "qr")]
     fn oath_scan_qr(&mut self) {
-        match self.scan_qr_parsed() {
-            Ok((secret, parsed)) => {
-                self.oath.add.secret = secret;
-                // The OATH dialog's name is "issuer:account"; fill it from the URI.
-                let name = parsed.suggested_title();
-                if !name.is_empty() {
-                    self.oath.add.name = name;
-                }
-                self.oath.add.totp = true; // otpauth://totp
-            }
-            Err(e) => self.log(Severity::Err, format!("scan QR: {e}")),
-        }
+        let family = self.selected_oath_family();
+        let filled = qrscan::scan_screens_for_otpauth().and_then(|uri| {
+            let uri = zeroize::Zeroizing::new(uri);
+            self.oath.add.fill_from_uri(&uri, family)
+        });
+        self.oath.add.result = filled.err().map(Err);
     }
 
     /// Fill the on-device OTP add-dialog fields from a scanned screen QR.
@@ -38489,6 +38582,72 @@ mod tests {
         assert_eq!(OathRow::new("GitHub:alice".into(), None, false).period, 30);
         // HOTP names carry no period.
         assert_eq!(OathRow::new("60/x".into(), None, true).period, 30);
+    }
+
+    /// A scan carries over everything the code depends on, under the name an
+    /// import gives the account.
+    #[test]
+    fn a_scanned_code_fills_the_whole_oath_form() {
+        use keyroost_import::plan::OathFamily;
+        use keyroost_import::HashAlg;
+        let yubi = OathFamily::YubiKey { version: None };
+        let mut d = OathAddDialog::opened();
+        d.fill_from_uri(
+            "otpauth://totp/Acme:alice?secret=JBSWY3DPEHPK3PXP&issuer=Acme",
+            yubi,
+        )
+        .unwrap();
+        assert_eq!(
+            (d.name.as_str(), d.hash, d.digits),
+            ("Acme:alice", HashAlg::Sha1, 6)
+        );
+        // Another account of the same service keeps a name of its own; a
+        // name longer than a Molto2 title isn't cut.
+        d.fill_from_uri(
+            "otpauth://totp/Example%20Company:bob?secret=GEZDGNBVGY3TQOJQ%3D%3D&algorithm=SHA256&digits=8&period=60",
+            yubi,
+        )
+        .unwrap();
+        assert_eq!(d.name, "60/Example Company:bob");
+        assert_eq!((d.hash, d.digits, d.totp), (HashAlg::Sha256, 8, true));
+        assert_eq!(d.secret, "GEZDGNBVGY3TQOJQ");
+        assert!(d.validate(yubi).is_ok());
+
+        // What the key can't store is refused, with the form as it was.
+        let why = d
+            .fill_from_uri(
+                "otpauth://totp/Other:eve?secret=JBSWY3DPEHPK3PXP&period=60",
+                OathFamily::Nitrokey3,
+            )
+            .unwrap_err();
+        assert!(why.contains("30-second"), "{why}");
+        assert_eq!(d.name, "60/Example Company:bob");
+
+        // No name to use: the rest is filled in, and it asks for one.
+        let why = d
+            .fill_from_uri("otpauth://totp/?secret=JBSWY3DPEHPK3PXP&digits=7", yubi)
+            .unwrap_err();
+        assert!(why.starts_with("Type a name"), "{why}");
+        assert_eq!((d.name.as_str(), d.digits), ("", 7));
+        assert_eq!(d.secret, "JBSWY3DPEHPK3PXP");
+        // Its period stays in the name box, which alone is no name.
+        let why = d
+            .fill_from_uri(
+                "otpauth://totp/?secret=JBSWY3DP%20EHPK+3PXP&period=60",
+                yubi,
+            )
+            .unwrap_err();
+        assert!(why.starts_with("Type a name after 60/"), "{why}");
+        assert_eq!(d.name, "60/");
+        assert_eq!(d.validate(yubi).unwrap_err(), "credential name is required");
+        // Spaces in the secret are dropped, not a place to cut it.
+        assert_eq!(d.secret, "JBSWY3DPEHPK3PXP");
+
+        // SHA-512 picked by hand on a key that can't compute it.
+        d.name = "Acme:alice".into();
+        d.hash = HashAlg::Sha512;
+        assert!(d.validate(OathFamily::Solo2).is_err());
+        assert!(d.validate(yubi).is_ok());
     }
 
     #[test]
