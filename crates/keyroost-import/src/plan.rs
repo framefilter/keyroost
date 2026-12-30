@@ -711,8 +711,8 @@ pub fn limits(store: Store) -> Limits {
             // Trussed `ShortData` label, 128 bytes [S14][S19].
             name_max: Some(128),
             ascii_only: false,
-            // SHA-512 accepted at REGISTER but can't compute [S14]; the
-            // Nitrokey SDK refuses it [S23].
+            // SHA-512 accepted at REGISTER but can't compute [S14], seen on a
+            // key as SW 6A81 at CALCULATE; the Nitrokey SDK refuses it [S23].
             hashes: SHA1_256,
             digits: 6..=8,
             // The period isn't stored anywhere [S23][S24].
