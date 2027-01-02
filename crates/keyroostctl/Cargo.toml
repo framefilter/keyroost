@@ -60,7 +60,7 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # Hidden (no-echo) terminal prompt for PINs, passwords and keys, like sudo/ssh.
 # Approved scoped exception, pinned exactly; pulls `rtoolbox`, plus `libc`
 # on Unix and `windows-sys` on Windows (both already in the tree).
-rpassword = "=7.5.5"
+rpassword = "=8.0.0"
 # Structured output for the global `--json` flag (status/query commands).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
